@@ -1209,6 +1209,302 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
   });
 });
 
+describe('R8-ENG-2 撤权停止清单补齐 receipt_expired', () => {
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+  type RevocationReceipt = { projectId: string; stops: Array<Record<string, unknown>> };
+
+  /** 真实派发后让直发回执超期封口：活动槽清空、消息为 receipt_expired/interrupted。 */
+  async function expireDirectTasks(h: Fixture, clientMsgIds: string[]) {
+    const created: Array<{ sessionId: string; clientMsgId: string; dispatchSeq: string }> = [];
+    for (const clientMsgId of clientMsgIds) {
+      const sessionId = await h.session();
+      const response = await h.post(`sessions/${sessionId}/messages`, { content: `task ${clientMsgId}`, clientMsgId });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(201);
+      let frame: Record<string, unknown> | undefined;
+      await vi.waitFor(() => {
+        frame = h.frames.find((item) => item.type === 'code.run_turn' && item.payload?.clientMsgId === clientMsgId)?.payload;
+        expect(frame?.dispatchSeq).toBe('1');
+      });
+      created.push({ sessionId, clientMsgId, dispatchSeq: String(frame!.dispatchSeq) });
+    }
+    await h.bundle.codeSendDispatcher.reconcileSweep(Date.now() + 200_000);
+    for (const item of created) {
+      expect(await h.db.query(
+        `SELECT dispatch_transport_state, dispatch_close_reason, dispatch_seq::text
+           FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`,
+        [item.sessionId, item.clientMsgId],
+      )).toEqual([{ dispatch_transport_state: 'receipt_expired', dispatch_close_reason: 'interrupted', dispatch_seq: item.dispatchSeq }]);
+      expect(await h.db.query(
+        `SELECT status, active_dispatch_client_msg_id, active_run_id, dispatch_stop_epoch::text, dispatch_stop_ack_epoch::text
+           FROM code_sessions WHERE id=$1`, [item.sessionId],
+      )).toEqual([{
+        status: 'interrupted_offline', active_dispatch_client_msg_id: null, active_run_id: null,
+        dispatch_stop_epoch: null, dispatch_stop_ack_epoch: null,
+      }]);
+    }
+    return created;
+  }
+
+  function usePreciseRevoke(h: Fixture, receipts: RevocationReceipt[]) {
+    const socket = h.workerHub.captureCodeDispatchConnection()!.identity as WebSocket;
+    (h.workerHub as unknown as { preciseAuthorizationSockets: WeakSet<WebSocket> }).preciseAuthorizationSockets.add(socket);
+    h.rpcHandlers.set('projects.revoke', async (params) => {
+      const stops = Array.isArray(params.stops) ? params.stops as Array<Record<string, unknown>> : [];
+      receipts.push({ projectId: String(params.projectId), stops });
+      return {
+        projectId: params.projectId, authorizationApplied: true,
+        stoppedSessionIds: stops.map((stop) => stop.sessionId),
+      };
+    });
+  }
+
+  it('过期未知送达输入纳入持久撤权清单，单一会话停止目标保留全部输入身份与 runId', async () => {
+    const h = await fixture();
+    try {
+      const [first] = await expireDirectTasks(h, ['expired-direct']);
+      // 同一会话残留两条过期未知送达输入；撤权只生成一个停止目标，且严格去重保留两项身份。
+      await h.db.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id, dispatch_seq,
+            dispatch_stop_epoch, dispatch_transport_state, dispatch_close_reason, dispatch_changed_at)
+         VALUES ($1, 'owner', 'second expired', 'expired-direct-2', 2, 0, 'receipt_expired', 'interrupted', NOW())`,
+        [first.sessionId],
+      );
+      // Worker 实际可能已在执行：只有运行中的轮次记录，不构成物理停止证明。
+      await h.db.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq, status)
+         VALUES ($1, $2, 'expired-live-run', $3, 1, 'running')`,
+        [first.sessionId, h.nodeId, first.clientMsgId],
+      );
+      const receipts: RevocationReceipt[] = [];
+      usePreciseRevoke(h, receipts);
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId });
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]!.stops).toHaveLength(1);
+      const stop = receipts[0]!.stops[0]!;
+      expect(stop).toMatchObject({
+        sessionId: first.sessionId, stopEpoch: '1', runId: 'expired-live-run', needsAck: true,
+        expiredInputs: expect.arrayContaining([
+          expect.objectContaining({ clientMsgId: 'expired-direct', dispatchSeq: '1', runId: 'expired-live-run' }),
+          expect.objectContaining({ clientMsgId: 'expired-direct-2', dispatchSeq: '2', runId: null }),
+        ]),
+      });
+      expect(stop.expiredInputs).toHaveLength(2);
+      expect(await h.db.query('SELECT id FROM code_sessions WHERE project_id=$1', [h.projectId])).toEqual([]);
+      expect(await h.db.query('SELECT id FROM authorized_projects WHERE id=$1', [h.projectId])).toEqual([]);
+      expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('撤权后旧 stopEpoch 或无匹配 runId 的 ACK 不得确认新停止版本', async () => {
+    const h = await fixture();
+    try {
+      const [task] = await expireDirectTasks(h, ['expired-ack']);
+      await h.db.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq, status)
+         VALUES ($1, $2, 'expired-ack-run', $3, 1, 'running')`,
+        [task.sessionId, h.nodeId, task.clientMsgId],
+      );
+      const reconcile = vi.spyOn(h.workerHub, 'reconcileProjectRevocation').mockResolvedValue(false);
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
+      expect(await listProjectRevocations(h.db, h.nodeId)).toMatchObject([{
+        projectId: h.projectId,
+        stops: [{ sessionId: task.sessionId, stopEpoch: '1', runId: 'expired-ack-run', needsAck: true }],
+      }]);
+      const socket = h.workerHub.captureCodeDispatchConnection()!.identity as WebSocket;
+      const hub = h.workerHub as unknown as {
+        handleAbortAck(payload: Record<string, unknown>, socket: WebSocket): Promise<void>;
+      };
+      const stops = async () => (await listProjectRevocations(h.db, h.nodeId))[0].stops;
+      await hub.handleAbortAck({ sessionId: task.sessionId, stopEpoch: '0', runId: 'expired-ack-run', receiptStoreId: h.receiptStoreId }, socket);
+      expect(await stops()).toHaveLength(1);
+      await hub.handleAbortAck({ sessionId: task.sessionId, stopEpoch: '1', runId: 'other-run', receiptStoreId: h.receiptStoreId }, socket);
+      expect(await stops()).toHaveLength(1);
+      await hub.handleAbortAck({ sessionId: task.sessionId, stopEpoch: '1', runId: 'expired-ack-run', receiptStoreId: h.receiptStoreId }, socket);
+      expect(await stops()).toEqual([]);
+      reconcile.mockRestore();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('已有匹配结束或物理停止证明的过期任务不重复停止，未证明与仅 interrupted 者仍纳入', async () => {
+    const h = await fixture();
+    try {
+      const tasks = await expireDirectTasks(h, [
+        'proof-terminal-run', 'proof-acked-stop', 'proof-blocked', 'unproven-live',
+        'artifact-interrupted', 'still-running',
+      ]);
+      const byId = Object.fromEntries(tasks.map((task) => [task.clientMsgId, task]));
+      await h.db.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq,
+            status, terminal_seq, ended_at)
+         VALUES ($1, $2, 'terminal-run', $3, 1, 'done', 7, NOW())`,
+        [byId['proof-terminal-run'].sessionId, h.nodeId, byId['proof-terminal-run'].clientMsgId],
+      );
+      await h.db.query(
+        `UPDATE code_sessions SET dispatch_stop_epoch=2, dispatch_stop_ack_epoch=2, status='aborted' WHERE id=$1`,
+        [byId['proof-acked-stop'].sessionId],
+      );
+      await h.db.query(
+        `UPDATE code_messages SET context_delivery=$3::jsonb WHERE code_session_id=$1 AND client_msg_id=$2`,
+        [byId['proof-blocked'].sessionId, byId['proof-blocked'].clientMsgId, JSON.stringify({
+          state: 'blocked', reason: 'CONTEXT_SCOPE_CHANGED',
+          notSubmittedToAssistant: { v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_SCOPE_CHANGED' },
+        })],
+      );
+      // 过期封口自身写入的 interrupted 轮次不是物理停止证明；running 轮次也仍在执行。
+      await h.db.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq, status, ended_at)
+         VALUES ($1, $2, 'expiry-artifact', $3, 1, 'interrupted', NOW())`,
+        [byId['artifact-interrupted'].sessionId, h.nodeId, byId['artifact-interrupted'].clientMsgId],
+      );
+      await h.db.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq, status)
+         VALUES ($1, $2, 'live-run', $3, 1, 'running')`,
+        [byId['still-running'].sessionId, h.nodeId, byId['still-running'].clientMsgId],
+      );
+      const receipts: RevocationReceipt[] = [];
+      usePreciseRevoke(h, receipts);
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId });
+      expect(receipts).toHaveLength(1);
+      const stopped = receipts[0]!.stops;
+      expect(stopped.map((stop) => stop.sessionId).sort()).toEqual([
+        byId['unproven-live'].sessionId, byId['artifact-interrupted'].sessionId, byId['still-running'].sessionId,
+      ].sort());
+      expect(stopped.find((stop) => stop.sessionId === byId['still-running'].sessionId)).toMatchObject({
+        stopEpoch: '1', runId: 'live-run', needsAck: true,
+      });
+      expect(stopped.find((stop) => stop.sessionId === byId['artifact-interrupted'].sessionId)).toMatchObject({
+        stopEpoch: '1', runId: 'expiry-artifact', needsAck: true,
+      });
+      expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('断线与重连后无停止证明的撤权待办保留可重放，确认停止后才收口', async () => {
+    const h = await fixture();
+    try {
+      const [task] = await expireDirectTasks(h, ['expired-replay']);
+      await h.disconnect();
+      await vi.waitFor(() => expect(h.workerHub.isOnline()).toBe(false));
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
+      expect(await listProjectRevocations(h.db, h.nodeId)).toMatchObject([{
+        projectId: h.projectId,
+        stops: [{
+          sessionId: task.sessionId, stopEpoch: '1', needsAck: true,
+          expiredInputs: [expect.objectContaining({ clientMsgId: 'expired-replay', dispatchSeq: '1' })],
+        }],
+      }]);
+      const replayed = h.frames.length;
+      h.rpcHandlers.set('projects.sync_dirs', async (params) => ({ authorizedDirs: params.authorizedDirs }));
+      await h.connect();
+      await vi.waitFor(() => {
+        const stop = h.frames.slice(replayed).find((frame) => frame.type === 'code.abort_session')?.payload;
+        expect(stop).toMatchObject({ sessionId: task.sessionId, stopEpoch: '1' });
+      });
+      // 重连补发停止帧后仍未收到确认：待办和停止目标继续保留，不能标记完成。
+      expect((await listProjectRevocations(h.db, h.nodeId))[0].stops).toHaveLength(1);
+      h.send('code.abort_ack', { sessionId: task.sessionId, stopEpoch: '1', receiptStoreId: h.receiptStoreId });
+      await vi.waitFor(async () => expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('过期未知送达输入的显式中止等待新停止版本确认，确认后撤权不追加重复停止', async () => {
+    const h = await fixture();
+    try {
+      const [task] = await expireDirectTasks(h, ['expired-abort']);
+      const before = h.frames.filter((frame) => frame.type === 'code.abort_session').length;
+      const response = await h.post(`sessions/${task.sessionId}/abort`, { force: true });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toMatchObject({ aborted: true, sessionId: task.sessionId });
+      expect(await h.db.query(
+        `SELECT status, dispatch_stop_epoch::text, dispatch_stop_ack_epoch::text, dispatch_stop_run_id
+           FROM code_sessions WHERE id=$1`, [task.sessionId],
+      )).toEqual([{ status: 'aborted', dispatch_stop_epoch: '1', dispatch_stop_ack_epoch: null, dispatch_stop_run_id: null }]);
+      let stopFrame: Record<string, unknown> | undefined;
+      await vi.waitFor(() => {
+        stopFrame = h.frames.filter((frame) => frame.type === 'code.abort_session').slice(before)
+          .find((frame) => frame.payload?.sessionId === task.sessionId)?.payload;
+        expect(stopFrame).toMatchObject({ sessionId: task.sessionId, stopEpoch: '1' });
+      });
+      const socket = h.workerHub.captureCodeDispatchConnection()!.identity as WebSocket;
+      const hub = h.workerHub as unknown as {
+        handleAbortAck(payload: Record<string, unknown>, socket: WebSocket): Promise<void>;
+      };
+      await hub.handleAbortAck({ sessionId: task.sessionId, stopEpoch: '0', receiptStoreId: h.receiptStoreId }, socket);
+      expect(await h.db.query(`SELECT dispatch_stop_ack_epoch::text FROM code_sessions WHERE id=$1`, [task.sessionId]))
+        .toEqual([{ dispatch_stop_ack_epoch: null }]);
+      await hub.handleAbortAck({ sessionId: task.sessionId, stopEpoch: '1', receiptStoreId: h.receiptStoreId }, socket);
+      expect(await h.db.query(`SELECT dispatch_stop_ack_epoch::text FROM code_sessions WHERE id=$1`, [task.sessionId]))
+        .toEqual([{ dispatch_stop_ack_epoch: '1' }]);
+      const receipts: RevocationReceipt[] = [];
+      usePreciseRevoke(h, receipts);
+      const revoked = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(revoked.statusCode, JSON.stringify(revoked.json())).toBe(200);
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]!.stops).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+  it('旧协议无停止版本的精确中止终态可按过期输入身份确认，且不重复追加停止', async () => {
+    const h = await fixture(false);
+    try {
+      const sessionId = await h.session();
+      const clientMsgId = 'legacy-expired-direct';
+      const sent = await h.post(`sessions/${sessionId}/messages`, { content: 'legacy task', clientMsgId });
+      expect(sent.statusCode, JSON.stringify(sent.json())).toBe(201);
+      await vi.waitFor(async () => expect(await h.db.query(
+        `SELECT dispatch_seq::text, dispatch_transport_state FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`,
+        [sessionId, clientMsgId],
+      )).toEqual([{ dispatch_seq: '1', dispatch_transport_state: 'invoked' }]));
+      await h.bundle.codeSendDispatcher.reconcileSweep(Date.now() + 200_000);
+      expect(await h.db.query(
+        `SELECT dispatch_transport_state, dispatch_close_reason FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`,
+        [sessionId, clientMsgId],
+      )).toEqual([{ dispatch_transport_state: 'receipt_expired', dispatch_close_reason: 'interrupted' }]);
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode, JSON.stringify(response.json())).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
+      expect(await listProjectRevocations(h.db, h.nodeId)).toMatchObject([{
+        projectId: h.projectId,
+        stops: [{
+          sessionId, stopEpoch: '1', runId: null, needsAck: true,
+          clientMsgId, dispatchSeq: '1',
+          expiredInputs: [expect.objectContaining({ clientMsgId, dispatchSeq: '1', runId: null })],
+        }],
+      }]);
+      await vi.waitFor(() => expect(h.workerHub.isOnline()).toBe(false));
+      const replayed = h.frames.length;
+      h.rpcHandlers.set('projects.sync_dirs', async (params) => ({ authorizedDirs: params.authorizedDirs }));
+      await h.connect(undefined, { nodeKey: 'legacy-expired-receipt' });
+      await vi.waitFor(() => expect(h.frames.slice(replayed).find((frame) => frame.type === 'code.abort_session')?.payload)
+        .toMatchObject({ sessionId, stopEpoch: '1' }));
+      expect((await listProjectRevocations(h.db, h.nodeId))[0].stops).toHaveLength(1);
+      h.send('code.stream', {
+        sessionId, clientMsgId, runId: 'legacy-expired-run', dispatchSeq: '1', kind: 'aborted', eventId: 'legacy-expired-aborted',
+      });
+      await vi.waitFor(async () => expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]));
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 describe('P-06 历史规模与索引计划', () => {
   it('2,000 和 20,000 条历史下活动帧固定 SQL 次数，旧轮精准回查', async () => {
     const test = await fixture();

@@ -1453,7 +1453,9 @@ export class WorkerHub {
     const confirmed = synced?.stoppedSessionIds;
     if (synced?.projectId !== projectId || synced.authorizationApplied !== true || !Array.isArray(confirmed) ||
         new Set(confirmed).size !== confirmed.length || !confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id))) return false;
-    await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed, true, stops.at(-1)?.sessionId);
+    await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed.map((sessionId) => ({
+      sessionId, stopEpoch: stops.find((stop) => stop.sessionId === sessionId)!.stopEpoch,
+    })), true, stops.at(-1)?.sessionId);
     return confirmed.length === stops.length;
   }
 
@@ -2151,7 +2153,10 @@ export class WorkerHub {
       if (!session) {
         const stopEpoch = payload.stopEpoch === undefined ? null : readDispatchVersion(payload.stopEpoch);
         if (legacyAbort && this.nodeId && socket && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
-          await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId);
+          // 旧终态无停止版本时可按精确输入身份确认，但仍不得用旧 stopEpoch 确认新版本。
+          await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId, {
+            clientMsgId: frame.clientMsgId, dispatchSeq: frame.dispatchSeq,
+          });
         }
         return;
       }

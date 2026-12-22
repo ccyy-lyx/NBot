@@ -169,6 +169,81 @@ export const PENDING_DIRECT_SUBAGENT_STOP = '子会话已停止，正在结束�
 export const PENDING_SUBAGENT_STOPS = [PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP];
 export const EXPIRED_DISPATCH_RECEIPT = 'receipt_expired';
 
+export interface CodeExpiredDispatchInput {
+  clientMsgId: string;
+  dispatchSeq: string;
+  stopEpoch: string | null;
+  runId: string | null;
+}
+
+/**
+ * 已发布但因送达回执超期封口（receipt_expired）的输入仍可能在 Worker 执行，不能当作未启动。
+ * 精确结束或停止证明只认：同一输入的终态轮次、明确未交外部助手证明，
+ * 或该输入发布代际之后更高停止版本已获确认；过期封口自身写入的 interrupted 轮次与旧版本确认都不算。
+ */
+export function unprovenExpiredDispatchSql(sessionAlias: string, messageAlias: string): string {
+  const s = sessionAlias;
+  const m = messageAlias;
+  return `(
+    ${m}.dispatch_seq IS NOT NULL
+    AND ${m}.dispatch_transport_state = '${EXPIRED_DISPATCH_RECEIPT}'
+    AND NOT (
+      COALESCE(${m}.context_delivery->'notSubmittedToAssistant'->>'v', '') = '1'
+      AND ${m}.context_delivery->'notSubmittedToAssistant'->>'notSubmittedToAssistant' = 'true'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM code_turn_runs ended_run
+      WHERE ended_run.code_session_id = ${m}.code_session_id
+        AND ended_run.client_msg_id = ${m}.client_msg_id
+        AND (ended_run.dispatch_seq IS NULL OR ended_run.dispatch_seq = ${m}.dispatch_seq)
+        AND (${m}.dispatch_run_id IS NULL OR ended_run.run_id = ${m}.dispatch_run_id)
+        AND ended_run.status IN ('done', 'error', 'aborted', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+    )
+    AND NOT (
+      ${m}.dispatch_stop_epoch IS NOT NULL
+      AND COALESCE(${s}.dispatch_stop_epoch, 0) > ${m}.dispatch_stop_epoch
+      AND COALESCE(${s}.dispatch_stop_ack_epoch, 0) >= COALESCE(${s}.dispatch_stop_epoch, 0)
+    )
+  )`;
+}
+
+/** 会话行已锁定时读取尚无精确停止证明的过期未知送达输入，并保留唯一可确认的 runId 与输入身份。 */
+export async function findUnprovenExpiredCodeDispatches(tx: DbTx, sessionId: string): Promise<CodeExpiredDispatchInput[]> {
+  const rows = await tx.query<{
+    client_msg_id: string;
+    dispatch_seq: string;
+    dispatch_stop_epoch: string | number | null;
+    run_id: string | null;
+  }>(
+    `SELECT m.client_msg_id, m.dispatch_seq::text AS dispatch_seq, m.dispatch_stop_epoch,
+            COALESCE(
+              m.dispatch_run_id,
+              (SELECT CASE WHEN COUNT(DISTINCT r.run_id) = 1 THEN MIN(r.run_id) END
+                 FROM code_turn_runs r
+                WHERE r.code_session_id = m.code_session_id
+                  AND r.client_msg_id = m.client_msg_id
+                  AND (r.dispatch_seq IS NULL OR r.dispatch_seq = m.dispatch_seq))
+            ) AS run_id
+       FROM code_sessions s JOIN code_messages m ON m.code_session_id = s.id
+      WHERE s.id = $1 AND ${unprovenExpiredDispatchSql('s', 'm')}
+      ORDER BY m.dispatch_seq, m.client_msg_id, m.id
+      FOR UPDATE OF m`, [sessionId]);
+  const seen = new Set<string>();
+  const inputs: CodeExpiredDispatchInput[] = [];
+  for (const row of rows) {
+    const key = `${row.client_msg_id}\u0000${row.dispatch_seq}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    inputs.push({
+      clientMsgId: row.client_msg_id,
+      dispatchSeq: row.dispatch_seq,
+      stopEpoch: row.dispatch_stop_epoch == null ? null : String(row.dispatch_stop_epoch),
+      runId: row.run_id,
+    });
+  }
+  return inputs;
+}
+
 // 恢复的运输状态不属于对外的 provider 元数据。旧版本没有这个标记，仍按可能送达处理。
 export const RECOVERY_DISPATCH_KEY = 'nbotRecoveryDispatch';
 type RecoveryTransport = 'preparing' | 'call_pending' | 'settled';
@@ -390,6 +465,7 @@ export interface CodeStopResult {
   abortedApprovalIds: string[];
   closedQuestionIds: string[];
   canceledQueue: Array<{ id: string; client_msg_id: string; run_id: string | null; error: string }>;
+  expiredInputs?: CodeExpiredDispatchInput[];
   attention?: AttentionChange;
 }
 
@@ -420,16 +496,23 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   if (!slot) return null;
   const alreadyPending = codeStopPending(slot);
   const epoch = alreadyPending ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
-  const runId = alreadyPending ? slot.dispatch_stop_run_id : slot.active_run_id ?? slot.dispatch_stop_run_id;
   const [lease] = await tx.query<{ id: string; client_msg_id: string; lease_transport_state: string | null }>(
     `SELECT id, client_msg_id, lease_transport_state FROM code_send_queue WHERE code_session_id = $1 AND status = 'sending'
       ORDER BY position, created_at, id LIMIT 1 FOR UPDATE`, [sessionId]
   );
   const active = slot.active_dispatch_client_msg_id
     ? await readCodeDispatchInput(tx, sessionId, slot.active_dispatch_client_msg_id) : undefined;
+  // 过期未知送达的已发布输入仍需物理停止证据；已待确认的停止保留原版本与 runId，不中途改写。
+  const expiredInputs = await findUnprovenExpiredCodeDispatches(tx, sessionId);
+  const expiredRunIds = [...new Set(expiredInputs.flatMap(({ runId }) => runId ? [runId] : []))];
+  const expiredRunId = expiredRunIds.length === 1 ? expiredRunIds[0]! : null;
+  const runId = alreadyPending
+    ? slot.dispatch_stop_run_id
+    : slot.active_run_id ?? slot.dispatch_stop_run_id ?? expiredRunId;
   // 恢复 RPC 可能已经交给本机，此时没有活动槽也必须同步新停止版本。
   const recoveryState = recoveryTransport(slot);
-  const needsAck = requireWorkerAck || alreadyPending || recoveryState === 'call_pending' || Boolean(runId || (active &&
+  const needsAck = requireWorkerAck || alreadyPending || expiredInputs.length > 0 ||
+    recoveryState === 'call_pending' || Boolean(runId || (active &&
     ['call_pending', 'invoked', 'acknowledged'].includes(active.dispatch_transport_state ?? '')) ||
     (lease && lease.lease_transport_state === null));
 
@@ -490,7 +573,8 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
     attention = batched.change;
   }
   return { sessionId, epoch, runId, stopRequestedAt: updated.stop_requested_at, needsAck,
-    workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds, closedQuestionIds, attention };
+    workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds, closedQuestionIds,
+    ...(expiredInputs.length ? { expiredInputs } : {}), attention };
 }
 
 export function sendCodeDispatchStop(

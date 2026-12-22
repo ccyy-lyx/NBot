@@ -75,8 +75,8 @@ import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
-  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, withCodeSessionDispatch, withCodeSessionDispatches,
-  withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
+  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, unprovenExpiredDispatchSql,
+  withCodeSessionDispatch, withCodeSessionDispatches, withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
@@ -90,7 +90,7 @@ import {
   assertFrozenContextDispatch, assertNoForeignProjectOccupancy, CodeSessionContextService, contextError, contextExclusionIds,
   freezeContextExclusions, initialContextDelivery, loadContextScope, readContextDelivery,
 } from '../services/codeSessionContext.js';
-import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
+import { findProjectRevocationNode, persistProjectRevocation, PROJECT_REVOCATIONS_KEY } from '../services/codeProjectRevocations.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -1106,11 +1106,16 @@ export function registerCodeRoutes(
               const lockedSessions = await tx.query<{ id: string }>(
                 'SELECT id FROM code_sessions WHERE project_id=$1 ORDER BY id FOR UPDATE', [id]);
               const removedSessionIds = lockedSessions.map(({ id: sessionId }) => sessionId);
+              // 锁定项目行后再扫描；与既有会话锁顺序一致，停止证据先于项目级联删除持久化。
+              const [lockedProject] = await tx.query<{ id: string }>(
+                'SELECT id FROM authorized_projects WHERE id=$1 FOR UPDATE', [id]);
+              if (!lockedProject) return null;
               const active = await tx.query<{ id: string; recovered: boolean }>(`SELECT s.id, s.recovery_status='recovered' AS recovered
                 FROM code_sessions s WHERE s.project_id=$1 AND (
                 s.status IN ('running','waiting_approval','waiting_question','waiting_subagent') OR s.recovery_status IN ('recovering','recovered') OR
                 s.provider_meta->'${RECOVERY_DISPATCH_KEY}'->>'state'='call_pending' OR s.active_run_id IS NOT NULL OR
                 s.active_dispatch_client_msg_id IS NOT NULL OR s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch,0) OR
+                EXISTS (SELECT 1 FROM code_messages m WHERE m.code_session_id=s.id AND ${unprovenExpiredDispatchSql('s', 'm')}) OR
                 EXISTS (SELECT 1 FROM code_send_queue q WHERE q.code_session_id=s.id AND q.status='sending') OR
                 EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id=s.id AND ${sourceActivitySql('s', 'a')}) OR
                 EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id=s.id AND ${sourceActivitySql('s', 'q')})) ORDER BY s.id`, [id]);
@@ -1118,11 +1123,20 @@ export function registerCodeRoutes(
                 const stop = await writeCodeDispatchStop(tx, sessionId, true, recovered, true);
                 if (stop) stopped.push(stop);
               }
+              const stops = [...new Map(stopped
+                .filter(({ needsAck }) => needsAck)
+                .map(({ sessionId, epoch, runId, expiredInputs }) => {
+                  const single = expiredInputs?.length === 1 ? expiredInputs[0]! : undefined;
+                  return [sessionId, {
+                    sessionId, stopEpoch: epoch, runId, needsAck: true,
+                    ...(single ? { clientMsgId: single.clientMsgId, dispatchSeq: single.dispatchSeq } : {}),
+                    ...(expiredInputs?.length ? { expiredInputs } : {}),
+                  }] as const;
+                })).values()];
+              await persistProjectRevocation(tx, nodeId, { projectId: id, stops });
               const [deleted] = await tx.query('DELETE FROM authorized_projects WHERE id=$1 RETURNING id', [id]);
-              const attention = deleted ? await recordProjectRevocation(tx, nodeId, {
-                projectId: id,
-                stops: stopped.filter(({ needsAck }) => needsAck).map(({ sessionId, epoch, runId, needsAck }) => ({ sessionId, stopEpoch: epoch, runId, needsAck })),
-              }, removedSessionIds) : undefined;
+              if (!deleted) throw new Error('授权项目在撤权事务内已被删除');
+              const attention = await invalidateAttentionVisibility(tx, { sessionIds: removedSessionIds });
               return { stopped, attention };
             });
           });
