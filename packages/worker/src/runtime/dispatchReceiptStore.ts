@@ -40,6 +40,8 @@ export interface DispatchReceipt {
   dispatchSeq: string;
   stopEpoch: string;
   runId: string;
+  /** M2/S10：开始执行证明；必须在真正交给外部助手/启动进程之前持久落盘，缺省表示尚未开始。 */
+  startedAt?: string;
   contextDelivery?: StoredContextDelivery;
 }
 
@@ -58,6 +60,8 @@ interface StoreFile {
   id: string;
   sessions: SessionWatermark[];
   receipts: DispatchReceipt[];
+  /** M2/S10：等待原安装补交停工证据的会话（命中会话不得用普通 abort_ack 代替，也不受收据淘汰）。 */
+  pendingStopEvidence?: string[];
 }
 
 function validWatermark(entry: SessionWatermark): boolean {
@@ -99,6 +103,8 @@ function validReceipt(entry: DispatchReceipt): boolean {
   return typeof entry?.sessionId === 'string' && typeof entry.clientMsgId === 'string' &&
     typeof entry.runId === 'string' && readDispatchVersion(entry.dispatchSeq) !== null &&
     readDispatchVersion(entry.stopEpoch) !== null &&
+    (entry.startedAt === undefined ||
+      (typeof entry.startedAt === 'string' && Number.isFinite(Date.parse(entry.startedAt)))) &&
     (entry.contextDelivery === undefined || validStoredContextDelivery(entry.contextDelivery));
 }
 
@@ -165,6 +171,55 @@ export class DispatchReceiptStore {
     });
   }
 
+  /** M2/S10：读回待补证会话集合（由 Worker 从运行目录清单装载后写入）。 */
+  getPendingStopEvidence(): string[] {
+    return [...(this.state?.pendingStopEvidence ?? [])];
+  }
+
+  /** M2/S10：标记待补证会话；命中会话拒绝新派发、拒绝普通 abort_ack 且收据不被条数上限淘汰。 */
+  async markStopEvidencePending(sessionIds: string[], receiptStoreId: string): Promise<boolean> {
+    return this.withCurrent(async (state) => {
+      if (state.id !== receiptStoreId) return false;
+      const current = new Set(state.pendingStopEvidence ?? []);
+      const before = current.size;
+      for (const sessionId of sessionIds) {
+        if (typeof sessionId === 'string' && /^[a-f\d-]{36}$/i.test(sessionId)) current.add(sessionId.toLowerCase());
+      }
+      if (current.size === before) return true;
+      state.pendingStopEvidence = [...current].sort();
+      await this.write(state);
+      return true;
+    });
+  }
+
+  /**
+   * M2/S10：补证获中枢确认后推进本地账本并解除会话阻塞。
+   * 只做已确认版本的推进（stopAckEpoch 追平），绝不在提交前伪造确认。
+   */
+  async confirmStopEvidence(sessionId: string, epoch: string, receiptStoreId: string): Promise<boolean> {
+    const version = readDispatchVersion(epoch);
+    if (!version || version === '0') return false;
+    return this.withCurrent(async (state) => {
+      if (state.id !== receiptStoreId) return false;
+      const session = this.getOrCreateSession(state, sessionId);
+      const nextEpoch = BigInt(version) > BigInt(session.stopEpoch) ? version : session.stopEpoch;
+      const nextAck = BigInt(version) > BigInt(session.stopAckEpoch) ? version : session.stopAckEpoch;
+      const changed =
+        session.stopEpoch !== nextEpoch ||
+        session.stopAckEpoch !== nextAck ||
+        session.stopRunId !== undefined ||
+        state.pendingStopEvidence?.includes(sessionId) === true;
+      session.stopEpoch = nextEpoch;
+      session.stopAckEpoch = nextAck;
+      if (BigInt(nextAck) >= BigInt(nextEpoch)) delete session.stopRunId;
+      if (state.pendingStopEvidence) {
+        state.pendingStopEvidence = state.pendingStopEvidence.filter((id) => id !== sessionId);
+      }
+      if (changed) await this.write(state);
+      return true;
+    });
+  }
+
   getStop(sessionId: string): { stopEpoch: string; stopAckEpoch: string; stopRunId?: string } {
     const session = this.state?.sessions.find((item) => item.sessionId === sessionId);
     return { stopEpoch: session?.stopEpoch ?? '0', stopAckEpoch: session?.stopAckEpoch ?? '0',
@@ -202,6 +257,8 @@ export class DispatchReceiptStore {
       if (state.id !== receiptStoreId) return null;
       const previous = state.receipts.find((entry) => entry.sessionId === receipt.sessionId && entry.clientMsgId === receipt.clientMsgId);
       if (previous) return { receipt: previous, first: false };
+      // M2/S10：待补证会话的停止门未解除前拒绝任何新派发（不接单、不写收据、不启动）。
+      if (state.pendingStopEvidence?.includes(receipt.sessionId)) return null;
       const session = this.getOrCreateSession(state, receipt.sessionId);
       if (BigInt(receipt.dispatchSeq) <= BigInt(session.dispatchSeq) ||
           BigInt(receipt.stopEpoch) < BigInt(session.stopEpoch) || session.stopEpoch !== session.stopAckEpoch) return null;
@@ -211,9 +268,46 @@ export class DispatchReceiptStore {
       session.stopEpoch = receipt.stopEpoch;
       session.stopAckEpoch = receipt.stopEpoch;
       state.receipts.push(receipt);
-      if (state.receipts.length > MAX_RECEIPTS) state.receipts.shift();
+      // 条数淘汰绝不丢弃待补证会话的收据（它们仍被停工账本引用）。
+      while (state.receipts.length > MAX_RECEIPTS) {
+        const pinned = new Set(state.pendingStopEvidence ?? []);
+        const index = state.receipts.findIndex((entry) => !pinned.has(entry.sessionId));
+        if (index < 0) break;
+        state.receipts.splice(index, 1);
+      }
       await this.write(state);
       return { receipt, first: true };
+    });
+  }
+
+  /**
+   * M2/S10：执行前持久记录开始执行证明；必须在接触外部助手/启动子进程之前成功落盘。
+   * 返回 false 表示同键收据不存在或账本号不匹配，调用方必须放弃执行。
+   */
+  async markStarted(
+    sessionId: string,
+    clientMsgId: string,
+    dispatchSeq: string,
+    receiptStoreId: string
+  ): Promise<boolean> {
+    return this.withCurrent(async (state) => {
+      if (state.id !== receiptStoreId) return false;
+      const receipt = state.receipts.find((entry) =>
+        entry.sessionId === sessionId && entry.clientMsgId === clientMsgId);
+      if (!receipt || receipt.dispatchSeq !== dispatchSeq) return false;
+      if (receipt.startedAt !== undefined) return true;
+      receipt.startedAt = new Date().toISOString();
+      await this.write(state);
+      return true;
+    });
+  }
+
+  /** M2/S10：按会话与输入键读取收据（供停止/补证诊断核对开始执行证明）。 */
+  async getReceipt(sessionId: string, clientMsgId: string): Promise<DispatchReceipt | undefined> {
+    return this.withCurrent(async (state) => {
+      const receipt = state.receipts.find((entry) =>
+        entry.sessionId === sessionId && entry.clientMsgId === clientMsgId);
+      return receipt ? { ...receipt } : undefined;
     });
   }
 
@@ -369,7 +463,13 @@ export class DispatchReceiptStore {
     }
     if (state?.version === 1 && state.installId === this.installId && typeof state.id === 'string' &&
         /^[a-f\d-]{36}$/i.test(state.id) && Array.isArray(state.sessions) && state.sessions.every(validWatermark) &&
-        Array.isArray(state.receipts) && state.receipts.every(validReceipt)) return state;
+        Array.isArray(state.receipts) && state.receipts.every(validReceipt) &&
+        (state.pendingStopEvidence === undefined ||
+          (Array.isArray(state.pendingStopEvidence) &&
+            state.pendingStopEvidence.every((id) => typeof id === 'string' && /^[a-f\d-]{36}$/i.test(id))))) {
+      if (state.pendingStopEvidence) state.pendingStopEvidence = [...new Set(state.pendingStopEvidence)].sort();
+      return state;
+    }
     return undefined;
   }
 

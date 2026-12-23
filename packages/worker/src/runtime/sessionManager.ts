@@ -319,6 +319,23 @@ export class SessionManager {
   /** 断线/停机：关闭全部运行时并清理挂起请求 */
   public async closeAll(reason: string): Promise<void> {
     this.closed = true;
+    await this.teardownAll(reason);
+  }
+
+  /**
+   * M2/S10：执行许可关闭/到期时立即中断全部在途会话与挂起请求，但**不**永久关闭管理器：
+   * 同一进程后续拿到新许可仍可重新打开会话，且旧会话实例绝不残留复用。
+   */
+  public async interruptAll(reason: string): Promise<void> {
+    await this.teardownAll(reason);
+  }
+
+  /** M2/S10：当前仍登记在管理器中的会话标识（供执行门关闭与诊断核对）。 */
+  public activeSessionIds(): string[] {
+    return [...this.entries.keys()];
+  }
+
+  private async teardownAll(reason: string): Promise<void> {
     const all = [...this.entries.values()];
     this.entries.clear();
     await Promise.all(

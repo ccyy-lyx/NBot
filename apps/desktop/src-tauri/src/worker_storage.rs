@@ -31,6 +31,13 @@ const SIGNING_KEY_FILE: &str = "signing-key.dpapi";
 const PENDING_PAIRING_FILE: &str = "pending-pairing.dpapi";
 const CREDENTIAL_FILE: &str = "credential.dpapi";
 const IDENTITY_FILE: &str = "device-identity.json";
+/// M2/S10 停工账本：同一分区受保护密文，信封只绑定 `(kind, base, owner)`，条目自带安装号，
+/// 使显式重配/换发后仍保留历史待补证记录，不被常规派发收据的 500 条淘汰影响。
+pub const STOP_LEDGER_RECORD_KIND: &str = "stop-ledger";
+const STOP_LEDGER_FILE: &str = "stop-ledger.dpapi";
+pub const STOP_LEDGER_VERSION: u32 = 1;
+pub const STOP_LEDGER_MAX_ENTRIES: usize = 128;
+const STOP_LEDGER_MAX_TEXT_CHARS: usize = 160;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -765,6 +772,244 @@ impl PendingPairingRecord {
     }
 }
 
+/// 非负十进制版本号字符串（与 Worker 派发账本 `readDispatchVersion` 同口径）。
+pub fn is_canonical_version(value: &str) -> bool {
+    if value.is_empty() || value.len() > 19 {
+        return false;
+    }
+    if value == "0" {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    if bytes[0] == b'0' {
+        return false;
+    }
+    bytes.iter().all(|byte| byte.is_ascii_digit())
+}
+
+/// 单条停工账本记录：原始派发键 + Job 关联 + 停止意图 + 进程归零后的停止事实 + 停止水位/补证进度。
+/// 本结构只含非秘密标识、枚举、时间与摘要；不保存凭证、签名原文或正文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopLedgerEntry {
+    pub install_id: String,
+    pub receipt_store_id: String,
+    pub session_id: String,
+    pub client_msg_id: String,
+    pub dispatch_seq: String,
+    pub run_id: String,
+    /// 原派发帧携带的停止版本（S9 原键之一）
+    pub stop_epoch: String,
+    pub connection_id: String,
+    /// accepted | started | stopping | stopped | finished
+    pub phase: String,
+    pub accepted_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    /// done | error | aborted
+    pub finish_outcome: Option<String>,
+    pub stop_intent_at: Option<String>,
+    pub stop_reason: Option<String>,
+    /// 真实活动进程归零的确认时间（只有此时才写停止结果）
+    pub stop_zero_at: Option<String>,
+    /// interrupted | canceled | unknown
+    pub outcome: Option<String>,
+    /// executed_and_stopped | proven_not_started | insufficient_evidence
+    pub outcome_basis: Option<String>,
+    /// 停止水位：先持久推进到原轮挑战水位才提交补证
+    pub stop_watermark: String,
+    pub hub_stop_epoch: Option<String>,
+    /// 证据摘要（32 字节 SHA-256 的 base64url），纳入规范签名
+    pub evidence_digest: Option<String>,
+    /// unconfirmed | confirmed
+    pub confirmation: String,
+    pub hub_receipt_id: Option<String>,
+    pub confirmed_at: Option<String>,
+    /// 最近一次补证失败的错误码（仅领域码，不含任何秘密或正文）
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+fn valid_optional_text(value: &Option<String>) -> bool {
+    match value {
+        None => true,
+        Some(text) => {
+            !text.is_empty()
+                && text.chars().count() <= STOP_LEDGER_MAX_TEXT_CHARS
+                && !text.chars().any(|ch| (ch as u32) <= 0x1f || ch == '\u{7f}')
+        }
+    }
+}
+
+impl StopLedgerEntry {
+    /// 结构性校验；任何字段越界或枚举未知都按记录损坏拒绝，避免把脏账本当作停止证据。
+    pub fn validate(&self) -> Result<(), StorageError> {
+        let corrupt = |detail: &str| StorageError::new(StorageErrorKind::Corrupt, detail);
+        if !is_canonical_uuid(&self.install_id)
+            || !is_canonical_uuid(&self.receipt_store_id)
+            || !is_canonical_uuid(&self.session_id)
+            || !is_canonical_uuid(&self.run_id)
+            || !is_canonical_uuid(&self.connection_id)
+        {
+            return Err(corrupt("停工账本记录标识无效"));
+        }
+        if self.client_msg_id.is_empty()
+            || self.client_msg_id.chars().count() > 64
+            || self.client_msg_id.contains('\0')
+            || self.run_id.contains('\0')
+        {
+            return Err(corrupt("停工账本原输入字段无效"));
+        }
+        if !is_canonical_version(&self.dispatch_seq)
+            || self.dispatch_seq == "0"
+            || !is_canonical_version(&self.stop_epoch)
+            || !is_canonical_version(&self.stop_watermark)
+        {
+            return Err(corrupt("停工账本版本号字段无效"));
+        }
+        if !matches!(
+            self.phase.as_str(),
+            "accepted" | "started" | "stopping" | "stopped" | "finished"
+        ) {
+            return Err(corrupt("停工账本阶段无效"));
+        }
+        if !matches!(self.confirmation.as_str(), "unconfirmed" | "confirmed") {
+            return Err(corrupt("停工账本补证状态无效"));
+        }
+        if let Some(outcome) = &self.outcome {
+            if !matches!(outcome.as_str(), "interrupted" | "canceled" | "unknown") {
+                return Err(corrupt("停工账本停止结果无效"));
+            }
+        }
+        if let Some(basis) = &self.outcome_basis {
+            if !matches!(
+                basis.as_str(),
+                "executed_and_stopped" | "proven_not_started" | "insufficient_evidence"
+            ) {
+                return Err(corrupt("停工账本停止依据无效"));
+            }
+        }
+        if let Some(finish) = &self.finish_outcome {
+            if !matches!(finish.as_str(), "done" | "error" | "aborted") {
+                return Err(corrupt("停工账本完成结果无效"));
+            }
+        }
+        if let Some(digest) = &self.evidence_digest {
+            if !is_base64url_len(digest, 43) {
+                return Err(corrupt("停工账本证据摘要无效"));
+            }
+        }
+        if let Some(receipt) = &self.hub_receipt_id {
+            if !is_canonical_uuid(receipt) {
+                return Err(corrupt("停工账本回执标识无效"));
+            }
+        }
+        if let Some(hub_epoch) = &self.hub_stop_epoch {
+            if !is_canonical_version(hub_epoch) || hub_epoch == "0" {
+                return Err(corrupt("停工账本中枢停止版本无效"));
+            }
+        }
+        if self.accepted_at.is_empty() || self.updated_at.is_empty() {
+            return Err(corrupt("停工账本缺少时间字段"));
+        }
+        for value in [
+            &self.started_at,
+            &self.finished_at,
+            &self.stop_intent_at,
+            &self.stop_reason,
+            &self.stop_zero_at,
+            &self.confirmed_at,
+            &self.last_error,
+        ] {
+            if let Some(text) = value {
+                if text.is_empty()
+                    || text.chars().count() > STOP_LEDGER_MAX_TEXT_CHARS
+                    || !valid_optional_text(&Some(text.clone()))
+                {
+                    return Err(corrupt("停工账本时间或原因字段无效"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 尚在运行/待停状态，进程归零前不得写停止事实。
+    pub fn is_active_for_stop(&self) -> bool {
+        matches!(self.phase.as_str(), "accepted" | "started" | "stopping")
+    }
+
+    /// 已有可提交的停止事实但尚未获 Hub 确认：跨重启保留、不被收据条数淘汰。
+    pub fn needs_evidence(&self) -> bool {
+        self.phase == "stopped"
+            && self.confirmation != "confirmed"
+            && matches!(self.outcome.as_deref(), Some("interrupted") | Some("canceled"))
+    }
+}
+
+/// 分区级停工账本记录（版本 + 条目）；未确认条目永远保留，已确认/已完成旧条目超过上限才修剪。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopLedgerRecord {
+    pub version: u32,
+    pub entries: Vec<StopLedgerEntry>,
+}
+
+impl StopLedgerRecord {
+    pub fn empty() -> Self {
+        Self {
+            version: STOP_LEDGER_VERSION,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.version != STOP_LEDGER_VERSION {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "停工账本版本不受支持",
+            ));
+        }
+        if self.entries.len() > STOP_LEDGER_MAX_ENTRIES {
+            return Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "停工账本条目数超过上限",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for entry in &self.entries {
+            entry.validate()?;
+            if !seen.insert(entry.run_id.as_str()) {
+                return Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "停工账本存在重复运行标识",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 超上限时只修剪已确认/已完成的旧条目；未获 Hub 确认的待补证条目一律保留。
+    pub fn prune(&mut self) {
+        if self.entries.len() <= STOP_LEDGER_MAX_ENTRIES {
+            return;
+        }
+        let mut removable: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.needs_evidence() && entry.is_active_for_stop() == false)
+            .map(|(index, _)| index)
+            .collect();
+        removable.sort_by(|a, b| self.entries[*a].updated_at.cmp(&self.entries[*b].updated_at));
+        let excess = self.entries.len() - STOP_LEDGER_MAX_ENTRIES;
+        let mut drop_indices: Vec<usize> = removable.into_iter().take(excess).collect();
+        drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for index in drop_indices {
+            self.entries.remove(index);
+        }
+    }
+}
+
 /// 密文封装：上下文字段明文保存便于绑定核对，真实机密只在 DPAPI 密文中。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1319,7 +1564,35 @@ impl PartitionStorage {
         }
     }
 
+    /// 读取本分区停工账本；不存在返回空账本。损坏或上下文不符一律报错，绝不静默丢失等待补证事实。
+    pub fn load_stop_ledger(&self) -> Result<StopLedgerRecord, StorageError> {
+        let Some((envelope, plaintext)) =
+            self.load_record(STOP_LEDGER_RECORD_KIND, STOP_LEDGER_FILE)?
+        else {
+            return Ok(StopLedgerRecord::empty());
+        };
+        if envelope.install_id.is_some() || envelope.revision.is_some() {
+            return Err(StorageError::new(
+                StorageErrorKind::ContextMismatch,
+                "停工账本记录上下文不符",
+            ));
+        }
+        let record: StopLedgerRecord = serde_json::from_slice(&plaintext)
+            .map_err(|_| StorageError::new(StorageErrorKind::Corrupt, "停工账本记录损坏"))?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// 原子保存并回读校验停工账本密文；写入失败时调用方不得宣告已停或提交补证。
+    pub fn save_stop_ledger(&self, record: &StopLedgerRecord) -> Result<(), StorageError> {
+        record.validate()?;
+        let payload = serde_json::to_vec(record)
+            .map_err(|_| StorageError::new(StorageErrorKind::Corrupt, "序列化停工账本失败"))?;
+        self.save_record(STOP_LEDGER_RECORD_KIND, STOP_LEDGER_FILE, None, None, &payload)
+    }
+
     /// 显式主人确认后的全新配对：清空本分区密钥、凭证与未决申请，绝不触碰其他分区。
+    /// 停工账本（待补证记录）刻意保留：显式重配后仍需按原安装号核对历史停工事实。
     pub fn wipe_partition(&self) -> Result<(), StorageError> {
         for file_name in [
             SIGNING_KEY_FILE,
@@ -1371,18 +1644,32 @@ fn atomic_replace_file(temp: &Path, target: &Path) -> Result<(), StorageError> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        MoveFileExW(
-            windows::core::PCWSTR(temp_wide.as_ptr()),
-            windows::core::PCWSTR(target_wide.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-        .map_err(|error| {
-            StorageError::new(
-                StorageErrorKind::Io,
-                format!("原子替换安全存储文件失败（Win32 {}）", error.code().0),
+    // Windows 上目标文件被短暂读取（扫描器、备份、测试轮询）时会返回共享冲突/拒绝访问；
+    // 与 Worker 账本写入同口径做有限次退避重试，仍失败才报错（绝不跳过回读校验）。
+    let mut attempt = 0u32;
+    loop {
+        let result = unsafe {
+            MoveFileExW(
+                windows::core::PCWSTR(temp_wide.as_ptr()),
+                windows::core::PCWSTR(target_wide.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
-        })
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let win32 = (error.code().0 as u32) & 0xFFFF;
+                let transient = matches!(win32, 5 | 32 | 33);
+                if !transient || attempt >= 6 {
+                    return Err(StorageError::new(
+                        StorageErrorKind::Io,
+                        format!("原子替换安全存储文件失败（Win32 {}）", error.code().0),
+                    ));
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            }
+        }
     }
 }
 

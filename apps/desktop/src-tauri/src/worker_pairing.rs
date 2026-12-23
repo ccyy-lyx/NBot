@@ -881,6 +881,22 @@ fn fingerprint_from_public(public_key_b64: &str) -> Result<String, PairingError>
     Ok(public_key_fingerprint(&bytes))
 }
 
+/// M2/S10：用本机 DPAPI 保护的安装私钥对规范原文（如停工证据提交原文）签名。
+/// 返回 64 字节 Ed25519 签名的 base64url 编码；密钥材料校验失败或原文异常一律返回错误，绝不输出私钥。
+pub fn sign_installation_message(
+    material: &crate::worker_storage::SigningKeyMaterial,
+    message: &[u8],
+) -> Result<String, PairingError> {
+    material.validate().map_err(storage_error)?;
+    let view = SigningKeyMaterialView {
+        private_key_seed: &material.private_key_seed,
+        public_key: &material.public_key,
+    };
+    let signing_key = decode_signing_key(&view)?;
+    let signature = signing_key.sign(message);
+    Ok(base64url_encode(&signature.to_bytes()))
+}
+
 fn storage_error_corrupt() -> PairingError {
     PairingError::new(PairingErrorKind::Storage, "本机安装密钥材料格式无效")
 }

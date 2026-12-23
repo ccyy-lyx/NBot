@@ -5,7 +5,7 @@
 //! 3. 严格限制单行长度与字段集合，未知帧/超长帧/非法标识只记协议违例，不写日志泄露载荷。
 //! 与 `packages/worker/src/cli.ts::createDeviceTicketPipeBridge` 的协议保持逐字段一致。
 
-use crate::worker_storage::{is_base64url_len, is_canonical_uuid};
+use crate::worker_storage::{is_base64url_len, is_canonical_uuid, is_canonical_version};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -17,6 +17,8 @@ use zeroize::Zeroize;
 /// 单行管道消息上限（字节）；与 Worker 侧 16K 字符上限同口径并更保守。
 pub const MAX_PIPE_LINE_BYTES: usize = 16 * 1024;
 const MAX_ERROR_TEXT_CHARS: usize = 200;
+/// 执行许可帧的 expiresInMs 上限：本机截止固定 15 秒，仅接受不超过 2 倍的合法宣传值。
+pub const MAX_PERMIT_EXPIRES_IN_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipeError {
@@ -71,12 +73,82 @@ impl RegisteredPayload {
     }
 }
 
+/// M2/S10 执行许可帧（`worker.permit_challenge` / `worker.permit_granted` 的转发负载）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermitFramePayload {
+    pub connection_id: String,
+    pub sequence: u64,
+    pub challenge_id: String,
+    pub expires_in_ms: u64,
+}
+
+impl PermitFramePayload {
+    pub fn validate(&self) -> Result<(), PipeError> {
+        if !is_canonical_uuid(&self.connection_id) {
+            return Err(PipeError::InvalidFields("connectionId"));
+        }
+        if self.sequence == 0 {
+            return Err(PipeError::InvalidFields("sequence"));
+        }
+        if !is_canonical_uuid(&self.challenge_id) {
+            return Err(PipeError::InvalidFields("challengeId"));
+        }
+        if self.expires_in_ms == 0 || self.expires_in_ms > MAX_PERMIT_EXPIRES_IN_MS {
+            return Err(PipeError::InvalidFields("expiresInMs"));
+        }
+        Ok(())
+    }
+}
+
+/// 执行前持久关联负载：S9 原键（receiptStoreId/sessionId/clientMsgId/dispatchSeq/runId/stopEpoch）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobAcceptedPayload {
+    pub receipt_store_id: String,
+    pub session_id: String,
+    pub client_msg_id: String,
+    pub dispatch_seq: String,
+    pub run_id: String,
+    pub stop_epoch: String,
+}
+
+impl JobAcceptedPayload {
+    pub fn validate(&self) -> Result<(), PipeError> {
+        if !is_canonical_uuid(&self.receipt_store_id) {
+            return Err(PipeError::InvalidFields("receiptStoreId"));
+        }
+        if !is_canonical_uuid(&self.session_id) {
+            return Err(PipeError::InvalidFields("sessionId"));
+        }
+        if self.client_msg_id.is_empty()
+            || self.client_msg_id.chars().count() > 64
+            || self.client_msg_id.contains('\0')
+        {
+            return Err(PipeError::InvalidFields("clientMsgId"));
+        }
+        if !is_canonical_version(&self.dispatch_seq) || self.dispatch_seq == "0" {
+            return Err(PipeError::InvalidFields("dispatchSeq"));
+        }
+        if !is_canonical_uuid(&self.run_id) {
+            return Err(PipeError::InvalidFields("runId"));
+        }
+        if !is_canonical_version(&self.stop_epoch) {
+            return Err(PipeError::InvalidFields("stopEpoch"));
+        }
+        Ok(())
+    }
+}
+
 /// 从 Worker 收到的管道消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerPipeIncoming {
     TicketRequest { request_id: String },
     Registered(RegisteredPayload),
     Unregistered,
+    PermitChallenge(PermitFramePayload),
+    PermitGranted(PermitFramePayload),
+    JobAccepted(JobAcceptedPayload),
+    JobStarted { run_id: String },
+    JobFinished { run_id: String, outcome: String },
 }
 
 fn ensure_exact_keys(
@@ -145,6 +217,104 @@ pub fn parse_worker_line(line: &str) -> Result<WorkerPipeIncoming, PipeError> {
             ensure_exact_keys(object, &["type"])?;
             Ok(WorkerPipeIncoming::Unregistered)
         }
+        "permit.challenge" | "permit.granted" => {
+            ensure_exact_keys(
+                object,
+                &["type", "connectionId", "sequence", "challengeId", "expiresInMs"],
+            )?;
+            let connection_id = object
+                .get("connectionId")
+                .and_then(|value| value.as_str())
+                .ok_or(PipeError::InvalidFields("connectionId"))?;
+            let sequence = object
+                .get("sequence")
+                .and_then(|value| value.as_u64())
+                .ok_or(PipeError::InvalidFields("sequence"))?;
+            let challenge_id = object
+                .get("challengeId")
+                .and_then(|value| value.as_str())
+                .ok_or(PipeError::InvalidFields("challengeId"))?;
+            let expires_in_ms = object
+                .get("expiresInMs")
+                .and_then(|value| value.as_u64())
+                .ok_or(PipeError::InvalidFields("expiresInMs"))?;
+            let payload = PermitFramePayload {
+                connection_id: connection_id.to_string(),
+                sequence,
+                challenge_id: challenge_id.to_string(),
+                expires_in_ms,
+            };
+            payload.validate()?;
+            Ok(if message_type == "permit.challenge" {
+                WorkerPipeIncoming::PermitChallenge(payload)
+            } else {
+                WorkerPipeIncoming::PermitGranted(payload)
+            })
+        }
+        "job.accepted" => {
+            ensure_exact_keys(
+                object,
+                &[
+                    "type",
+                    "receiptStoreId",
+                    "sessionId",
+                    "clientMsgId",
+                    "dispatchSeq",
+                    "runId",
+                    "stopEpoch",
+                ],
+            )?;
+            let field = |name: &'static str| -> Result<&str, PipeError> {
+                object
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .ok_or(PipeError::InvalidFields(name))
+            };
+            let payload = JobAcceptedPayload {
+                receipt_store_id: field("receiptStoreId")?.to_string(),
+                session_id: field("sessionId")?.to_string(),
+                client_msg_id: field("clientMsgId")?.to_string(),
+                dispatch_seq: field("dispatchSeq")?.to_string(),
+                run_id: field("runId")?.to_string(),
+                stop_epoch: field("stopEpoch")?.to_string(),
+            };
+            payload.validate()?;
+            Ok(WorkerPipeIncoming::JobAccepted(payload))
+        }
+        "job.started" => {
+            ensure_exact_keys(object, &["type", "runId"])?;
+            let run_id = object
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .ok_or(PipeError::InvalidFields("runId"))?;
+            if !is_canonical_uuid(run_id) {
+                return Err(PipeError::InvalidFields("runId"));
+            }
+            Ok(WorkerPipeIncoming::JobStarted {
+                run_id: run_id.to_string(),
+            })
+        }
+        "job.finished" => {
+            ensure_exact_keys(object, &["type", "runId", "outcome"])?;
+            let run_id = object
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .ok_or(PipeError::InvalidFields("runId"))?;
+            if !is_canonical_uuid(run_id) {
+                return Err(PipeError::InvalidFields("runId"));
+            }
+            let outcome = object
+                .get("outcome")
+                .and_then(|value| value.as_str())
+                .ok_or(PipeError::InvalidFields("outcome"))?;
+            if !matches!(outcome, "done" | "error" | "aborted") {
+                return Err(PipeError::InvalidFields("outcome"));
+            }
+            Ok(WorkerPipeIncoming::JobFinished {
+                run_id: run_id.to_string(),
+                outcome: outcome.to_string(),
+            })
+        }
         _ => Err(PipeError::UnknownMessage),
     }
 }
@@ -200,6 +370,120 @@ pub fn encode_ticket_error(request_id: &str, message: &str) -> String {
     )
 }
 
+/// M2/S10：编码执行许可请求指令（壳 → Worker，由 Worker 立即向 Hub 发出 `worker.permit_request`）。
+pub fn encode_permit_request(
+    connection_id: &str,
+    sequence: u64,
+    challenge_id: &str,
+) -> Result<String, PipeError> {
+    if !is_canonical_uuid(connection_id) {
+        return Err(PipeError::InvalidFields("connectionId"));
+    }
+    if sequence == 0 {
+        return Err(PipeError::InvalidFields("sequence"));
+    }
+    if !is_canonical_uuid(challenge_id) {
+        return Err(PipeError::InvalidFields("challengeId"));
+    }
+    let payload = serde_json::json!({
+        "type": "permit.request",
+        "connectionId": connection_id,
+        "sequence": sequence,
+        "challengeId": challenge_id,
+    });
+    serde_json::to_string(&payload)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| PipeError::InvalidJson)
+}
+
+/// M2/S10：编码武装指令（壳 → Worker）：仅在本机单调截止前有效，Worker 据此打开执行门并回确认。
+pub fn encode_permit_arm(
+    connection_id: &str,
+    sequence: u64,
+    challenge_id: &str,
+    remaining_ms: u64,
+) -> Result<String, PipeError> {
+    if !is_canonical_uuid(connection_id) {
+        return Err(PipeError::InvalidFields("connectionId"));
+    }
+    if sequence == 0 {
+        return Err(PipeError::InvalidFields("sequence"));
+    }
+    if !is_canonical_uuid(challenge_id) {
+        return Err(PipeError::InvalidFields("challengeId"));
+    }
+    if remaining_ms == 0 || remaining_ms > MAX_PERMIT_EXPIRES_IN_MS {
+        return Err(PipeError::InvalidFields("remainingMs"));
+    }
+    let payload = serde_json::json!({
+        "type": "permit.arm",
+        "connectionId": connection_id,
+        "sequence": sequence,
+        "challengeId": challenge_id,
+        "remainingMs": remaining_ms,
+    });
+    serde_json::to_string(&payload)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| PipeError::InvalidJson)
+}
+
+/// M2/S10：编码执行前登记回执（壳 → Worker）：只有落盘成功才放行执行。
+pub fn encode_job_ack(run_id: &str, ok: bool) -> Result<String, PipeError> {
+    if !is_canonical_uuid(run_id) {
+        return Err(PipeError::InvalidFields("runId"));
+    }
+    let payload = serde_json::json!({
+        "type": "job.ack",
+        "runId": run_id,
+        "ok": ok,
+    });
+    serde_json::to_string(&payload)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| PipeError::InvalidJson)
+}
+
+/// M2/S10：编码待补证会话集（壳 → Worker）：命中会话不得用普通 abort_ack 代替停工证据。
+pub fn encode_stop_pending(session_ids: &[String]) -> Result<String, PipeError> {
+    if session_ids.len() > 512
+        || session_ids.iter().any(|session_id| !is_canonical_uuid(session_id))
+    {
+        return Err(PipeError::InvalidFields("sessions"));
+    }
+    let payload = serde_json::json!({
+        "type": "stop.pending",
+        "sessions": session_ids,
+    });
+    serde_json::to_string(&payload)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| PipeError::InvalidJson)
+}
+
+/// M2/S10：编码补证已获中枢确认通知（壳 → Worker）：Worker 据此推进本地账本水位并解除阻塞。
+pub fn encode_stop_confirmed(
+    session_id: &str,
+    stop_epoch: &str,
+    outcome: &str,
+) -> Result<String, PipeError> {
+    if !is_canonical_uuid(session_id) {
+        return Err(PipeError::InvalidFields("sessionId"));
+    }
+    if !is_canonical_version(stop_epoch) || stop_epoch == "0" {
+        return Err(PipeError::InvalidFields("stopEpoch"));
+    }
+    if !matches!(outcome, "interrupted" | "canceled") {
+        return Err(PipeError::InvalidFields("outcome"));
+    }
+    let payload = serde_json::json!({
+        "type": "stop.confirmed",
+        "sessionId": session_id,
+        "stopEpoch": stop_epoch,
+        "outcome": outcome,
+    });
+    serde_json::to_string(&payload)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| PipeError::InvalidJson)
+}
+
 /// 管道调用方回调；由 WorkerSupervisor 实现代际复核、取票与在线状态更新。
 pub trait PipeEventHandler: Send + Sync {
     /// 处理一次取票请求：成功返回 43 位一次性票，失败返回脱敏原因。
@@ -216,6 +500,16 @@ pub trait PipeEventHandler: Send + Sync {
     fn on_protocol_violation(&self, reason: &str);
     /// 管道 EOF/读写错误/子进程退出：调用方应清理在线标志并停进程。
     fn on_channel_closed(&self);
+    /// M2/S10：Hub 执行许可挑战（Worker 转发）；壳以自身单调时钟决定是否请求。
+    fn on_permit_challenge(&self, _payload: PermitFramePayload) {}
+    /// M2/S10：Hub 执行许可授予（Worker 转发）；壳核对连接代/序号/本机截止后武装执行门。
+    fn on_permit_granted(&self, _payload: PermitFramePayload) {}
+    /// M2/S10：Worker 在执行前登记派发原键；壳持久落盘后才放行。
+    fn on_job_accepted(&self, _payload: JobAcceptedPayload) {}
+    /// M2/S10：Worker 已持久记录开始执行证明。
+    fn on_job_started(&self, _run_id: &str) {}
+    /// M2/S10：Worker 本轮结束（正常完成/失败/中止）。
+    fn on_job_finished(&self, _run_id: &str, _outcome: &str) {}
 }
 
 /// 父端写管道：串行化单行 JSON 写入（stdin），不缓存票据。
@@ -345,6 +639,21 @@ pub fn spawn_pipe_reader(
                         }
                         Ok(WorkerPipeIncoming::Unregistered) => {
                             handler.on_unregistered();
+                        }
+                        Ok(WorkerPipeIncoming::PermitChallenge(payload)) => {
+                            handler.on_permit_challenge(payload);
+                        }
+                        Ok(WorkerPipeIncoming::PermitGranted(payload)) => {
+                            handler.on_permit_granted(payload);
+                        }
+                        Ok(WorkerPipeIncoming::JobAccepted(payload)) => {
+                            handler.on_job_accepted(payload);
+                        }
+                        Ok(WorkerPipeIncoming::JobStarted { run_id }) => {
+                            handler.on_job_started(&run_id);
+                        }
+                        Ok(WorkerPipeIncoming::JobFinished { run_id, outcome }) => {
+                            handler.on_job_finished(&run_id, &outcome);
                         }
                         Err(error) => {
                             handler.on_protocol_violation(&error.to_string());

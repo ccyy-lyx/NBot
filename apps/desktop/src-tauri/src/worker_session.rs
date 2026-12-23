@@ -63,6 +63,8 @@ pub mod worker_reason {
     pub const DEVICE_NOT_FOUND: &str = "device_not_found";
     pub const DATA_EPOCH_CHANGED: &str = "data_epoch_changed";
     pub const WORKER_EXITED: &str = "worker_exited";
+    /// M2/S10：本机执行许可到期未续期，已封代并停止当前 Job（等待重新取票/首许可确认）。
+    pub const PERMIT_EXPIRED: &str = "permit_expired";
     pub const WORKER_MISSING: &str = "worker_missing";
     pub const WORKER_SPAWN_FAILED: &str = "worker_spawn_failed";
     pub const CONNECTION_LOST: &str = "connection_lost";

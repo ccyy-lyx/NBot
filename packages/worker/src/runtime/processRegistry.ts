@@ -27,11 +27,26 @@ export interface ProcessEntry {
   ownerPid?: number | null;
   /** R1：持有者 Worker 进程启动标识，用于防止 PID 复用 */
   ownerStartedAt?: string | null;
+  /** M2/S10：把实际进程关联到派发原键与本次 Job（与停工账本同键，供停止与补证核对）。 */
+  runId?: string | null;
+  clientMsgId?: string | null;
+  dispatchSeq?: string | null;
+  receiptStoreId?: string | null;
+  stopEpoch?: string | null;
 }
 
 interface ProcessRegistryFile {
   version: 1;
   entries: ProcessEntry[];
+}
+
+/** M2/S10：进程与派发原键的关联（全部为非秘密标识）。 */
+export interface ProcessExecutionLink {
+  runId: string;
+  clientMsgId: string;
+  dispatchSeq: string;
+  receiptStoreId: string;
+  stopEpoch: string;
 }
 
 export interface ProcessRegistryOptions {
@@ -147,6 +162,8 @@ export class ProcessRegistry {
     cwd: string;
     pid: number | null;
     accountFingerprint?: string | null;
+    /** M2/S10：本次执行所属派发原键；缺省保持旧调用方兼容 */
+    execution?: ProcessExecutionLink | null;
   }): Promise<void> {
     await this.withFileLock(async () => {
       const current = await this.readEntries();
@@ -167,6 +184,15 @@ export class ProcessRegistry {
         updatedAt: this.now().toISOString(),
         ownerPid: process.pid,
         ownerStartedAt,
+        ...(input.execution
+          ? {
+              runId: input.execution.runId,
+              clientMsgId: input.execution.clientMsgId,
+              dispatchSeq: input.execution.dispatchSeq,
+              receiptStoreId: input.execution.receiptStoreId,
+              stopEpoch: input.execution.stopEpoch,
+            }
+          : {}),
       };
       const next = [
         ...current.filter((item) => item.sessionId !== input.sessionId),
@@ -199,6 +225,11 @@ export class ProcessRegistry {
 
   async list(): Promise<ProcessEntry[]> {
     return [...this.entries];
+  }
+
+  /** M2/S10：按本次 Job 的运行标识查询已登记的真实进程（缺证返回空数组）。 */
+  async listByRun(runId: string): Promise<ProcessEntry[]> {
+    return this.entries.filter((entry) => entry.runId === runId).map((entry) => ({ ...entry }));
   }
 
   async reconcile(): Promise<{

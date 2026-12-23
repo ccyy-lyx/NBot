@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import type { Readable, Writable } from 'node:stream';
 import type {
   ApprovalDecision,
   CodeAgentId,
@@ -45,7 +46,8 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { ContextScanError, probeProjectPathHints, scanSessionContext, type ContextScanIo } from './runtime/contextFiles.js';
 import { CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_SCAN_LIMITS, ContextExclusionSnapshotSchema, ContextRevisionSchema,
-  ContextScopeKeySchema, UuidSchema, WORKER_DEVICE_TICKET_HEADER, WorkerDeviceRegisteredSchema,
+  ContextScopeKeySchema, UuidSchema, WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL, WORKER_DEVICE_TICKET_HEADER,
+  WORKER_PERMIT_FRAMES, WorkerDeviceRegisteredSchema, WorkerPermitChallengeSchema, WorkerPermitGrantSchema,
   WorkflowSkillIdSchema, type WorkerDeviceRegistered, type WorkerRegisterPayload } from '@nbot/shared';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
@@ -160,6 +162,15 @@ export interface WorkerClientOptions {
   contextScanIo?: ContextScanIo;
   /** 上下文扫描全局并发上限；默认 2，旧扫描未真实退出前持续占槽。 */
   contextScanConcurrency?: number;
+  /**
+   * M2/S10：桌面壳私有执行管道（测试注入）。生产设备票模式缺省使用 process.stdin / process.stdout
+   * （由 NBOT_WORKER_AUTH_MODE=device-ticket 标识），绝不与 CLI 长令牌模式混用。
+   */
+  deviceExecutionPipe?: { input: Readable; output: Writable };
+  /** M2/S10：本机单调时钟（毫秒），用于执行许可本地截止；默认 performance.now()。 */
+  monotonicNow?: () => number;
+  /** M2/S10：等待桌面壳执行前登记回执的超时（毫秒），默认 3000。 */
+  executionAckTimeoutMs?: number;
 }
 
 /** B2-4：恢复超时包装；超时后继续等待原 Promise 以便清理可能迟到的会话 */
@@ -358,9 +369,45 @@ export class WorkerClient {
   >();
   /** 文本/思考流式累计长度；key = sessionId:kind:providerItemId，done/error 清理 */
   private readonly streamOffsets = new Map<string, number>();
+  /** M2/S10：桌面壳私有执行管道与本地单调时钟（仅设备票模式使用）。 */
+  private executionPipeInput: Readable | null = null;
+  private executionPipeOutput: Writable | null = null;
+  private executionPipeBuffer = '';
+  private readonly monotonicNow: () => number;
+  private readonly executionAckTimeoutMs: number;
+  private readonly nbotHome: string;
+  /** 每次建立新连接即递增；用于丢弃旧连接代的迟到终态/队列输出，避免新旧串线。 */
+  private permitGeneration = 0;
+  /** 当前连接代的执行许可状态（设备票模式）；首份确认前与任何封代后执行门保持关闭。 */
+  private executionPermit: {
+    connectionId: string | null;
+    armed: boolean;
+    armedSequence: number | null;
+    armedChallengeId: string | null;
+    deadlineAtMs: number | null;
+    sealed: boolean;
+    lastChallenge: { challengeId: string; sequence: number } | null;
+  } = {
+    connectionId: null,
+    armed: false,
+    armedSequence: null,
+    armedChallengeId: null,
+    deadlineAtMs: null,
+    sealed: false,
+    lastChallenge: null,
+  };
+  private executionGateTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingJobAcks = new Map<string, { resolve: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
+  /** M2/S10：等待原安装补交停工证据的会话；命中时不得以普通 code.abort_ack 代替补证。 */
+  private readonly pendingStopEvidenceSessions = new Set<string>();
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
+    this.executionAckTimeoutMs =
+      typeof options.executionAckTimeoutMs === 'number' && Number.isFinite(options.executionAckTimeoutMs)
+        ? Math.max(100, Math.floor(options.executionAckTimeoutMs))
+        : 3000;
     this.contextScanConcurrency = Math.max(1, Math.floor(options.contextScanConcurrency ?? 2));
     const ticketProvider =
       typeof options.deviceTicketProvider === 'function' ? options.deviceTicketProvider : null;
@@ -389,6 +436,7 @@ export class WorkerClient {
       process.env.NBOT_HOME ??
       isolatedTestHome ??
       path.join(os.homedir(), '.nbot');
+    this.nbotHome = nbotHome;
     this.installId = ticketProvider
       ? options.installId!.trim()
       : options.installId?.trim() || loadOrCreateInstallId(nbotHome);
@@ -436,6 +484,8 @@ export class WorkerClient {
     const startup = loadStartupWorkflow();
     this.bundle = startup.bundle;
     this.workflowState = startup.state;
+    // M2/S10：设备票模式挂接壳 ↔ Worker 私有执行管道（CLI 长令牌旧模式不挂接）。
+    this.attachExecutionPipe();
   }
 
   public isConnected(): boolean {
@@ -618,6 +668,7 @@ export class WorkerClient {
     await this.processRegistry.load();
     const recovered = await this.processRegistry.reconcile();
     await this.dispatchReceipts.load();
+    await this.loadPendingStopEvidence();
     const processEntries = await this.processRegistry.list();
     for (const blocked of this.dispatchReceipts.getBlockedCleanups()) {
       this.blockedSessions.add(blocked.sessionId);
@@ -696,6 +747,8 @@ export class WorkerClient {
   public async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
+    this.sealExecutionGate('worker_stopped');
+    this.detachExecutionPipe();
     const hadDeviceRegistration = this.deviceRegistration !== null;
     this.deviceRegistration = null;
     for (const [ws, pending] of this.pendingDeviceReady) {
@@ -776,6 +829,8 @@ export class WorkerClient {
       }
       return;
     }
+    // M2/S10：新连接代绑定执行许可状态；首份许可确认前执行门保持关闭。
+    this.bindExecutionConnection(parsed.data.connectionId);
     const changed =
       !this.deviceRegistration ||
       this.deviceRegistration.connectionId !== parsed.data.connectionId ||
@@ -1009,6 +1064,8 @@ export class WorkerClient {
   }
 
   public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
+    // M2/S10：已封代的连接不得再写出任何旧代帧（晚到终态/成功/队列帧不能复活旧执行或被缓冲重放）。
+    if (this.deviceTicketProvider && this.executionPermit.sealed) return false;
     const key = allowBuffer ? this.persistentKey(msg) : null;
     if (key && (msg.type === 'code.stream' || !this.ws || this.ws.readyState !== WebSocket.OPEN)) {
       this.bufferPersistent(msg, key);
@@ -1129,6 +1186,7 @@ export class WorkerClient {
         this.reconnectAttempt = 0;
         // 新连接由 Hub 重新分配单调授权版本；旧 socket 的迟到帧已被 ws 实例检查丢弃。
         this.authorizationVersion = 0;
+        this.resetExecutionPermitForNewConnection();
 
         // 断线时 closeAll 会把会话管理器标记为永久关闭；重连成功后必须复位，
         // 否则之后所有新建/续接会话都会报「本地 Worker 已断开」。永久停机不重连，不受影响。
@@ -1136,7 +1194,7 @@ export class WorkerClient {
           this.sessionManager.reopen();
         }
 
-        const helloPayload: WorkerRegisterPayload = {
+        const helloPayload: WorkerRegisterPayload & { executionPermit?: number } = {
           nodeKey: this.options.nodeKey,
           installId: this.installId,
           contextProtocol: 1,
@@ -1149,6 +1207,10 @@ export class WorkerClient {
           authorizedDirs: this.pathGuard.getAuthorizedDirs(),
           blockedSessions: [...this.blockedSessions],
         };
+        if (this.deviceTicketProvider) {
+          // M2/S10：设备模式声明支持执行许可协议 1，首份许可确认前不执行任何任务。
+          helloPayload.executionPermit = WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL;
+        }
         if (this.deviceTicketProvider) {
           // 设备模式：票只在专用 header 发送，等待 Hub 回 worker.registered 后才算就绪。
           if (awaitFirstOpen && !settled) {
@@ -1218,6 +1280,8 @@ export class WorkerClient {
           const hadRegistration = this.deviceRegistration !== null;
           this.deviceRegistration = null;
           if (hadRegistration) this.options.onDeviceUnregistered?.();
+          // M2/S10：真实 close 立即停工（不等许可到期），封代并中止在途任务/挂起审批/会话。
+          this.sealExecutionGate('connection_closed');
         }
         this.abortContextScans('disconnect');
         if (this.heartbeatTimer) {
@@ -1773,6 +1837,8 @@ export class WorkerClient {
 
   private async stopVersionedSession(payload: Record<string, unknown>, stopEpoch: string): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
+    // M2/S10：该会话仍待原安装补交停工证据：不得把普通 stop ACK 改号重发代替补证。
+    if (this.pendingStopEvidenceSessions.has(sessionId)) return;
     const requestedRun = typeof payload.runId === 'string' ? payload.runId : undefined;
     const local = this.dispatchReceipts.getStop(sessionId);
     const pending = this.pendingStopWrites.get(sessionId);
@@ -1944,6 +2010,366 @@ export class WorkerClient {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // M2/S10：执行许可（桌面壳 ↔ Worker 私有管道）与执行门
+  // -------------------------------------------------------------------------
+
+  private isDeviceExecutionMode(): boolean {
+    return this.deviceTicketProvider !== null;
+  }
+
+  /** 执行许可的本地截止：设备模式必须在当前连接代已武装且当前单调时刻严格早于截止（等于截止即过期）。 */
+  private isExecutionGateOpen(nowMs = this.monotonicNow()): boolean {
+    if (!this.isDeviceExecutionMode()) return true;
+    const permit = this.executionPermit;
+    if (permit.sealed || !permit.armed || permit.deadlineAtMs === null) return false;
+    if (nowMs >= permit.deadlineAtMs) return false;
+    const connectionId = this.deviceRegistration?.connectionId ?? null;
+    return Boolean(connectionId && permit.connectionId === connectionId);
+  }
+
+  /** 与 Hub 的 rpcMethodRequiresExecutionPermit 同一白名单：控制/对账类方法不受执行门限制。 */
+  private executionRpcAllowed(method: string): boolean {
+    if (!this.isDeviceExecutionMode()) return true;
+    return [
+      'projects.add_dir',
+      'projects.revoke',
+      'projects.sync_dirs',
+      'workflow.state',
+      'code.capabilities',
+      'code.claude_manifest_refresh',
+      'worktree.status',
+    ].includes(method);
+  }
+
+  /** 挂接私有执行管道：测试注入优先；生产设备票模式使用 stdin/stdout（CLI 长令牌模式不挂接）。 */
+  private attachExecutionPipe(): void {
+    if (!this.deviceTicketProvider) return;
+    const injected = this.options.deviceExecutionPipe;
+    const fromEnv = process.env.NBOT_WORKER_AUTH_MODE === 'device-ticket';
+    const input = injected?.input ?? (fromEnv ? process.stdin : null);
+    const output = injected?.output ?? (fromEnv ? process.stdout : null);
+    if (!input || !output) return;
+    this.executionPipeInput = input;
+    this.executionPipeOutput = output;
+    input.on('data', this.onExecutionPipeData);
+    input.resume?.();
+  }
+
+  private detachExecutionPipe(): void {
+    if (this.executionPipeInput) {
+      this.executionPipeInput.removeListener('data', this.onExecutionPipeData);
+    }
+    this.executionPipeInput = null;
+    this.executionPipeOutput = null;
+    this.executionPipeBuffer = '';
+  }
+
+  private readonly onExecutionPipeData = (chunk: Buffer | string): void => {
+    this.executionPipeBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    if (this.executionPipeBuffer.length > 256 * 1024) {
+      this.executionPipeBuffer = '';
+      return;
+    }
+    for (;;) {
+      const index = this.executionPipeBuffer.indexOf('\n');
+      if (index < 0) break;
+      const line = this.executionPipeBuffer.slice(0, index).trim();
+      this.executionPipeBuffer = this.executionPipeBuffer.slice(index + 1);
+      if (line) this.handleExecutionPipeLine(line);
+    }
+  };
+
+  private writeExecutionPipe(msg: Record<string, unknown>): boolean {
+    const output = this.executionPipeOutput;
+    if (!output) return false;
+    try {
+      output.write(`${JSON.stringify(msg)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 新连接建立（尚未注册）：清空旧代执行状态与待重放帧；执行门保持关闭直到首份许可确认。 */
+  private resetExecutionPermitForNewConnection(): void {
+    if (!this.isDeviceExecutionMode()) return;
+    this.permitGeneration += 1;
+    if (this.executionGateTimer) {
+      clearTimeout(this.executionGateTimer);
+      this.executionGateTimer = null;
+    }
+    this.executionPermit = {
+      connectionId: null,
+      armed: false,
+      armedSequence: null,
+      armedChallengeId: null,
+      deadlineAtMs: null,
+      sealed: false,
+      lastChallenge: null,
+    };
+    // 旧连接的持久帧（终态/队列/审批）绝不带入新连接重放。
+    this.replayBuffer.length = 0;
+    this.replayKeys.clear();
+  }
+
+  /** 注册确认后绑定连接代：旧代状态作废，执行门关闭直到本代首份许可确认。 */
+  private bindExecutionConnection(connectionId: string): void {
+    if (!this.isDeviceExecutionMode()) return;
+    if (this.executionGateTimer) {
+      clearTimeout(this.executionGateTimer);
+      this.executionGateTimer = null;
+    }
+    this.executionPermit = {
+      connectionId,
+      armed: false,
+      armedSequence: null,
+      armedChallengeId: null,
+      deadlineAtMs: null,
+      sealed: false,
+      lastChallenge: null,
+    };
+  }
+
+  /** 封代：关闭执行门并立即停止本机执行（中止在途轮次、清理队列/审批、关闭运行时），丢弃旧代帧。 */
+  private sealExecutionGate(reason: string): void {
+    if (!this.isDeviceExecutionMode()) return;
+    const permit = this.executionPermit;
+    permit.armed = false;
+    permit.armedSequence = null;
+    permit.armedChallengeId = null;
+    permit.deadlineAtMs = null;
+    permit.sealed = true;
+    permit.lastChallenge = null;
+    if (this.executionGateTimer) {
+      clearTimeout(this.executionGateTimer);
+      this.executionGateTimer = null;
+    }
+    // 旧代队列与终态绝不进入新连接：清空重放缓冲并取消排队/在途轮次。
+    this.replayBuffer.length = 0;
+    this.replayKeys.clear();
+    this.abortAllActiveTurns();
+    this.approvalGate.rejectAllOnDisconnect();
+    this.rejectPendingQuestions();
+    this.options.onDisconnectCleanup?.();
+    void this.sessionManager.interruptAll(reason).catch(() => undefined);
+  }
+
+  private handlePermitChallenge(payload: Record<string, unknown> | undefined, socket?: WebSocket): void {
+    if (!this.isDeviceExecutionMode() || !socket || this.ws !== socket) return;
+    const parsed = WorkerPermitChallengeSchema.safeParse(payload);
+    if (!parsed.success) return;
+    const challenge = parsed.data;
+    const registration = this.deviceRegistration;
+    const permit = this.executionPermit;
+    if (!registration || permit.sealed || permit.connectionId !== challenge.connectionId) return;
+    if (registration.connectionId !== challenge.connectionId) return;
+    if (permit.lastChallenge && challenge.sequence <= permit.lastChallenge.sequence) return;
+    permit.lastChallenge = { challengeId: challenge.challengeId, sequence: challenge.sequence };
+    // 原样转发给桌面壳；由壳以自身单调时钟发出许可请求并裁定本机截止。
+    this.writeExecutionPipe({
+      type: 'permit.challenge',
+      connectionId: challenge.connectionId,
+      sequence: challenge.sequence,
+      challengeId: challenge.challengeId,
+      expiresInMs: challenge.expiresInMs,
+    });
+  }
+
+  private handlePermitGranted(payload: Record<string, unknown> | undefined, socket?: WebSocket): void {
+    if (!this.isDeviceExecutionMode() || !socket || this.ws !== socket) return;
+    const parsed = WorkerPermitGrantSchema.safeParse(payload);
+    if (!parsed.success) return;
+    const grant = parsed.data;
+    const registration = this.deviceRegistration;
+    const permit = this.executionPermit;
+    if (!registration || permit.sealed || permit.connectionId !== grant.connectionId) return;
+    if (registration.connectionId !== grant.connectionId) return;
+    if (!permit.lastChallenge || permit.lastChallenge.challengeId !== grant.challengeId ||
+        permit.lastChallenge.sequence !== grant.sequence) return;
+    this.writeExecutionPipe({
+      type: 'permit.granted',
+      connectionId: grant.connectionId,
+      sequence: grant.sequence,
+      challengeId: grant.challengeId,
+      expiresInMs: grant.expiresInMs,
+    });
+  }
+
+  /** 处理桌面壳经私有管道下发的执行指令（只接受白名单消息；其余行忽略）。 */
+  private handleExecutionPipeLine(line: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (msg.type === 'permit.request') {
+      const connectionId = typeof msg.connectionId === 'string' ? msg.connectionId : '';
+      const challengeId = typeof msg.challengeId === 'string' ? msg.challengeId : '';
+      const sequence = typeof msg.sequence === 'number' && Number.isInteger(msg.sequence) ? msg.sequence : 0;
+      const permit = this.executionPermit;
+      const registration = this.deviceRegistration;
+      if (!registration || permit.sealed || sequence <= 0) return;
+      if (registration.connectionId !== connectionId || permit.connectionId !== connectionId) return;
+      if (!permit.lastChallenge || permit.lastChallenge.challengeId !== challengeId || permit.lastChallenge.sequence !== sequence) return;
+      this.sendRaw({
+        type: WORKER_PERMIT_FRAMES.request,
+        payload: { connectionId, sequence, challengeId },
+      }, false);
+      return;
+    }
+    if (msg.type === 'permit.arm') {
+      const connectionId = typeof msg.connectionId === 'string' ? msg.connectionId : '';
+      const challengeId = typeof msg.challengeId === 'string' ? msg.challengeId : '';
+      const sequence = typeof msg.sequence === 'number' && Number.isInteger(msg.sequence) ? msg.sequence : 0;
+      const remainingMs = typeof msg.remainingMs === 'number' && Number.isFinite(msg.remainingMs) ? Math.floor(msg.remainingMs) : 0;
+      const permit = this.executionPermit;
+      const registration = this.deviceRegistration;
+      if (!registration || permit.sealed || sequence <= 0 || remainingMs <= 0) return;
+      if (registration.connectionId !== connectionId || permit.connectionId !== connectionId) return;
+      if (!permit.lastChallenge || permit.lastChallenge.challengeId !== challengeId || permit.lastChallenge.sequence !== sequence) return;
+      // 序号必须单调递增：旧序号武装请求一律忽略。
+      if (permit.armedSequence !== null && sequence < permit.armedSequence) return;
+      permit.armed = true;
+      permit.armedSequence = sequence;
+      permit.armedChallengeId = challengeId;
+      permit.deadlineAtMs = this.monotonicNow() + remainingMs;
+      if (this.executionGateTimer) clearTimeout(this.executionGateTimer);
+      this.executionGateTimer = setTimeout(() => {
+        this.executionGateTimer = null;
+        if (this.executionPermit.armedSequence !== sequence) return;
+        // 到期（等于截止即过期）：封代并立即停止在途执行。
+        this.sealExecutionGate('permit_expired');
+      }, remainingMs);
+      this.executionGateTimer.unref?.();
+      this.sendRaw({
+        type: WORKER_PERMIT_FRAMES.confirm,
+        payload: { connectionId, sequence, challengeId },
+      }, false);
+      return;
+    }
+    if (msg.type === 'job.ack') {
+      const runId = typeof msg.runId === 'string' ? msg.runId : '';
+      const ok = msg.ok === true;
+      const waiter = this.pendingJobAcks.get(runId);
+      if (!waiter) return;
+      this.pendingJobAcks.delete(runId);
+      clearTimeout(waiter.timer);
+      waiter.resolve(ok);
+      return;
+    }
+    if (msg.type === 'stop.pending') {
+      const sessions = Array.isArray(msg.sessions)
+        ? msg.sessions.filter((value): value is string => typeof value === 'string' && /^[a-f\d-]{36}$/i.test(value))
+        : [];
+      for (const sessionId of sessions) this.pendingStopEvidenceSessions.add(sessionId);
+      const storeId = this.dispatchReceipts.id;
+      if (storeId && sessions.length) {
+        void this.dispatchReceipts.markStopEvidencePending(sessions, storeId).catch(() => undefined);
+      }
+      return;
+    }
+    if (msg.type === 'stop.confirmed') {
+      const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+      const stopEpoch = typeof msg.stopEpoch === 'string' ? msg.stopEpoch : '';
+      if (!sessionId || !/^(0|[1-9][0-9]{0,18})$/.test(stopEpoch) || stopEpoch === '0') return;
+      this.pendingStopEvidenceSessions.delete(sessionId);
+      const storeId = this.dispatchReceipts.id;
+      if (storeId) {
+        void this.dispatchReceipts.confirmStopEvidence(sessionId, stopEpoch, storeId).catch(() => undefined);
+      }
+    }
+  }
+
+  /** 读取本分区待补证会话清单（壳写于 Worker 运行目录；非秘密标识）。 */
+  private async loadPendingStopEvidence(): Promise<void> {
+    if (!this.isDeviceExecutionMode()) return;
+    try {
+      const raw = await fs.promises.readFile(path.join(this.nbotHome, 'pending-stop-evidence.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { version?: unknown; sessions?: unknown };
+      if (parsed.version !== 1 || !Array.isArray(parsed.sessions)) return;
+      const sessions = parsed.sessions.filter(
+        (value): value is string => typeof value === 'string' && /^[a-f\d-]{36}$/i.test(value)
+      );
+      for (const sessionId of sessions) this.pendingStopEvidenceSessions.add(sessionId);
+      const storeId = this.dispatchReceipts.id;
+      if (storeId && sessions.length) {
+        await this.dispatchReceipts.markStopEvidencePending(sessions, storeId);
+      }
+    } catch {
+      // 清单缺失/损坏不阻断启动；补证状态仍由壳的停工账本兜底。
+    }
+  }
+
+  /** 执行前向桌面壳持久登记原键与本次 Job；只有壳落盘成功回执才放行执行。 */
+  private async registerExecutionJob(keys: {
+    receiptStoreId: string;
+    sessionId: string;
+    clientMsgId: string;
+    dispatchSeq: string;
+    stopEpoch: string;
+    runId: string;
+  }): Promise<boolean> {
+    if (!this.isDeviceExecutionMode()) return true;
+    if (!this.executionPipeOutput) return false;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        const waiter = this.pendingJobAcks.get(keys.runId);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          this.pendingJobAcks.delete(keys.runId);
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), this.executionAckTimeoutMs);
+      timer.unref?.();
+      this.pendingJobAcks.set(keys.runId, { resolve: finish, timer });
+      const written = this.writeExecutionPipe({
+        type: 'job.accepted',
+        receiptStoreId: keys.receiptStoreId,
+        sessionId: keys.sessionId,
+        clientMsgId: keys.clientMsgId,
+        dispatchSeq: keys.dispatchSeq,
+        runId: keys.runId,
+        stopEpoch: keys.stopEpoch,
+      });
+      if (!written) finish(false);
+    });
+  }
+
+  /** 开始执行证明：先校验执行门仍开启，再持久写入 startedAt；成功后才允许接触外部助手。 */
+  private async markExecutionJobStarted(keys: {
+    receiptStoreId: string;
+    sessionId: string;
+    clientMsgId: string;
+    dispatchSeq: string;
+    runId: string;
+  }): Promise<boolean> {
+    if (!this.isExecutionGateOpen()) return false;
+    try {
+      const marked = await this.dispatchReceipts.markStarted(
+        keys.sessionId,
+        keys.clientMsgId,
+        keys.dispatchSeq,
+        keys.receiptStoreId
+      );
+      if (!marked) return false;
+    } catch {
+      // 落盘失败：绝不冒充已开始，也不得继续启动执行。
+      return false;
+    }
+    if (this.isDeviceExecutionMode()) {
+      if (!this.writeExecutionPipe({ type: 'job.started', runId: keys.runId })) return false;
+    }
+    return true;
+  }
+
   private startHeartbeat(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -1985,6 +2411,14 @@ export class WorkerClient {
     }
     if (msg.type === 'worker.error') {
       this.handleWorkerErrorFrame(payload, socket);
+      return;
+    }
+    if (msg.type === WORKER_PERMIT_FRAMES.challenge) {
+      this.handlePermitChallenge(payload, socket);
+      return;
+    }
+    if (msg.type === WORKER_PERMIT_FRAMES.granted) {
+      this.handlePermitGranted(payload, socket);
       return;
     }
     if (payload && msg.type === 'code.stream_ack') {
@@ -2078,6 +2512,8 @@ export class WorkerClient {
   /** 在启动或进入本机队列前保存接收身份。重发只回原身份。 */
   private async acceptRunTurn(sessionId: string, payload: Record<string, unknown>, socket?: WebSocket): Promise<void> {
     if (this.revokedCodeSessions.has(sessionId) || this.revokedCodeProjects.has(String(payload.projectId ?? ''))) return;
+    // M2/S10：执行门未武装（首份许可未确认）或已封代：直接忽略晚到任务，不写收据、不回执、不执行。
+    if (!this.isExecutionGateOpen()) return;
     const clientMsgId =
       typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
         ? payload.clientMsgId.trim()
@@ -2094,6 +2530,24 @@ export class WorkerClient {
       if (!receipt.first) {
         this.sendDispatchReceipt(receipt.receipt, leaseToken);
         return;
+      }
+      // M2/S10：放行执行前先让桌面壳持久登记原键与本次 Job；壳未落盘确认则不得启动。
+      const registered = await this.registerExecutionJob({
+        receiptStoreId: payload.receiptStoreId,
+        sessionId,
+        clientMsgId,
+        dispatchSeq,
+        stopEpoch,
+        runId: turnId,
+      });
+      if (!registered || this.stopped || (socket && this.ws !== socket)) {
+        if (!this.isDeviceExecutionMode()) {
+          // 非设备模式（CLI 旧通道）不存在壳登记失败，保持既有行为。
+        } else {
+          this.rememberCompletedDispatch(turnId);
+          this.sendTurnTerminal(sessionId, turnId, '未执行：本机停工账本登记失败，已阻止启动。', clientMsgId, 'EXECUTION_LEDGER_FAILED', dispatchSeq);
+          return;
+        }
       }
       this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken, dispatchSeq);
     } else {
@@ -2133,6 +2587,19 @@ export class WorkerClient {
     const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : '';
     const dispatchSeq = readDispatchVersion(payload.dispatchSeq) ?? undefined;
     const identity = { runId: turnId, ...(clientMsgId ? { clientMsgId } : {}), ...(dispatchSeq ? { dispatchSeq } : {}) };
+    const stopEpochValue = readDispatchVersion(payload.stopEpoch);
+    const executionKeys =
+      dispatchSeq && clientMsgId && typeof payload.receiptStoreId === 'string' && stopEpochValue
+        ? {
+            receiptStoreId: payload.receiptStoreId,
+            sessionId,
+            clientMsgId,
+            dispatchSeq,
+            stopEpoch: stopEpochValue,
+            runId: turnId,
+          }
+        : null;
+    let terminalOutcome: 'done' | 'error' | 'aborted' = 'aborted';
     const rejectTurn = (content: string, code: string) => {
       if (dispatchSeq) this.rememberCompletedDispatch(turnId);
       if (clientMsgId) this.sendTurnTerminal(sessionId, turnId, content, clientMsgId, code, dispatchSeq);
@@ -2168,6 +2635,10 @@ export class WorkerClient {
       }
       rejectTurn('任务已在执行前阻断：当前运行通道无法保障排除所选 NBot 附加项', reason);
     };
+    if (!this.isExecutionGateOpen()) {
+      rejectTurn('未执行：本机执行许可尚未确认或已到期。', 'PERMIT_NOT_READY');
+      return;
+    }
     if (!this.canStartTurn(sessionId, payload)) {
       rejectTurn('任务已被用户中止', 'TURN_ABORTED');
       return;
@@ -2312,6 +2783,16 @@ export class WorkerClient {
         return deliveryPromise;
       };
 
+      // M2/S10：仅桌面设备票模式需要在本地启动前再次核验执行许可并持久落盘开始执行证明（发送 job.started 给壳）；
+      // CLI 旧通道没有桌面壳停工账本，保持既有收据与启动行为零回归。
+      if (executionKeys && this.isDeviceExecutionMode()) {
+        const started = await this.markExecutionJobStarted(executionKeys);
+        if (!started) {
+          rejectTurn('未执行：执行许可核验或开始执行证明落盘失败。', 'EXECUTION_NOT_STARTED');
+          return;
+        }
+      }
+
       const requestedRuntimeKind =
         typeof payload.runtimeKind === 'string'
           ? (payload.runtimeKind as RuntimeKind)
@@ -2404,6 +2885,7 @@ export class WorkerClient {
           signal: controller.signal,
           canStart,
         });
+        terminalOutcome = controller.signal.aborted || !this.isExecutionGateOpen() ? 'aborted' : 'done';
         return;
       }
 
@@ -2445,6 +2927,7 @@ export class WorkerClient {
         if (ev.kind === 'done') {
           emittedDone = true;
           terminalSent = true;
+          terminalOutcome = 'done';
           this.sendRaw({
             type: 'code.stream',
             payload: {
@@ -2475,6 +2958,7 @@ export class WorkerClient {
 
       if (!emittedDone && !controller.signal.aborted) {
         terminalSent = true;
+        terminalOutcome = 'done';
         this.sendRaw({
           type: 'code.stream',
           payload: {
@@ -2489,6 +2973,7 @@ export class WorkerClient {
     } catch (err) {
       if (canStart()) {
         terminalSent = true;
+        terminalOutcome = 'error';
         this.sendRaw({
           type: 'code.stream',
           payload: {
@@ -2502,7 +2987,11 @@ export class WorkerClient {
       }
     } finally {
       if (!canStart() && !terminalSent && (nativeTurn || dispatchSeq || this.stoppingEpochs.has(sessionId))) {
+        terminalOutcome = 'aborted';
         this.sendTurnTerminal(sessionId, turnId, '任务已被用户中止', clientMsgId, 'TURN_ABORTED', dispatchSeq);
+      }
+      if (executionKeys && this.isDeviceExecutionMode()) {
+        this.writeExecutionPipe({ type: 'job.finished', runId: turnId, outcome: terminalOutcome });
       }
       if (dispatchSeq) this.rememberCompletedDispatch(turnId);
       const streamPrefix = `${sessionId}:${turnId}:`;
@@ -3048,6 +3537,16 @@ export class WorkerClient {
     const respond = (message: Record<string, unknown>) => {
       if (!socket || this.ws === socket) this.sendRaw(message);
     };
+    // M2/S10：直发、队列与可执行 RPC 共用同一执行门；控制/对账类方法白名单与 Hub 保持一致。
+    if (!this.executionRpcAllowed(method) && !this.isExecutionGateOpen()) {
+      respond({
+        type: 'rpc.response',
+        reqId,
+        ok: false,
+        error: '执行许可尚未确认或已到期，不能执行本机操作',
+      });
+      return;
+    }
     try {
       if (method === 'workflow.preview_injection') {
         const rawSkill =

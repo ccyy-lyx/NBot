@@ -13,12 +13,23 @@
 use crate::worker_job::{
     resolve_executable, spawn_suspended_in_job, ManagedWorker, SpawnSpec,
 };
+#[path = "worker_execution.rs"]
+pub mod worker_execution;
+
+use self::worker_execution::{
+    confirmed_pipe_notice, ledger_accept_job, ledger_begin_stop, ledger_finalize_stop,
+    ledger_mark_finished, ledger_mark_started, reconcile_stop_evidence_entry,
+    write_pending_stop_marker, ExecutionClock, LedgerAcceptInput, PermitAction, PermitTracker,
+    StopEvidenceContext, StopLedgerStore, SystemExecutionClock, PERMIT_TIMER_POLL_INTERVAL_MS,
+};
 use crate::worker_pairing::{
     verify_worker_session, HubTransport, PairingError, PairingErrorKind, PairingHooks,
     PairingRuntime, WinHttpTransport,
 };
 use crate::worker_pipe::{
-    spawn_pipe_reader, PipeEventHandler, PipeWriter, RegisteredPayload,
+    encode_job_ack, encode_permit_arm, encode_permit_request, encode_stop_confirmed,
+    encode_stop_pending, spawn_pipe_reader, JobAcceptedPayload, PermitFramePayload, PipeEventHandler,
+    PipeWriter, RegisteredPayload,
 };
 use crate::worker_session::{
     derive_worker_ws_url, now_utc_iso, worker_reason, worker_state, ActiveSession, BridgeState,
@@ -30,11 +41,11 @@ use crate::worker_storage::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -147,6 +158,22 @@ struct PendingConnection {
     revision: u64,
 }
 
+/// 每个托管 Worker 实例的执行许可/登记运行态（M2/S10）。
+struct WorkerExecutionRuntime {
+    permit: PermitTracker,
+    /// 本进程内观察到 `job.started` 的运行标识（即使落盘失败也用于停止事实判定）。
+    observed_started: HashSet<String>,
+}
+
+impl WorkerExecutionRuntime {
+    fn new() -> Self {
+        Self {
+            permit: PermitTracker::new(),
+            observed_started: HashSet::new(),
+        }
+    }
+}
+
 struct ActiveWorker {
     id: u64,
     fence: SessionFence,
@@ -154,9 +181,27 @@ struct ActiveWorker {
     pid: u32,
     writer: Arc<PipeWriter>,
     managed: Arc<ManagedWorker>,
+    worker_home: PathBuf,
     pending_connection: Mutex<Option<PendingConnection>>,
     reader_handle: Mutex<Option<JoinHandle<()>>>,
     terminal: std::sync::atomic::AtomicBool,
+    execution: Mutex<WorkerExecutionRuntime>,
+}
+
+/// 执行许可观察口（诊断/测试）：记录当前连接代、首许可/最后获准请求/本机截止与晚到帧计数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionObservation {
+    pub connection_id: Option<String>,
+    pub armed: bool,
+    pub armed_sequence: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub last_granted_request_sent_ms: Option<u64>,
+    pub pending_request_sent_ms: Option<u64>,
+    pub sealed: bool,
+    pub armed_events: u64,
+    pub ignored_frames: u64,
+    pub last_ignored: Option<&'static str>,
+    pub observed_started: Vec<String>,
 }
 
 struct SupervisorState {
@@ -213,6 +258,12 @@ struct SupervisorInner {
     resource_root: Mutex<Option<PathBuf>>,
     /// 仅测试/诊断：强制按发布严格策略校验指定资源根与预期清单摘要。
     strict_bundle_override: Mutex<Option<StrictBundleOverride>>,
+    /// 执行许可单调时钟（测试可注入假钟；默认系统单调钟）。
+    execution_clock: Mutex<Arc<dyn ExecutionClock>>,
+    /// 分区级停工账本存取（串行读改写，失败不宣告已停）。
+    stop_ledger: StopLedgerStore,
+    /// 防止补证线程并发重入。
+    stop_evidence_running: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -268,6 +319,9 @@ impl WorkerSupervisor {
             worker_seq: AtomicU64::new(0),
             resource_root: Mutex::new(None),
             strict_bundle_override: Mutex::new(None),
+            execution_clock: Mutex::new(Arc::new(SystemExecutionClock::new())),
+            stop_ledger: StopLedgerStore::new(),
+            stop_evidence_running: AtomicBool::new(false),
         };
         Self {
             inner: Arc::new(inner),
@@ -377,6 +431,40 @@ impl WorkerSupervisor {
                 expected_manifest_sha256,
             });
         }
+    }
+
+    /// 测试/诊断：注入执行许可单调时钟（假钟）；生产默认系统单调钟，绝不比较墙上时间。
+    pub fn set_execution_clock(&self, clock: Arc<dyn ExecutionClock>) {
+        if let Ok(mut slot) = self.inner.execution_clock.lock() {
+            *slot = clock;
+        }
+    }
+
+    /// 测试/诊断观察口：当前托管 Worker 的执行许可状态（连接代、首许可/最后获准请求/本机截止、晚到帧计数）。
+    pub fn execution_observation(&self) -> Option<ExecutionObservation> {
+        let worker = self.inner.lock_state().worker.clone()?;
+        let execution = worker
+            .execution
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let permit = &execution.permit;
+        Some(ExecutionObservation {
+            connection_id: permit.connection_id().map(str::to_string),
+            armed: permit.armed(),
+            armed_sequence: permit.armed_sequence(),
+            deadline_ms: permit.deadline_ms(),
+            last_granted_request_sent_ms: permit.last_granted_request_sent_ms(),
+            pending_request_sent_ms: permit.pending_request_sent_ms(),
+            sealed: permit.is_sealed(),
+            armed_events: permit.armed_events(),
+            ignored_frames: permit.ignored_frames(),
+            last_ignored: permit.last_ignored(),
+            observed_started: {
+                let mut values: Vec<String> = execution.observed_started.iter().cloned().collect();
+                values.sort();
+                values
+            },
+        })
     }
 
     /// 供开发/诊断复用：解析开发态 Worker 入口（发布构建不得使用；发布只认随包固定路径）。
@@ -853,13 +941,492 @@ impl SupervisorInner {
             && state.worker.is_none()
     }
 
-    fn stop_taken_worker(&self, worker: &Arc<ActiveWorker>) {
+    /// 停止一个已从状态中取出的托管 Worker：封执行门 → 落盘停工意图 → 终止 Job 进程树并等待归零 →
+    /// 仅在真实活动进程归零后写停止事实；最后关闭管道读句柄（读线程随进程退出自行收尾）。
+    fn stop_taken_worker(&self, worker: &Arc<ActiveWorker>, reason: &str) {
         worker.terminal.store(true, Ordering::SeqCst);
+        let partition = self.partition_for(&worker.fence);
+        let (connection_id, observed_started) = {
+            let mut execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            execution.permit.seal("stopped");
+            (
+                execution
+                    .permit
+                    .connection_id()
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+                execution.observed_started.clone(),
+            )
+        };
+        let mut intent_persisted = true;
+        if !connection_id.is_empty() {
+            let now = now_utc_iso();
+            if ledger_begin_stop(
+                &self.stop_ledger,
+                &partition,
+                &worker.install_id,
+                &connection_id,
+                reason,
+                &now,
+            )
+            .is_err()
+            {
+                intent_persisted = false;
+            }
+        }
         // 先封私有管道写端，再终止 Job 内整棵进程树并等待活动进程归零；只影响本 Job。
         worker.writer.close();
         let _ = worker.managed.terminate_and_wait(Duration::from_secs(5));
+        let zero = worker.managed.active_processes().map(|count| count == 0).unwrap_or(false);
+        if intent_persisted && zero && !connection_id.is_empty() {
+            let now = now_utc_iso();
+            let _ = ledger_finalize_stop(
+                &self.stop_ledger,
+                &partition,
+                &worker.worker_home,
+                &worker.install_id,
+                &connection_id,
+                &observed_started,
+                &now,
+            );
+        }
         // 读线程句柄保留在 ActiveWorker 中，随 Arc 释放自动分离；其后续票据写入因代际不符被拒绝。
         let _ = worker.reader_handle.lock().map(|mut slot| slot.take());
+    }
+
+    /// 当前单调时钟读数（毫秒）；只读取注入的单调钟，从不比较墙上时间。
+    fn execution_now_ms(&self) -> u64 {
+        self.execution_clock
+            .lock()
+            .ok()
+            .map(|clock| clock.now_ms())
+            .unwrap_or(0)
+    }
+
+    fn current_worker(&self, worker_id: u64) -> Option<Arc<ActiveWorker>> {
+        let state = self.lock_state();
+        match state.worker.as_ref() {
+            Some(worker) if worker.id == worker_id => Some(Arc::clone(worker)),
+            _ => None,
+        }
+    }
+
+    /// 处理 Hub 转发的执行许可挑战：校验连接代/序号后经私有管道下发 `permit.request`。
+    fn handle_permit_challenge(
+        self: &Arc<Self>,
+        worker_id: u64,
+        fence: &SessionFence,
+        install_id: &str,
+        payload: PermitFramePayload,
+        writer: &PipeWriter,
+    ) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if worker.install_id != install_id || !self.registry.is_current(fence) {
+            return;
+        }
+        let now_ms = self.execution_now_ms();
+        let action = {
+            let mut execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            execution.permit.on_challenge(
+                &payload.connection_id,
+                payload.sequence,
+                &payload.challenge_id,
+                payload.expires_in_ms,
+                now_ms,
+            )
+        };
+        match action {
+            PermitAction::SendRequest {
+                connection_id,
+                sequence,
+                challenge_id,
+                ..
+            } => {
+                if let Ok(line) = encode_permit_request(&connection_id, sequence, &challenge_id) {
+                    let _ = writer.write_line(&line);
+                }
+            }
+            PermitAction::Expired { .. } => self.expire_worker_permit(worker_id, fence),
+            _ => {}
+        }
+    }
+
+    /// 处理 Hub 转发的执行许可授予：仅在当前连接代、当前序号且严格早于本机截止时武装执行门。
+    fn handle_permit_granted(
+        self: &Arc<Self>,
+        worker_id: u64,
+        fence: &SessionFence,
+        install_id: &str,
+        payload: PermitFramePayload,
+        writer: &PipeWriter,
+    ) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if worker.install_id != install_id || !self.registry.is_current(fence) {
+            return;
+        }
+        let now_ms = self.execution_now_ms();
+        let action = {
+            let mut execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            execution.permit.on_granted(
+                &payload.connection_id,
+                payload.sequence,
+                &payload.challenge_id,
+                payload.expires_in_ms,
+                now_ms,
+            )
+        };
+        match action {
+            PermitAction::Arm {
+                connection_id,
+                sequence,
+                challenge_id,
+                remaining_ms,
+                ..
+            } => {
+                if let Ok(line) =
+                    encode_permit_arm(&connection_id, sequence, &challenge_id, remaining_ms)
+                {
+                    let _ = writer.write_line(&line);
+                }
+            }
+            PermitAction::Expired { .. } => self.expire_worker_permit(worker_id, fence),
+            _ => {}
+        }
+    }
+
+    /// 执行前登记：只在当前代际、当前连接且执行门已武装时持久落盘并回 `job.ack`。
+    fn handle_job_accepted(
+        &self,
+        worker_id: u64,
+        fence: &SessionFence,
+        install_id: &str,
+        payload: JobAcceptedPayload,
+        writer: &PipeWriter,
+    ) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if worker.install_id != install_id || !self.registry.is_current(fence) {
+            return;
+        }
+        let now_ms = self.execution_now_ms();
+        let connection_id = {
+            let execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if execution.permit.gate_open_at(now_ms) && execution.permit.connection_id().is_some() {
+                execution.permit.connection_id().map(str::to_string)
+            } else {
+                None
+            }
+        };
+        let ok = match connection_id {
+            Some(connection_id) => {
+                let partition = self.partition_for(fence);
+                let input = LedgerAcceptInput {
+                    install_id: &worker.install_id,
+                    connection_id: &connection_id,
+                    receipt_store_id: &payload.receipt_store_id,
+                    session_id: &payload.session_id,
+                    client_msg_id: &payload.client_msg_id,
+                    dispatch_seq: &payload.dispatch_seq,
+                    run_id: &payload.run_id,
+                    stop_epoch: &payload.stop_epoch,
+                };
+                ledger_accept_job(&self.stop_ledger, &partition, &input, &now_utc_iso()).is_ok()
+            }
+            None => false,
+        };
+        if let Ok(line) = encode_job_ack(&payload.run_id, ok) {
+            let _ = writer.write_line(&line);
+        }
+    }
+
+    /// 开始执行证明：持久记录 `startedAt`，并在内存中保留观察结果供本次停止判定使用。
+    fn handle_job_started(&self, worker_id: u64, fence: &SessionFence, install_id: &str, run_id: &str) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if worker.install_id != install_id || !self.registry.is_current(fence) {
+            return;
+        }
+        {
+            let mut execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            execution.observed_started.insert(run_id.to_string());
+        }
+        let partition = self.partition_for(fence);
+        let _ = ledger_mark_started(
+            &self.stop_ledger,
+            &partition,
+            &worker.install_id,
+            run_id,
+            &now_utc_iso(),
+        );
+    }
+
+    /// 本轮自然结束：记录完成事实；停止流程中的条目保留停止阶段，等待进程归零后统一封口。
+    fn handle_job_finished(
+        &self,
+        worker_id: u64,
+        fence: &SessionFence,
+        install_id: &str,
+        run_id: &str,
+        outcome: &str,
+    ) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if worker.install_id != install_id || !self.registry.is_current(fence) {
+            return;
+        }
+        let partition = self.partition_for(fence);
+        let _ = ledger_mark_finished(
+            &self.stop_ledger,
+            &partition,
+            &worker.install_id,
+            run_id,
+            outcome,
+            &now_utc_iso(),
+        );
+    }
+
+    /// 定时检查当前托管 Worker 的本机执行许可截止；返回 false 表示检查线程应退出。
+    fn check_worker_permit_deadline(self: &Arc<Self>, worker_id: u64, fence: &SessionFence) -> bool {
+        if !self.registry.is_current(fence) {
+            return false;
+        }
+        let worker = {
+            let state = self.lock_state();
+            match state.worker.as_ref() {
+                Some(worker) if worker.id == worker_id && !state.shutdown => Some(Arc::clone(worker)),
+                _ => None,
+            }
+        };
+        let Some(worker) = worker else {
+            return false;
+        };
+        let now_ms = self.execution_now_ms();
+        let expired = {
+            let mut execution = worker
+                .execution
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            matches!(execution.permit.check_deadline(now_ms), Some(PermitAction::Expired { .. }))
+        };
+        if expired {
+            self.expire_worker_permit(worker_id, fence);
+            return false;
+        }
+        true
+    }
+
+    /// 到期封代：立即停止当前 Job 进程树并落盘停止事实，随后按退避重新拉起（新票/新连接代）。
+    fn expire_worker_permit(self: &Arc<Self>, worker_id: u64, fence: &SessionFence) {
+        let (taken, delay) = self.take_worker_for_stop(worker_id, fence, worker_reason::PERMIT_EXPIRED);
+        let Some(worker) = taken else {
+            return;
+        };
+        self.stop_taken_worker(&worker, "permit_expired");
+        drop(worker);
+        self.restart_after_stop(fence, delay);
+    }
+
+    /// 连接真实关闭/管道断开：不等待到期，立即封代停 Job 并落盘停止事实。
+    fn handle_worker_connection_lost(self: &Arc<Self>, worker_id: u64, fence: &SessionFence) {
+        let (taken, delay) = self.take_worker_for_stop(worker_id, fence, worker_reason::CONNECTION_LOST);
+        let Some(worker) = taken else {
+            return;
+        };
+        self.stop_taken_worker(&worker, "connection_lost");
+        drop(worker);
+        self.restart_after_stop(fence, delay);
+    }
+
+    /// 原子取出当前托管 Worker 并更新离线状态/退避计数；终态或已停机时不做任何事。
+    fn take_worker_for_stop(
+        &self,
+        worker_id: u64,
+        fence: &SessionFence,
+        reason_code: &str,
+    ) -> (Option<Arc<ActiveWorker>>, Duration) {
+        let base = self.retry_base;
+        let max = self.retry_max;
+        let outcome = self.registry.with_current(fence, || {
+            let mut state = self.lock_state();
+            if state.shutdown || state.worker.as_ref().map(|worker| worker.id) != Some(worker_id) {
+                return None;
+            }
+            if state.terminal_reason.is_some() {
+                return None;
+            }
+            let worker = state.worker.take();
+            state.status.connection_id = None;
+            state.status.state = worker_state::OFFLINE.to_string();
+            state.status.reason_code = Some(reason_code.to_string());
+            let status = state.status.clone();
+            self.emit_status(&status);
+            let idx = state.exit_backoff_idx;
+            state.exit_backoff_idx = idx.saturating_add(1);
+            let delay = base.saturating_mul(1u32 << idx.min(5)).min(max);
+            Some((worker, delay))
+        });
+        match outcome {
+            Some(Some(pair)) => pair,
+            _ => (None, Duration::ZERO),
+        }
+    }
+
+    /// 停止后按退避重新拉起：仅在仍希望运行、非终态、未停机且当前没有 Worker 时调度。
+    fn restart_after_stop(self: &Arc<Self>, fence: &SessionFence, delay: Duration) {
+        let should_restart = {
+            if !self.registry.is_current(fence) {
+                return;
+            }
+            let state = self.lock_state();
+            !state.shutdown
+                && state.desired_run
+                && state.terminal_reason.is_none()
+                && state.worker.is_none()
+                && !state.start_thread_active
+        };
+        if should_restart {
+            self.schedule_start(fence.clone(), delay, StartMode::Normal);
+        }
+    }
+
+    /// 注册确认后：通知 Worker 待补证会话集，并异步尝试补交停工证据（只用当前新 sid 与原安装证明）。
+    fn schedule_stop_evidence_reconcile(self: &Arc<Self>, worker_id: u64, fence: SessionFence) {
+        if self.stop_evidence_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = Arc::clone(self);
+        thread::spawn(move || {
+            inner.run_stop_evidence_reconcile(worker_id, &fence);
+            inner.stop_evidence_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn run_stop_evidence_reconcile(&self, worker_id: u64, fence: &SessionFence) {
+        if fence.role != "owner" || !self.registry.is_current(fence) {
+            return;
+        }
+        let Some(current_fence) = self.registry.current_fence() else {
+            return;
+        };
+        if current_fence.install_id.as_deref() != Some(fence.install_id.as_deref().unwrap_or("")) {
+            return;
+        }
+        let Some(install_id) = current_fence.install_id.clone() else {
+            return;
+        };
+        let partition = self.partition_for(&current_fence);
+        let record = match self.stop_ledger.snapshot(&partition) {
+            Ok(record) => record,
+            Err(_) => return,
+        };
+        let pending: Vec<String> = record
+            .entries
+            .iter()
+            .filter(|entry| entry.install_id == install_id && entry.needs_evidence())
+            .map(|entry| entry.run_id.clone())
+            .collect();
+        if pending.is_empty() {
+            let _ = write_pending_stop_marker(
+                &self.stop_ledger,
+                &partition,
+                &partition.worker_home(),
+            );
+            return;
+        }
+        // 先按固定顺序告知当前 Worker 哪些会话仍待补证（不得用普通 abort_ack 代替），再逐条补交并通知确认。
+        let mut pending_sessions: Vec<String> = record
+            .entries
+            .iter()
+            .filter(|entry| entry.install_id == install_id && entry.needs_evidence())
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        pending_sessions.sort();
+        pending_sessions.dedup();
+        if let Some(worker) = self.current_worker(worker_id) {
+            if let Ok(line) = encode_stop_pending(&pending_sessions) {
+                let _ = worker.writer.write_line(&line);
+            }
+        }
+        // 设备凭证与安装私钥都从受保护分区回读；缺失/撤销/换发不匹配一律不补证。
+        let credential = match partition.load_credential() {
+            Ok(Some(record)) => record,
+            _ => return,
+        };
+        let Some(credential_secret) = credential.credential.clone() else {
+            return;
+        };
+        if credential.is_revoked()
+            || credential.install_id != install_id
+            || credential.data_epoch != current_fence.data_epoch
+        {
+            return;
+        }
+        let Ok(Some(signing_key)) = partition.load_signing_key() else {
+            return;
+        };
+        let Some(session) = self.registry.session_for_fence(&current_fence) else {
+            return;
+        };
+        let worker_home = partition.worker_home();
+        let context = StopEvidenceContext {
+            partition: &partition,
+            worker_home: &worker_home,
+            install_id: &install_id,
+            access_token: &session.access_token,
+            fence: &current_fence,
+            credential_secret: &credential_secret,
+            credential_revision: credential.revision,
+            signing_key: &signing_key,
+            transport: self.transport.as_ref(),
+            store: &self.stop_ledger,
+        };
+        for run_id in pending {
+            if !self.registry.is_current(&current_fence) {
+                break;
+            }
+            let step = reconcile_stop_evidence_entry(&context, &run_id);
+            if let Some((session_id, stop_epoch, outcome)) = confirmed_pipe_notice(&step) {
+                self.notify_worker_stop_confirmed(worker_id, &session_id, &stop_epoch, &outcome);
+            }
+        }
+        let _ = write_pending_stop_marker(&self.stop_ledger, &partition, &worker_home);
+    }
+
+    fn notify_worker_stop_confirmed(
+        &self,
+        worker_id: u64,
+        session_id: &str,
+        stop_epoch: &str,
+        outcome: &str,
+    ) {
+        let Some(worker) = self.current_worker(worker_id) else {
+            return;
+        };
+        if let Ok(line) = encode_stop_confirmed(session_id, stop_epoch, outcome) {
+            let _ = worker.writer.write_line(&line);
+        }
     }
 
     fn seal_session_keep_bridge(&self, reason: &str) -> Option<Arc<ActiveWorker>> {
@@ -975,7 +1542,7 @@ impl SupervisorInner {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let taken = self.seal_session_keep_bridge(worker_reason::OWNER_REQUIRED);
                 if let Some(worker) = &taken {
-                    self.stop_taken_worker(worker);
+                    self.stop_taken_worker(worker, "owner_required");
                 }
                 taken
             };
@@ -1047,7 +1614,7 @@ impl SupervisorInner {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let taken = self.seal_session_keep_bridge(reason);
                     if let Some(worker) = &taken {
-                        self.stop_taken_worker(worker);
+                        self.stop_taken_worker(worker, "session_invalid");
                     }
                     drop(taken);
                     let status = self.status();
@@ -1064,7 +1631,7 @@ impl SupervisorInner {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let (generation, taken) = self.seal_for_new_identity();
             if let Some(worker) = &taken {
-                self.stop_taken_worker(worker);
+                self.stop_taken_worker(worker, "identity_switched");
             }
             drop(taken);
             generation
@@ -1231,7 +1798,7 @@ impl SupervisorInner {
             }
         };
         if let Some(worker) = &taken {
-            self.stop_taken_worker(worker);
+            self.stop_taken_worker(worker, "restart");
         }
         if converged {
             let status = self.status();
@@ -1287,7 +1854,7 @@ impl SupervisorInner {
             }
         };
         if let Some(worker) = &taken {
-            self.stop_taken_worker(worker);
+            self.stop_taken_worker(worker, "repair");
         }
         if converged {
             let status = self.status();
@@ -1339,7 +1906,7 @@ impl SupervisorInner {
         match outcome {
             Ok(worker) => {
                 if let Some(worker) = &worker {
-                    self.stop_taken_worker(worker);
+                    self.stop_taken_worker(worker, "session_invalidated");
                 }
                 drop(worker);
                 let status = self.status();
@@ -1377,7 +1944,7 @@ impl SupervisorInner {
             state.worker.take()
         });
         if let Some(worker) = &worker {
-            self.stop_taken_worker(worker);
+            self.stop_taken_worker(worker, "shutdown");
         }
         drop(worker);
     }
@@ -1638,6 +2205,8 @@ impl SupervisorInner {
         if !self.start_loop_should_continue(fence, token) {
             return SpawnOutcome::Superseded;
         }
+        // 拉起前刷新待补证会话清单：新 Worker 启动即读取，避免把离线停止误当普通 abort 直接确认。
+        let _ = write_pending_stop_marker(&self.stop_ledger, &partition, &partition.worker_home());
 
         let attempt = self.registry.with_current(fence, || -> Result<ManagedWorker, SpawnAttemptError> {
             let home = partition
@@ -1689,9 +2258,11 @@ impl SupervisorInner {
             pid,
             writer: writer.clone(),
             managed: managed.clone(),
+            worker_home: partition.worker_home(),
             pending_connection: Mutex::new(None),
             reader_handle: Mutex::new(None),
             terminal: std::sync::atomic::AtomicBool::new(false),
+            execution: Mutex::new(WorkerExecutionRuntime::new()),
         });
 
         // 原子登记当前托管 Worker 并切换状态；代际或启动令牌变化时丢弃刚创建进程（Drop 回收 Job）。
@@ -1727,6 +2298,7 @@ impl SupervisorInner {
             worker_id,
             fence: fence.clone(),
             install_id: install_id.clone(),
+            writer: writer.clone(),
         });
         let reader = spawn_pipe_reader(stdout, writer, handler);
         if let Ok(mut slot) = active.reader_handle.lock() {
@@ -1742,6 +2314,17 @@ impl SupervisorInner {
                 }
             }
             monitor_inner.handle_worker_exit(worker_id, &monitor_fence);
+        });
+        // M2/S10：执行许可截止检查线程；到期未续期即封代停 Job（等于截止即过期）。
+        let deadline_inner = Arc::clone(self);
+        let deadline_fence = fence.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(PERMIT_TIMER_POLL_INTERVAL_MS));
+                if !deadline_inner.check_worker_permit_deadline(worker_id, &deadline_fence) {
+                    break;
+                }
+            }
         });
         SpawnOutcome::Started
     }
@@ -1770,7 +2353,7 @@ impl SupervisorInner {
     }
 
     fn handle_registered(
-        &self,
+        self: &Arc<Self>,
         worker_id: u64,
         fence: &SessionFence,
         expected_install_id: &str,
@@ -1807,73 +2390,49 @@ impl SupervisorInner {
         }
         let confirmed_at = now_utc_iso();
         // 迟到注册确认只在当前代与当前托管进程仍匹配时生效；否则零状态覆盖。
-        self.registry.with_current(fence, || {
-            let mut state = self.lock_state();
-            if state.shutdown || state.worker.as_ref().map(|w| w.id) != Some(worker_id) {
-                return;
-            }
-            state.exit_backoff_idx = 0;
-            state.status.generation = fence.generation;
-            state.status.install_id = Some(expected_install_id.to_string());
-            state.status.connection_id = Some(payload.connection_id.clone());
-            state.status.state = worker_state::ONLINE.to_string();
-            state.status.reason_code = None;
-            state.status.last_confirmed_at = Some(confirmed_at.clone());
-            let status = state.status.clone();
-            self.emit_status(&status);
-        });
-    }
-
-    fn handle_unregistered(&self, worker_id: u64, fence: &SessionFence) {
-        self.registry.with_current(fence, || {
-            let mut state = self.lock_state();
-            if state.shutdown || state.worker.as_ref().map(|w| w.id) != Some(worker_id) {
-                return;
-            }
-            if state.terminal_reason.is_some() {
-                return;
-            }
-            if let Some(worker) = state.worker.as_ref() {
-                if let Ok(mut slot) = worker.pending_connection.lock() {
-                    *slot = None;
+        let committed = self
+            .registry
+            .with_current(fence, || {
+                let mut state = self.lock_state();
+                if state.shutdown || state.worker.as_ref().map(|w| w.id) != Some(worker_id) {
+                    return false;
                 }
-            }
-            if state.status.state == worker_state::ONLINE
-                || state.status.state == worker_state::CONNECTING
-            {
-                state.status.connection_id = None;
-                state.status.state = worker_state::OFFLINE.to_string();
-                state.status.reason_code = Some(worker_reason::CONNECTION_LOST.to_string());
+                // M2/S10：新连接代绑定执行许可状态机；首份许可确认前执行门保持关闭。
+                {
+                    let mut execution = worker
+                        .execution
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    execution.permit.bind_connection(&payload.connection_id);
+                }
+                state.exit_backoff_idx = 0;
+                state.status.generation = fence.generation;
+                state.status.install_id = Some(expected_install_id.to_string());
+                state.status.connection_id = Some(payload.connection_id.clone());
+                state.status.state = worker_state::ONLINE.to_string();
+                state.status.reason_code = None;
+                state.status.last_confirmed_at = Some(confirmed_at.clone());
                 let status = state.status.clone();
                 self.emit_status(&status);
-            }
-        });
+                true
+            })
+            .unwrap_or(false);
+        if !committed {
+            return;
+        }
+        // M2/S10：待补证会话清单与补证通知统一由补证线程按固定顺序下发（先 stop.pending 后 stop.confirmed），
+        // 避免两个线程并发写管道造成 Worker 先收到确认再被重新标记待补证。
+        self.schedule_stop_evidence_reconcile(worker_id, fence.clone());
     }
 
-    fn handle_channel_closed(&self, worker_id: u64, fence: &SessionFence) {
-        self.registry.with_current(fence, || {
-            let mut state = self.lock_state();
-            if state.shutdown || state.worker.as_ref().map(|w| w.id) != Some(worker_id) {
-                return;
-            }
-            if state.terminal_reason.is_some() {
-                return;
-            }
-            if let Some(worker) = state.worker.as_ref() {
-                if let Ok(mut slot) = worker.pending_connection.lock() {
-                    *slot = None;
-                }
-            }
-            if state.status.state == worker_state::ONLINE
-                || state.status.state == worker_state::CONNECTING
-            {
-                state.status.connection_id = None;
-                state.status.state = worker_state::OFFLINE.to_string();
-                state.status.reason_code = Some(worker_reason::CONNECTION_LOST.to_string());
-                let status = state.status.clone();
-                self.emit_status(&status);
-            }
-        });
+    /// Worker 报告连接失联（真实 close）：不等许可到期，立即封代、停 Job 并落盘停止事实。
+    fn handle_unregistered(self: &Arc<Self>, worker_id: u64, fence: &SessionFence) {
+        self.handle_worker_connection_lost(worker_id, fence);
+    }
+
+    /// 私有管道关闭（Worker 异常退出/被杀）：同样封代停净并落盘停止事实。
+    fn handle_channel_closed(self: &Arc<Self>, worker_id: u64, fence: &SessionFence) {
+        self.handle_worker_connection_lost(worker_id, fence);
     }
 
     fn handle_protocol_violation(&self, worker_id: u64, fence: &SessionFence, reason: &str) {
@@ -2011,9 +2570,9 @@ impl SupervisorInner {
         let Some(Some((worker, should_restart, delay))) = outcome else {
             return;
         };
-        // 进程意外退出时同样终止 Job 内遗留的后代进程，避免托管树脱管。
+        // 进程意外退出时同样封代停净、写停工账本并终止 Job 内遗留后代进程，避免托管树脱管。
         if let Some(worker) = &worker {
-            let _ = worker.managed.terminate_and_wait(Duration::from_secs(2));
+            self.stop_taken_worker(worker, "worker_exited");
         }
         drop(worker);
         if should_restart {
@@ -2146,7 +2705,7 @@ impl SupervisorInner {
             });
             if let Some(worker) = taken {
                 if let Some(worker) = &worker {
-                    self.stop_taken_worker(worker);
+                    self.stop_taken_worker(worker, "session_ended");
                 }
             }
             return;
@@ -2173,7 +2732,7 @@ impl SupervisorInner {
         });
         if let Some(worker) = taken {
             if let Some(worker) = &worker {
-                self.stop_taken_worker(worker);
+                self.stop_taken_worker(worker, "terminal_error");
             }
         }
     }
@@ -2184,6 +2743,7 @@ struct WorkerPipeHandler {
     worker_id: u64,
     fence: SessionFence,
     install_id: String,
+    writer: Arc<PipeWriter>,
 }
 
 impl PipeEventHandler for WorkerPipeHandler {
@@ -2222,6 +2782,60 @@ impl PipeEventHandler for WorkerPipeHandler {
     fn on_channel_closed(&self) {
         if let Some(inner) = self.inner.upgrade() {
             inner.handle_channel_closed(self.worker_id, &self.fence);
+        }
+    }
+
+    fn on_permit_challenge(&self, payload: PermitFramePayload) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handle_permit_challenge(
+                self.worker_id,
+                &self.fence,
+                &self.install_id,
+                payload,
+                &self.writer,
+            );
+        }
+    }
+
+    fn on_permit_granted(&self, payload: PermitFramePayload) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handle_permit_granted(
+                self.worker_id,
+                &self.fence,
+                &self.install_id,
+                payload,
+                &self.writer,
+            );
+        }
+    }
+
+    fn on_job_accepted(&self, payload: JobAcceptedPayload) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handle_job_accepted(
+                self.worker_id,
+                &self.fence,
+                &self.install_id,
+                payload,
+                &self.writer,
+            );
+        }
+    }
+
+    fn on_job_started(&self, run_id: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handle_job_started(self.worker_id, &self.fence, &self.install_id, run_id);
+        }
+    }
+
+    fn on_job_finished(&self, run_id: &str, outcome: &str) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.handle_job_finished(
+                self.worker_id,
+                &self.fence,
+                &self.install_id,
+                run_id,
+                outcome,
+            );
         }
     }
 }
