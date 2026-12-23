@@ -45,6 +45,7 @@ pub enum PairingErrorKind {
     CredentialLost,
     ConfirmationRequired,
     DataEpochChanged,
+    FirstPairingPendingConfirm,
     PairingPendingConfirm,
     PairingCancelled,
     PairingConflict,
@@ -88,7 +89,10 @@ impl PairingError {
                 reason::CREDENTIAL_LOST
             }
             PairingErrorKind::DataEpochChanged => reason::DATA_EPOCH_CHANGED,
-            PairingErrorKind::PairingPendingConfirm => reason::PAIRING_CONFIRM_REQUIRED,
+            PairingErrorKind::FirstPairingPendingConfirm => {
+                reason::FIRST_PAIRING_PENDING_CONFIRM
+            }
+            PairingErrorKind::PairingPendingConfirm => reason::FIRST_PAIRING_PENDING_CONFIRM,
             PairingErrorKind::PairingCancelled => reason::PAIRING_CANCELLED,
             PairingErrorKind::PairingConflict => reason::PAIRING_CONFLICT,
             PairingErrorKind::ChallengeInvalid => reason::CHALLENGE_REJECTED,
@@ -126,6 +130,7 @@ impl PairingError {
             | PairingErrorKind::PairingCancelled
             | PairingErrorKind::PairingConflict
             | PairingErrorKind::DeviceNotFound => "需主人确认重新配对",
+            PairingErrorKind::FirstPairingPendingConfirm => "首次配对待确认，将沿原申请继续核对",
             PairingErrorKind::RevisionConflict => "设备状态已变化，请重试",
             PairingErrorKind::ChallengeInvalid | PairingErrorKind::ProofInvalid => {
                 "配对挑战已失效，请重试"
@@ -1310,16 +1315,30 @@ impl<'a> PairingRuntime<'a> {
         }
         // 仅全新分区可自动首次配对：已有安装身份标记但本地凭证缺失属于已配对分区缺行，
         // 必须先由主人明确确认重配（不自动生成新密钥或新安装号）。
-        if self
+        if let Some(identity) = self
             .partition
             .load_identity_marker()
             .map_err(storage_error)?
-            .is_some()
         {
+            if identity.data_epoch != fence.data_epoch {
+                return Err(PairingError::new(
+                    PairingErrorKind::DataEpochChanged,
+                    "本机安装标记属于旧数据代，需主人明确确认后重新配对",
+                ));
+            }
             return Err(PairingError::new(
                 PairingErrorKind::CredentialLost,
                 "本机设备凭证缺失，需主人明确重新配对",
             ));
+        }
+        // 旧数据代的未决申请已失效：先要求主人明确确认，绝不静默开新号。
+        if let Some(pending) = self.partition.load_pending_pairing().map_err(storage_error)? {
+            if pending.data_epoch != fence.data_epoch {
+                return Err(PairingError::new(
+                    PairingErrorKind::DataEpochChanged,
+                    "未决配对申请属于旧数据代，需主人明确确认后重新配对",
+                ));
+            }
         }
         let key_material = self.load_or_create_signing_key(fence)?;
         let signing_key = decode_signing_key(&SigningKeyMaterialView {
@@ -1387,8 +1406,8 @@ impl<'a> PairingRuntime<'a> {
         }
         if pending.data_epoch != fence.data_epoch {
             return Err(PairingError::new(
-                PairingErrorKind::PairingPendingConfirm,
-                "未决申请属于旧数据代，需主人确认后重新配对",
+                PairingErrorKind::DataEpochChanged,
+                "未决申请属于旧数据代，需主人明确确认后重新配对",
             ));
         }
 
@@ -1399,10 +1418,13 @@ impl<'a> PairingRuntime<'a> {
             }
             match self.query_device_status(fence, &install_id)? {
                 None => {
-                    if !matches!(pending.intent.as_str(), "initial" | "successor") {
+                    if matches!(pending.intent.as_str(), "initial" | "successor") {
+                        // 首次/后继未决申请暂时看不到设备行：沿原 clientRequestId 继续核对，
+                        // 不开新号、不换密钥；若申请本身也 404 则在下方返回「首次配对待确认」。
+                    } else {
                         return Err(PairingError::new(
-                            PairingErrorKind::PairingPendingConfirm,
-                            "未决申请在中枢暂不可见，需主人确认",
+                            PairingErrorKind::DeviceNotFound,
+                            "未决申请对应的设备记录已不存在，需先核对原安装",
                         ));
                     }
                 }
@@ -1542,10 +1564,17 @@ impl<'a> PairingRuntime<'a> {
             Some(challenge_body),
         )?;
         if response.status == 404 {
-            return Err(PairingError::new(
-                PairingErrorKind::PairingPendingConfirm,
-                "中枢未确认原配对申请，需主人确认",
-            ));
+            return Err(if matches!(pending.intent.as_str(), "initial" | "successor") {
+                PairingError::new(
+                    PairingErrorKind::FirstPairingPendingConfirm,
+                    "中枢暂未确认首次配对申请，将沿原申请继续核对",
+                )
+            } else {
+                PairingError::new(
+                    PairingErrorKind::DeviceNotFound,
+                    "中枢未找到原配对申请，需先核对原安装",
+                )
+            });
         }
         if response.status != 200 {
             return Err(map_api_failure(&parse_api_failure(&response)));
@@ -1988,6 +2017,69 @@ impl<'a> PairingRuntime<'a> {
         }
     }
 
+    /// 恢复删行/换数据代后的新号前置证明：只有当前数据代已变化、原设备行确实不存在，
+    /// 且旧代未决申请在当前数据代已不可签发（404/取消或旧代冲突）时，才允许主人明确确认后重配新号。
+    /// 单凭 404（尤其同数据代或他人/无权隐藏的 404）绝不授权清空本机绑定。
+    fn verify_restore_deletion_proven(
+        &self,
+        fence: &SessionFence,
+        old_epoch: &str,
+        old_device_ids: &[String],
+        old_pending: Option<&PendingPairingRecord>,
+    ) -> Result<(), PairingError> {
+        if old_epoch == fence.data_epoch {
+            return Err(PairingError::new(
+                PairingErrorKind::DeviceNotFound,
+                "当前中枢数据代未变化，404 不能证明恢复删行；本机保留原绑定且不自动重配",
+            ));
+        }
+        let mut checked: Vec<&str> = Vec::new();
+        for install_id in old_device_ids {
+            if checked.iter().any(|seen| *seen == install_id.as_str()) {
+                continue;
+            }
+            checked.push(install_id.as_str());
+            if !is_canonical_uuid(install_id) {
+                return Err(protocol_error("本机旧安装号格式无效"));
+            }
+            if let Some(status) = self.query_device_status(fence, install_id)? {
+                return Err(PairingError::new(
+                    PairingErrorKind::DataEpochChanged,
+                    format!(
+                        "中枢当前数据代仍存在原设备记录（阶段 {}），不得新开安装号",
+                        status.phase
+                    ),
+                ));
+            }
+        }
+        if let Some(pending) = old_pending {
+            if pending.data_epoch == fence.data_epoch {
+                return Err(PairingError::new(
+                    PairingErrorKind::ConfirmationRequired,
+                    "未决申请仍属于当前数据代，不能按恢复删行重配新号",
+                ));
+            }
+            match self.cancel_application(
+                fence,
+                &pending.client_request_id,
+                &pending.public_key,
+            ) {
+                Ok(CancelOutcome::NotFound) | Ok(CancelOutcome::Cancelled { .. }) => {}
+                Ok(CancelOutcome::Issued { .. }) => {
+                    return Err(PairingError::new(
+                        PairingErrorKind::DataEpochChanged,
+                        "旧代申请仍显示已签发，不能新开安装号",
+                    ))
+                }
+                Err(error) if error.kind == PairingErrorKind::PairingConflict => {
+                    // 服务端判定旧代申请与当前数据代冲突，即旧申请在当前代不可签发。
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// 显式主人确认后的重新配对入口：覆盖凭证丢失重配、撤销后新安装与取消后唯一后继。
     pub fn explicit_confirm_re_pair(&self) -> Result<CredentialRecord, PairingError> {
         let fence = self.current_owner_fence()?;
@@ -2007,15 +2099,36 @@ impl<'a> PairingRuntime<'a> {
             ));
         }
         self.ensure_current(fence)?;
+        let pending = self.partition.load_pending_pairing().map_err(storage_error)?;
+        let identity = self.partition.load_identity_marker().map_err(storage_error)?;
         if let Some(record) = self.partition.load_credential().map_err(storage_error)? {
             if record.is_revoked() {
                 // 已停用设备不能 repair：主人明确确认后以全新密钥和 Hub 新分配安装号首次绑定。
                 return self.wipe_and_pair_fresh(&fence);
             }
             if record.data_epoch != fence.data_epoch {
+                let mut ids = vec![record.install_id.clone()];
+                if let Some(identity) = &identity {
+                    if identity.data_epoch == record.data_epoch {
+                        ids.push(identity.install_id.clone());
+                    }
+                }
+                if let Some(pending) = &pending {
+                    if pending.data_epoch == record.data_epoch {
+                        if let Some(install_id) = &pending.install_id {
+                            ids.push(install_id.clone());
+                        }
+                    }
+                }
+                self.verify_restore_deletion_proven(
+                    &fence,
+                    &record.data_epoch,
+                    &ids,
+                    pending.as_ref(),
+                )?;
                 return self.wipe_and_pair_fresh(&fence);
             }
-            // 本地仍有凭证时，明确确认重配也走原安装签发 repair（换发新版本凭证），
+            // 本地仍有当前数据代凭证时，明确确认重配也走原安装签发 repair（换发新版本凭证），
             // 不把可能已与中枢不符的旧凭证直接当作修复结果。
         }
 
@@ -2030,14 +2143,42 @@ impl<'a> PairingRuntime<'a> {
             }
             None => None,
         };
-        let pending = self.partition.load_pending_pairing().map_err(storage_error)?;
-        let identity = self.partition.load_identity_marker().map_err(storage_error)?;
 
         match (key_material.as_ref(), pending.as_ref(), identity.as_ref()) {
             (Some(key), Some(pending_record), _) => {
+                if pending_record.data_epoch != fence.data_epoch {
+                    let mut ids: Vec<String> = pending_record.install_id.iter().cloned().collect();
+                    if let Some(identity) = &identity {
+                        if identity.data_epoch == pending_record.data_epoch {
+                            ids.push(identity.install_id.clone());
+                        }
+                    }
+                    self.verify_restore_deletion_proven(
+                        &fence,
+                        &pending_record.data_epoch,
+                        &ids,
+                        Some(pending_record),
+                    )?;
+                    return self.wipe_and_pair_fresh(&fence);
+                }
                 self.explicit_confirm_with_pending(&fence, key, pending_record)
             }
             (None, Some(pending_record), _) => {
+                if pending_record.data_epoch != fence.data_epoch {
+                    let mut ids: Vec<String> = pending_record.install_id.iter().cloned().collect();
+                    if let Some(identity) = &identity {
+                        if identity.data_epoch == pending_record.data_epoch {
+                            ids.push(identity.install_id.clone());
+                        }
+                    }
+                    self.verify_restore_deletion_proven(
+                        &fence,
+                        &pending_record.data_epoch,
+                        &ids,
+                        Some(pending_record),
+                    )?;
+                    return self.wipe_and_pair_fresh(&fence);
+                }
                 // 安装密钥丢失：原申请只能用记录里的公钥取消；取消裁决落定前不得新开身份。
                 match self.cancel_application(
                     &fence,
@@ -2049,30 +2190,37 @@ impl<'a> PairingRuntime<'a> {
                         PairingErrorKind::ConfirmationRequired,
                         "安装密钥已丢失且原申请已签发，请先在中枢停用旧设备后再重新配对",
                     )),
-                    CancelOutcome::NotFound => {
-                        if pending_record.data_epoch != fence.data_epoch {
-                            self.wipe_and_pair_fresh(&fence)
-                        } else {
-                            Err(PairingError::new(
-                                PairingErrorKind::PairingPendingConfirm,
-                                "中枢暂未返回原申请记录，需主人继续确认",
-                            ))
-                        }
-                    }
+                    CancelOutcome::NotFound => Err(if matches!(
+                        pending_record.intent.as_str(),
+                        "initial" | "successor"
+                    ) {
+                        PairingError::new(
+                            PairingErrorKind::PairingPendingConfirm,
+                            "中枢暂未返回原首次申请记录，将沿原申请继续核对",
+                        )
+                    } else {
+                        PairingError::new(
+                            PairingErrorKind::DeviceNotFound,
+                            "中枢暂未返回原申请记录，本机保留原绑定",
+                        )
+                    }),
                 }
             }
             (Some(key), None, Some(identity_record)) => {
+                if identity_record.data_epoch != fence.data_epoch {
+                    self.verify_restore_deletion_proven(
+                        &fence,
+                        &identity_record.data_epoch,
+                        &[identity_record.install_id.clone()],
+                        None,
+                    )?;
+                    return self.wipe_and_pair_fresh(&fence);
+                }
                 match self.query_device_status(&fence, &identity_record.install_id)? {
-                    None => {
-                        if identity_record.data_epoch != fence.data_epoch {
-                            self.wipe_and_pair_fresh(&fence)
-                        } else {
-                            Err(PairingError::new(
-                                PairingErrorKind::PairingPendingConfirm,
-                                "中枢暂未返回原设备记录，需主人继续确认",
-                            ))
-                        }
-                    }
+                    None => Err(PairingError::new(
+                        PairingErrorKind::DeviceNotFound,
+                        "当前数据代未找到原设备记录；本机保留原绑定，不自动重配或清空",
+                    )),
                     Some(status) if status.phase == "revoked" => self.wipe_and_pair_fresh(&fence),
                     Some(status) => {
                         // 原安装私钥仍在：以原公钥和当前版本走明确重配，保留同一安装号。
@@ -2099,6 +2247,15 @@ impl<'a> PairingRuntime<'a> {
                 }
             }
             (None, None, Some(identity_record)) => {
+                if identity_record.data_epoch != fence.data_epoch {
+                    self.verify_restore_deletion_proven(
+                        &fence,
+                        &identity_record.data_epoch,
+                        &[identity_record.install_id.clone()],
+                        None,
+                    )?;
+                    return self.wipe_and_pair_fresh(&fence);
+                }
                 // 私钥丢失：必须先由主人在中枢停用旧设备（墓碑），再以全新密钥首次绑定。
                 match self.query_device_status(&fence, &identity_record.install_id)? {
                     Some(status) if status.phase == "revoked" => {
@@ -2108,16 +2265,10 @@ impl<'a> PairingRuntime<'a> {
                         PairingErrorKind::ConfirmationRequired,
                         "安装密钥已丢失，请先在中枢停用这台旧设备后再重新配对",
                     )),
-                    None => {
-                        if identity_record.data_epoch != fence.data_epoch {
-                            self.wipe_and_pair_fresh(&fence)
-                        } else {
-                            Err(PairingError::new(
-                                PairingErrorKind::PairingPendingConfirm,
-                                "中枢暂未返回原设备记录，需主人继续确认",
-                            ))
-                        }
-                    }
+                    None => Err(PairingError::new(
+                        PairingErrorKind::DeviceNotFound,
+                        "当前数据代未找到原设备记录；本机保留原绑定，不自动重配或清空",
+                    )),
                 }
             }
             (_, None, None) => self.ensure_ready(),
@@ -2130,6 +2281,12 @@ impl<'a> PairingRuntime<'a> {
         key: &crate::worker_storage::SigningKeyMaterial,
         pending: &PendingPairingRecord,
     ) -> Result<CredentialRecord, PairingError> {
+        if pending.data_epoch != fence.data_epoch {
+            return Err(PairingError::new(
+                PairingErrorKind::DataEpochChanged,
+                "未决申请属于旧数据代，需主人明确确认后重新配对",
+            ));
+        }
         let signing_key = decode_signing_key(&SigningKeyMaterialView {
             private_key_seed: &key.private_key_seed,
             public_key: &key.public_key,
@@ -2226,13 +2383,20 @@ impl<'a> PairingRuntime<'a> {
                             });
                         }
                         CancelOutcome::NotFound => {
-                            if pending.data_epoch != fence.data_epoch {
-                                return self.wipe_and_pair_fresh(fence);
-                            }
-                            return Err(PairingError::new(
-                                PairingErrorKind::PairingPendingConfirm,
-                                "中枢无法确认原申请状态，需主人继续确认",
-                            ));
+                            return Err(if matches!(
+                                pending.intent.as_str(),
+                                "initial" | "successor"
+                            ) {
+                                PairingError::new(
+                                    PairingErrorKind::PairingPendingConfirm,
+                                    "中枢无法确认原首次申请状态，将沿原申请继续核对",
+                                )
+                            } else {
+                                PairingError::new(
+                                    PairingErrorKind::DeviceNotFound,
+                                    "中枢无法确认原申请状态，本机保留原绑定",
+                                )
+                            });
                         }
                     }
                 }
@@ -2293,16 +2457,20 @@ impl<'a> PairingRuntime<'a> {
                     PendingStep::Continue(next) => self.drive_pending(fence, &signing_key, key, next),
                 }
             }
-            CancelOutcome::NotFound => {
-                if pending.data_epoch != fence.data_epoch {
-                    self.wipe_and_pair_fresh(fence)
-                } else {
-                    Err(PairingError::new(
-                        PairingErrorKind::PairingPendingConfirm,
-                        "中枢无法确认原申请状态，需主人继续确认",
-                    ))
-                }
-            }
+            CancelOutcome::NotFound => Err(if matches!(
+                pending.intent.as_str(),
+                "initial" | "successor"
+            ) {
+                PairingError::new(
+                    PairingErrorKind::PairingPendingConfirm,
+                    "中枢无法确认原首次申请状态，将沿原申请继续核对",
+                )
+            } else {
+                PairingError::new(
+                    PairingErrorKind::DeviceNotFound,
+                    "中枢无法确认原申请状态，本机保留原绑定",
+                )
+            }),
         }
     }
 

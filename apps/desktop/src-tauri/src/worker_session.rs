@@ -51,6 +51,8 @@ pub mod worker_reason {
     pub const HUB_UNAVAILABLE: &str = "hub_unavailable";
     pub const PAIRING_PENDING: &str = "pairing_pending";
     pub const PAIRING_CONFIRM_REQUIRED: &str = "pairing_confirm_required";
+    /// S14：首次未决配对暂时 404/离线，沿原申请继续核对，不开新号或新密钥。
+    pub const FIRST_PAIRING_PENDING_CONFIRM: &str = "first_pairing_pending_confirm";
     pub const PAIRING_CANCELLED: &str = "pairing_cancelled";
     pub const PAIRING_CONFLICT: &str = "pairing_conflict";
     pub const CHALLENGE_REJECTED: &str = "challenge_rejected";

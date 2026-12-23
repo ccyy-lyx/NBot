@@ -366,6 +366,11 @@ impl SecretCipher for DpapiCipher {
 }
 
 /// 当前用户私有目录 ACL：仅授予当前用户完全控制并移除继承，其他用户/SYSTEM 组不继承。
+/// S14：供桌面维护目录复用同一当前用户 ACL 口径，避免维护记录或回滚快照对其他用户可读。
+pub fn apply_private_acl(path: &Path) -> Result<(), StorageError> {
+    apply_current_user_acl(path)
+}
+
 #[cfg(target_os = "windows")]
 fn apply_current_user_acl(path: &Path) -> Result<(), StorageError> {
     use windows::core::PCWSTR;

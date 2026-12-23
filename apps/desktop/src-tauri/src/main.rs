@@ -14,6 +14,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod worker_job;
+mod worker_maintenance;
 mod worker_pairing;
 mod worker_pipe;
 mod worker_session;
@@ -417,11 +418,66 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
+/// M3/S14 维护预停看护线程：安装器通过同用户维护目录写入预停请求后，这里串行停派托管 Worker、
+/// 等待托管 Job 子孙归零并保存脱敏回执，然后请求壳退出；安装器核对回执与旧壳退出后才允许替换文件。
+fn run_maintenance_prestop_watcher(supervisor: WorkerSupervisor, app: AppHandle) {
+    use std::time::Duration;
+    use worker_maintenance::{
+        default_local_app_data, maintenance_root, read_prestop_request,
+        write_prestop_receipt, PreStopReceipt,
+    };
+    let root = maintenance_root(&default_local_app_data());
+    let mut handled: Option<String> = None;
+    loop {
+        match read_prestop_request(&root) {
+            Ok(Some(request)) if handled.as_deref() != Some(request.maintenance_id.as_str()) => {
+                handled = Some(request.maintenance_id.clone());
+                supervisor.shutdown();
+                // 只采信 stop_taken_worker 在真实终止 Job 后核对的 active_processes 归零结果。
+                let job_zero = supervisor.maintenance_job_zero();
+                let hosted = if job_zero { 0 } else { 1 };
+                let receipt = PreStopReceipt {
+                    maintenance_id: request.maintenance_id.clone(),
+                    mode: request.mode,
+                    shell_pid: std::process::id(),
+                    hosted_processes: hosted,
+                    job_reaped: job_zero,
+                    exit_dispatched: true,
+                    manual_confirmation: false,
+                    completed_at_ms: worker_session::now_unix_ms(),
+                };
+                let written = write_prestop_receipt(&root, &receipt).is_ok();
+                if job_zero && written {
+                    // 回执已落盘且托管子孙归零，主动请求正常退出，便于安装器核验旧壳 PID 已结束。
+                    app.exit(0);
+                }
+                // 子孙未归零或回执写入失败：保留壳运行与失败事实，安装器会因校验不通过而中止替换。
+                break;
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 fn main() {
+    // M3/S14：安装/维护钩子调用的私有 CLI 入口必须在单实例/Tauri 初始化之前处理并退出。
+    if let Some(exit_code) = worker_maintenance::try_run_cli() {
+        std::process::exit(exit_code);
+    }
+
     // 单实例互斥：第二个实例只唤出已有主窗口后退出，绝不并行托管第二个 Worker。
     let Some(_single_instance_guard) = acquire_single_instance() else {
         return;
     };
+
+    // M3/S14：单实例确认后即登记当前壳 PID 并清理陈旧预停文件，再进入 Tauri 初始化；
+    // 安装器据此判断旧壳是否在运行并写入预停请求，避免启动窗口期被误判为未运行。
+    let startup_maintenance_root =
+        worker_maintenance::maintenance_root(&worker_maintenance::default_local_app_data());
+    worker_maintenance::clear_prestop_files(&startup_maintenance_root);
+    let _ = worker_maintenance::write_shell_runtime_pid(&startup_maintenance_root);
 
     let supervisor = WorkerSupervisor::new();
     let supervisor_for_tray = supervisor.clone();
@@ -482,6 +538,13 @@ fn main() {
             supervisor_for_setup.set_status_sink(Arc::new(move |status| {
                 let _ = status_handle.emit(WORKER_STATUS_EVENT, status);
             }));
+
+            // M3/S14：启动预停看护线程，供安装器/更新钩子停派、收回托管 Job 并落盘回执。
+            let maint_supervisor = supervisor_for_setup.clone();
+            let maint_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                run_maintenance_prestop_watcher(maint_supervisor, maint_handle);
+            });
 
             // 构建系统托盘菜单：显示主窗口 / 彻底退出（同时停止本地 Worker）
             let show_item =
@@ -547,6 +610,9 @@ fn main() {
         // 兜底监听任意退出事件（含系统关机/任务栏关闭），确保终止 Job 回收托管进程树且保留安全存储分区
         if let RunEvent::Exit = event {
             supervisor_for_exit.shutdown();
+            worker_maintenance::clear_shell_runtime_pid(&worker_maintenance::maintenance_root(
+                &worker_maintenance::default_local_app_data(),
+            ));
         }
     });
 }

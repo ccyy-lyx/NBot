@@ -280,6 +280,8 @@ struct SupervisorInner {
     pending_stop_recoveries: Mutex<Vec<PendingStopRecovery>>,
     /// 防止补证线程并发重入。
     stop_evidence_running: AtomicBool,
+    /// M3/S14：最近一次维护关停的托管 Job 子孙是否确认归零（预停回执只认真实归零，不以状态字段代替）。
+    maintenance_job_zero: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +341,7 @@ impl WorkerSupervisor {
             stop_ledger: StopLedgerStore::new(),
             pending_stop_recoveries: Mutex::new(Vec::new()),
             stop_evidence_running: AtomicBool::new(false),
+            maintenance_job_zero: AtomicBool::new(true),
         };
         Self {
             inner: Arc::new(inner),
@@ -406,6 +409,11 @@ impl WorkerSupervisor {
     /// 当前托管 Job 活动进程数（诊断/测试用；无托管 Worker 时为 0）。
     pub fn active_hosted_processes(&self) -> Option<u32> {
         self.inner.active_hosted_processes()
+    }
+
+    /// M3/S14：维护预停调用 shutdown 后读取真实 Job 子孙归零证据（无托管 Worker 时为 true）。
+    pub fn maintenance_job_zero(&self) -> bool {
+        self.inner.maintenance_job_zero.load(Ordering::SeqCst)
     }
 
     /// 当前托管 Worker 主进程 PID（诊断/测试用）。
@@ -643,6 +651,20 @@ fn join_resource_path(resource_dir: &Path, relative: &str) -> PathBuf {
         path.push(segment);
     }
     path
+}
+
+/// S14：供安装后校验与维护流程复用同一编入摘要口径，核对安装目录内随包 Worker 资源完整性。
+pub fn verify_bundled_resources_at(resource_dir: &Path) -> Result<(), BundleResolveError> {
+    if !bundled_manifest::BUNDLED_MANIFEST_PRESENT
+        || bundled_manifest::BUNDLED_MANIFEST_SHA256.is_empty()
+    {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::ManifestNotEmbedded,
+            "发布构建未嵌入资源清单摘要",
+        ));
+    }
+    resolve_bundled_worker_launch(resource_dir, bundled_manifest::BUNDLED_MANIFEST_SHA256)
+        .map(|_| ())
 }
 
 /// 发布版严格解析随包 Worker（固定 `worker/node.exe` + `worker/worker.mjs`）：
@@ -1029,6 +1051,9 @@ impl SupervisorInner {
             .active_processes()
             .map(|count| count == 0)
             .unwrap_or(false);
+        if reason == "shutdown" {
+            self.maintenance_job_zero.store(zero, Ordering::SeqCst);
+        }
         if !connection_id.is_empty() {
             let now = now_utc_iso();
             let finalized = self.complete_stop_finalize(
@@ -2197,6 +2222,8 @@ impl SupervisorInner {
         });
         if let Some(worker) = &worker {
             self.stop_taken_worker(worker, "shutdown");
+        } else {
+            self.maintenance_job_zero.store(true, Ordering::SeqCst);
         }
         drop(worker);
     }
@@ -2902,6 +2929,10 @@ impl SupervisorInner {
             PairingErrorKind::DataEpochChanged => {
                 (worker_state::NEEDS_REPAIR, worker_reason::DATA_EPOCH_CHANGED)
             }
+            PairingErrorKind::FirstPairingPendingConfirm => (
+                worker_state::NEEDS_REPAIR,
+                worker_reason::FIRST_PAIRING_PENDING_CONFIRM,
+            ),
             PairingErrorKind::PairingPendingConfirm => {
                 (worker_state::NEEDS_REPAIR, worker_reason::PAIRING_CONFIRM_REQUIRED)
             }

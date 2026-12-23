@@ -1510,6 +1510,104 @@ describe('S4 WorkerStatusPopover 原入口展示与操作', () => {
     expect(screen.getByText(/本机 · 书房电脑 · AAAA/)).toBeInTheDocument();
   });
 
+  // 场景：S14 首次未决 404/离线 → 首次配对待确认；不显示在线，确认按钮语义为取消原申请
+  it('S14 首次配对待确认：提示沿原申请继续核对且不新开设备，按钮为确认取消原申请并重新配对', async () => {
+    setApiBaseUrl(BASE_A);
+    installHttpFetcher();
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 9,
+            state: 'needs_repair',
+            reasonCode: 'first_pairing_pending_confirm',
+            installId: INSTALL_A,
+          },
+          { handle: 'bridge-first', sequence: 2 }
+        ),
+      confirm_worker_pairing: () =>
+        wireEnvelope(
+          { generation: 10, state: 'pairing', reasonCode: 'pairing_pending', installId: INSTALL_A },
+          { handle: 'bridge-first', sequence: 3 }
+        ),
+    });
+    renderOwnerPopover();
+    await waitFor(() => expect(fake.callsFor('sync_worker_session')).toHaveLength(1));
+    await openPopover();
+    await waitFor(() => expect(screen.getAllByText('首次配对待确认').length).toBeGreaterThan(0));
+    expect(screen.getByText(/系统会沿原申请继续核对，不会新开设备或新密钥/)).toBeInTheDocument();
+    expect(screen.queryByText('本机在线')).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '确认取消原申请并重新配对' }));
+    await waitFor(() => expect(fake.callsFor('confirm_worker_pairing')).toHaveLength(1));
+    expect(fake.callsFor('confirm_worker_pairing')[0]!.args).toEqual({
+      bridge: { handle: 'bridge-first', sequence: 2 },
+    });
+  });
+
+  // 场景：S14 数据恢复换代删行 → 需主人明确重配；说明旧凭证/旧项目授权不转给新安装
+  it('S14 恢复删行出口：提示旧凭证与旧项目授权不转给新安装，保留明确确认重配按钮', async () => {
+    setApiBaseUrl(BASE_A);
+    const hub = deferred<CodeWorkspaceStatusDto>();
+    installHttpFetcher({ hub: () => hub.promise });
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 11,
+            state: 'needs_repair',
+            reasonCode: 'data_epoch_changed',
+            installId: INSTALL_A,
+          },
+          { handle: 'bridge-epoch', sequence: 2 }
+        ),
+      confirm_worker_pairing: () =>
+        wireEnvelope(
+          { generation: 12, state: 'pairing', reasonCode: 'pairing_pending', installId: INSTALL_B },
+          { handle: 'bridge-epoch', sequence: 3 }
+        ),
+    });
+    renderOwnerPopover();
+    await waitFor(() => expect(fake.callsFor('sync_worker_session')).toHaveLength(1));
+    await openPopover();
+    await waitFor(() => expect(screen.getAllByText('需主人重新配对').length).toBeGreaterThan(0));
+    expect(screen.getByText(/当前中枢数据已恢复或更换数据代，原配对记录已失效/)).toBeInTheDocument();
+    expect(screen.getByText(/旧凭证与旧项目授权不会转给新安装/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '确认重新配对本机' })).toBeInTheDocument();
+    expect(screen.queryByText('本机在线')).not.toBeInTheDocument();
+  });
+
+  // 场景：S14 他人/无权 404 → 保留本机绑定且不误触发重配（不提供确认重配按钮）
+  it('S14 他人或无权 404 出口：保留原绑定提示且不提供重配按钮', async () => {
+    setApiBaseUrl(BASE_A);
+    installHttpFetcher();
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 13,
+            state: 'needs_repair',
+            reasonCode: 'device_not_found',
+            installId: INSTALL_A,
+          },
+          { handle: 'bridge-foreign', sequence: 2 }
+        ),
+      confirm_worker_pairing: () =>
+        wireEnvelope(
+          { generation: 14, state: 'pairing', reasonCode: 'pairing_pending', installId: INSTALL_A },
+          { handle: 'bridge-foreign', sequence: 3 }
+        ),
+    });
+    renderOwnerPopover();
+    await waitFor(() => expect(fake.callsFor('sync_worker_session')).toHaveLength(1));
+    await openPopover();
+    await waitFor(() => expect(screen.getAllByText('未确认本机记录').length).toBeGreaterThan(0));
+    expect(screen.getByText(/本机会保留原绑定，不会自动重配或新开设备/)).toBeInTheDocument();
+    expect(screen.queryByText('本机在线')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /确认.*重新配对/ })).not.toBeInTheDocument();
+    expect(fake.callsFor('confirm_worker_pairing')).toHaveLength(0);
+  });
+
   // 场景：真实 AuthContext 退出登录后立即失效本机代理并收起主人详情与控制
   it('AuthContext 退出登录：立即调用 invalidate_worker_session 并清空浮层主人信息', async () => {
     setApiBaseUrl(BASE_A);

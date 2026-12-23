@@ -110,10 +110,16 @@ function localReasonHint(status: WorkerShellStatus): string {
       return '本机当前离线，请稍后重试本机连接。';
     case 'needs_repair':
       if (reason === 'credential_lost') return '本机保存的配对凭证已丢失，需要主人确认后重新配对。';
-      if (reason === 'data_epoch_changed') return '当前中枢数据已恢复或更新，需要主人确认后重新配对。';
-      if (reason === 'pairing_confirm_required') return '上次配对申请仍在等待确认，需要主人明确确认后重新配对。';
+      if (reason === 'data_epoch_changed') {
+        return '当前中枢数据已恢复或更换数据代，原配对记录已失效。需要主人明确确认并核对原记录后才会重新配对；旧凭证与旧项目授权不会转给新安装。';
+      }
+      if (reason === 'first_pairing_pending_confirm' || reason === 'pairing_confirm_required') {
+        return '首次配对申请暂未得到中枢确认；系统会沿原申请继续核对，不会新开设备或新密钥。可稍后重试，或由主人明确确认取消原申请后再重新配对。';
+      }
       if (reason === 'pairing_cancelled') return '上次配对申请已取消，需要主人重新确认配对。';
-      if (reason === 'device_not_found') return '当前中枢已找不到这台电脑的配对记录，需要主人确认后重新配对。';
+      if (reason === 'device_not_found') {
+        return '当前中枢未确认这台电脑的配对记录（可能无权查看或属于其他账号）；本机会保留原绑定，不会自动重配或新开设备。请确认当前是原主人账号与正确中枢后重试。';
+      }
       return '这台电脑需要主人明确确认后重新配对；普通重启不能恢复。';
     case 'revoked':
       return '这台电脑的配对已被停用，普通重启不能恢复；需要主人明确确认后重新配对。';
@@ -153,6 +159,11 @@ function localStatusLabel(
     case 'needs_owner':
       return '需主人登录';
     case 'needs_repair':
+      if (status.reasonCode === 'first_pairing_pending_confirm' || status.reasonCode === 'pairing_confirm_required') {
+        return '首次配对待确认';
+      }
+      if (status.reasonCode === 'device_not_found') return '未确认本机记录';
+      if (status.reasonCode === 'data_epoch_changed') return '需主人重新配对';
       return '需主人确认重配';
     case 'revoked':
       return '已停用';
@@ -199,6 +210,11 @@ function localPillLabel(
     case 'needs_owner':
       return '需主人登录';
     case 'needs_repair':
+      if (status.reasonCode === 'first_pairing_pending_confirm' || status.reasonCode === 'pairing_confirm_required') {
+        return '首次配对待确认';
+      }
+      if (status.reasonCode === 'device_not_found') return '待核对本机记录';
+      if (status.reasonCode === 'data_epoch_changed') return '需重新配对';
       return '本机需重配';
     case 'revoked':
       return '本机已停用';
@@ -749,7 +765,14 @@ export function WorkerStatusPopover({
   const restartBusy = localMode && worker?.busyAction === 'restart';
   const showConfirmButton =
     localMode &&
-    (shellStatus?.state === 'needs_repair' || shellStatus?.state === 'revoked');
+    ((shellStatus?.state === 'needs_repair' &&
+      shellStatus.reasonCode !== 'device_not_found') ||
+      shellStatus?.state === 'revoked');
+  const confirmButtonLabel =
+    shellStatus?.reasonCode === 'first_pairing_pending_confirm' ||
+    shellStatus?.reasonCode === 'pairing_confirm_required'
+      ? '确认取消原申请并重新配对'
+      : '确认重新配对本机';
   const showRestart = Boolean(localMode && worker?.canRestart);
   const showRefresh = Boolean(
     localMode &&
@@ -875,7 +898,7 @@ export function WorkerStatusPopover({
                     color: 'var(--ink-btn-text)',
                   }}
                 >
-                  <span>{confirmBusy ? '正在等待中枢确认…' : '确认重新配对本机'}</span>
+                  <span>{confirmBusy ? '正在等待中枢确认…' : confirmButtonLabel}</span>
                 </button>
               )}
               {showRefresh && (

@@ -1,0 +1,1153 @@
+//! M3/S14 桌面壳集成测试：恢复后三类 404 出口、安装/更新预停与回滚、升级保留密文与断网卸载仅清专属资料。
+//! 夹具全部使用占位 UUID、43 位假短票与临时目录，不含真实密钥、生产地址或内网主机。
+
+#[path = "../src/worker_storage.rs"]
+mod worker_storage;
+#[path = "../src/worker_session.rs"]
+mod worker_session;
+#[path = "../src/worker_pairing.rs"]
+mod worker_pairing;
+#[path = "../src/worker_job.rs"]
+mod worker_job;
+#[path = "../src/worker_pipe.rs"]
+mod worker_pipe;
+#[path = "../src/worker_supervisor.rs"]
+mod worker_supervisor;
+#[path = "../src/worker_maintenance.rs"]
+mod worker_maintenance;
+
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use worker_maintenance::{
+    acquire_maintenance_lock, build_resource_set, desktop_storage_root, is_process_alive,
+    prepare_update_switch, purge_desktop_product_data, read_prestop_request, read_prestop_receipt,
+    read_resource_set, read_switch_record, recover_interrupted_update, replace_with_rollback,
+    validate_prestop_receipt, verify_and_record_update,
+    verify_resource_set, write_prestop_receipt, write_prestop_request, MaintenanceErrorKind,
+    MaintenanceMode, PreStopReceipt, PreStopRequest, SwitchState, UNINSTALL_PROMPT_TEXT,
+};
+use worker_pairing::{
+    HubTransport, HttpRequest, HttpResponse, PairingErrorKind, PairingHooks, PairingRuntime,
+    TransportError, TransportErrorKind,
+};
+use worker_session::{
+    normalize_hub_base, ActiveSession, SessionFence, SessionRegistry, WorkerSessionSnapshot,
+};
+use worker_storage::{
+    base64url_decode, base64url_encode, sha256_bytes, CredentialRecord, DeviceIdentityRecord,
+    PendingPairingRecord, SigningKeyMaterial, WorkerStorage,
+};
+
+const HUB_BASE: &str = "https://hub.example.test";
+const OWNER_ID: &str = "11111111-1111-4111-8111-111111111111";
+const OTHER_OWNER_ID: &str = "55555555-5555-4555-8555-555555555555";
+const SID: &str = "22222222-2222-4222-8222-222222222222";
+const DATA_EPOCH: &str = "33333333-3333-4333-8333-333333333333";
+const NEW_EPOCH: &str = "44444444-4444-4444-8444-444444444444";
+const PERMISSION_GENERATION: &str = "42";
+const LOGIN_INSTANCE: &str = "login-fixture-s14";
+const ACCESS_TOKEN: &str = "fixture-access-token-s14";
+const HOSTNAME: &str = "fixture-desktop-s14";
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "nbot-s14-{}-{}-{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn uuid_n(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{:012x}", n)
+}
+
+fn fixture_43(prefix: char, n: u64) -> String {
+    let mut value = prefix.to_string();
+    while value.len() < 43 {
+        value.push_str(&format!("{n:04x}"));
+    }
+    value.truncate(43);
+    value
+}
+
+fn sample_key(seed: u8) -> SigningKeyMaterial {
+    let seed_bytes = [seed; 32];
+    let signing_key = SigningKey::from_bytes(&seed_bytes);
+    SigningKeyMaterial {
+        private_key_seed: base64url_encode(&seed_bytes),
+        public_key: base64url_encode(&signing_key.verifying_key().to_bytes()),
+    }
+}
+
+fn fingerprint(public_key_b64: &str) -> String {
+    let raw = base64url_decode(public_key_b64).expect("decode public key");
+    base64url_encode(&sha256_bytes(&raw))
+}
+
+fn owner_snapshot(owner_id: &str, data_epoch: &str, role: &str) -> WorkerSessionSnapshot {
+    WorkerSessionSnapshot {
+        base: HUB_BASE.to_string(),
+        access_token: ACCESS_TOKEN.to_string(),
+        user_id: owner_id.to_string(),
+        sid: SID.to_string(),
+        role: role.to_string(),
+        data_epoch: data_epoch.to_string(),
+        permission_generation: PERMISSION_GENERATION.to_string(),
+        login_instance_id: LOGIN_INSTANCE.to_string(),
+        service_generation: 1,
+        bridge_handle: None,
+        bridge_sequence: None,
+    }
+}
+
+fn registry_with(owner_id: &str, data_epoch: &str, role: &str) -> (SessionRegistry, SessionFence) {
+    let registry = SessionRegistry::new();
+    let snapshot = owner_snapshot(owner_id, data_epoch, role);
+    let normalized = normalize_hub_base(HUB_BASE).expect("fixture hub base");
+    let session = ActiveSession::from_verified_snapshot(snapshot, normalized);
+    registry.with_write(|state| {
+        state.generation = 1;
+        state.session = Some(session);
+    });
+    let fence = registry.current_fence().expect("current owner fence");
+    (registry, fence)
+}
+
+fn pending_initial(
+    key: &SigningKeyMaterial,
+    client_request_id: &str,
+    attempt_id: &str,
+    install_id: Option<&str>,
+    data_epoch: &str,
+) -> PendingPairingRecord {
+    PendingPairingRecord {
+        client_request_id: client_request_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        intent: "initial".to_string(),
+        install_id: install_id.map(str::to_string),
+        expected_revision: None,
+        previous_attempt_id: None,
+        previous_client_request_id: None,
+        data_epoch: data_epoch.to_string(),
+        public_key_fingerprint: fingerprint(&key.public_key),
+        public_key: key.public_key.clone(),
+        hostname: HOSTNAME.to_string(),
+    }
+}
+
+fn credential(
+    install_id: &str,
+    revision: u64,
+    data_epoch: &str,
+    secret: &str,
+) -> CredentialRecord {
+    CredentialRecord {
+        install_id: install_id.to_string(),
+        revision,
+        data_epoch: data_epoch.to_string(),
+        hostname: HOSTNAME.to_string(),
+        credential: Some(secret.to_string()),
+        phase: "active".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 极简真校验签名上下文的中枢桩：只实现 S14 三类恢复出口与首次签发。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryMode {
+    FirstPending404,
+    Offline,
+    RestoreDeleted,
+}
+
+struct RecoveryState {
+    mode: RecoveryMode,
+    owner_id: String,
+    data_epoch: String,
+    old_install_id: Option<String>,
+    old_device_present: bool,
+    cancel_status: u16,
+    requests: Vec<(String, String, Option<Value>)>,
+    new_install_id: Option<String>,
+    new_credential: Option<String>,
+    issued_count: u32,
+    seq: u64,
+    signing: Option<(Value, String)>,
+}
+
+#[derive(Clone)]
+struct RecoveryHub {
+    state: Arc<Mutex<RecoveryState>>,
+}
+
+fn next_fixture_uuid(st: &mut RecoveryState) -> String {
+    st.seq += 1;
+    format!("00000000-0000-4000-8000-{:012x}", st.seq + 0x1000)
+}
+
+impl RecoveryHub {
+    fn new(mode: RecoveryMode, owner_id: &str, data_epoch: &str) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RecoveryState {
+                mode,
+                owner_id: owner_id.to_string(),
+                data_epoch: data_epoch.to_string(),
+                old_install_id: None,
+                old_device_present: false,
+                cancel_status: 409,
+                requests: Vec::new(),
+                new_install_id: None,
+                new_credential: None,
+                issued_count: 0,
+                seq: 1,
+                signing: None,
+            })),
+        }
+    }
+
+    fn set_old_device(&self, install_id: &str, present: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.old_install_id = Some(install_id.to_string());
+        st.old_device_present = present;
+    }
+
+    fn set_cancel_status(&self, status: u16) {
+        self.state.lock().unwrap().cancel_status = status;
+    }
+
+    fn set_mode(&self, mode: RecoveryMode) {
+        self.state.lock().unwrap().mode = mode;
+    }
+
+    fn requests(&self) -> Vec<(String, String, Option<Value>)> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn new_install_id(&self) -> Option<String> {
+        self.state.lock().unwrap().new_install_id.clone()
+    }
+
+    fn ok(data: Value) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({"ok": true, "data": data})).unwrap(),
+        }
+    }
+
+    fn err(status: u16, code: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: serde_json::to_vec(&json!({
+                "ok": false,
+                "error": {"code": code, "message": "fixture", "userMessage": "fixture"}
+            }))
+            .unwrap(),
+        }
+    }
+}
+
+impl HubTransport for RecoveryHub {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let body: Option<Value> = request
+            .body
+            .as_ref()
+            .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        let mut st = self.state.lock().unwrap();
+        st.requests
+            .push((request.method.to_string(), request.url.clone(), body.clone()));
+        if st.mode == RecoveryMode::Offline {
+            return Err(TransportError {
+                kind: TransportErrorKind::Timeout,
+                detail: "fixture offline".to_string(),
+            });
+        }
+        let path = request.url.trim_start_matches(HUB_BASE);
+        if request.method == "GET" && path.starts_with("/api/v1/code/worker-devices/") {
+            let install_id = path.trim_start_matches("/api/v1/code/worker-devices/");
+            if st.old_device_present && st.old_install_id.as_deref() == Some(install_id) {
+                return Ok(RecoveryHub::ok(json!({
+                    "installId": install_id,
+                    "phase": "active",
+                    "revision": 1
+                })));
+            }
+            return Ok(RecoveryHub::err(404, "NOT_FOUND"));
+        }
+        if request.method == "POST" && path == "/api/v1/code/worker-devices/challenges/cancel" {
+            return Ok(RecoveryHub::err(st.cancel_status, "PAIRING_REQUEST_CONFLICT"));
+        }
+        if request.method == "POST" && path == "/api/v1/code/worker-devices/challenges" {
+            if st.mode == RecoveryMode::FirstPending404 {
+                return Ok(RecoveryHub::err(404, "WORKER_PAIRING_NOT_FOUND"));
+            }
+            let object = body.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+            let client_request_id = object
+                .get("clientRequestId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let attempt_id = object
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let public_key = object
+                .get("installationPublicKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let hostname = object
+                .get("hostname")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if public_key.is_empty() {
+                return Ok(RecoveryHub::err(400, "PAIRING_INVALID_REQUEST"));
+            }
+            let install_id = next_fixture_uuid(&mut st);
+            let nonce = fixture_43('n', st.seq);
+            st.seq += 1;
+            let signing = json!({
+                "version": 1,
+                "purpose": "initial",
+                "nonce": nonce,
+                "service": "nbot-hub",
+                "dataEpoch": st.data_epoch,
+                "ownerId": st.owner_id,
+                "sid": SID,
+                "installId": install_id,
+                "publicKeyFingerprint": fingerprint(&public_key),
+                "expectedRevision": 0,
+                "attemptId": attempt_id,
+                "params": {
+                    "kind": "initial",
+                    "clientRequestId": client_request_id,
+                    "previousClientRequestId": Value::Null,
+                    "hostname": hostname
+                }
+            });
+            let signing_b64 = base64url_encode(&serde_json::to_vec(&signing).unwrap());
+            st.signing = Some((signing, signing_b64.clone()));
+            st.new_install_id = Some(install_id.clone());
+            return Ok(RecoveryHub::ok(json!({
+                "status": "pending",
+                "clientRequestId": client_request_id,
+                "installId": install_id,
+                "attemptId": attempt_id,
+                "challengeId": uuid_n(9001),
+                "signingBytes": signing_b64,
+                "expiresAt": "2099-01-01T00:00:00.000Z"
+            })));
+        }
+        if request.method == "POST" && path.ends_with("/issue") {
+            let install_id = path
+                .trim_start_matches("/api/v1/code/worker-devices/")
+                .trim_end_matches("/issue")
+                .to_string();
+            let object = body.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+            let attempt_id = object
+                .get("attemptId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let challenge_id = object
+                .get("installationProof")
+                .and_then(|proof| proof.get("challengeId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if challenge_id != uuid_n(9001) || st.signing.is_none() {
+                return Ok(RecoveryHub::err(409, "PAIRING_CHALLENGE_INVALID"));
+            }
+            let secret = fixture_43('c', st.seq);
+            st.seq += 1;
+            st.issued_count += 1;
+            st.new_credential = Some(secret.clone());
+            return Ok(HttpResponse {
+                status: 201,
+                body: serde_json::to_vec(&json!({
+                    "ok": true,
+                    "data": {
+                        "installId": install_id,
+                        "revision": 1,
+                        "attemptId": attempt_id,
+                        "credential": secret
+                    }
+                }))
+                .unwrap(),
+            });
+        }
+        Ok(RecoveryHub::err(404, "NOT_FOUND"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. 三类 404 / 恢复出口
+// ---------------------------------------------------------------------------
+
+#[test]
+fn first_pending_404_and_offline_keep_original_application_without_new_number() {
+    let dir = TestDir::new("first-pending");
+    let partition = WorkerStorage::new(dir.path().join("storage")).partition(HUB_BASE, OWNER_ID);
+    let key = sample_key(1);
+    partition.save_signing_key(&key).unwrap();
+    let original = pending_initial(&key, &uuid_n(11), &uuid_n(12), None, DATA_EPOCH);
+    partition.save_pending_pairing(&original).unwrap();
+
+    let hub = RecoveryHub::new(RecoveryMode::FirstPending404, OWNER_ID, DATA_EPOCH);
+    let (registry, fence) = registry_with(OWNER_ID, DATA_EPOCH, "owner");
+    let hooks = PairingHooks::default();
+    let runtime = PairingRuntime::new(&partition, &registry, &hub, HOSTNAME, &hooks);
+    let failure = runtime
+        .ensure_ready_for(&fence)
+        .err()
+        .expect("first pending 404 must require confirmation");
+    assert!(matches!(
+        failure.kind,
+        PairingErrorKind::FirstPairingPendingConfirm | PairingErrorKind::PairingPendingConfirm
+    ));
+    assert_eq!(failure.reason_code(), "first_pairing_pending_confirm");
+    let kept = partition.load_pending_pairing().unwrap().expect("pending retained");
+    assert_eq!(kept.client_request_id, original.client_request_id);
+    assert_eq!(kept.attempt_id, original.attempt_id);
+    assert!(kept.install_id.is_none());
+    assert_eq!(
+        partition.load_signing_key().unwrap().unwrap().public_key,
+        key.public_key,
+        "first pending 404 must not rotate signing key"
+    );
+    let requests = hub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "POST");
+    assert!(requests[0].1.ends_with("/challenges"));
+    let body = requests[0].2.as_ref().unwrap();
+    assert_eq!(body["purpose"], "initial");
+    assert_eq!(body["clientRequestId"], original.client_request_id);
+    assert!(
+        hub.new_install_id().is_none(),
+        "first pending 404 must not create or issue a device row"
+    );
+
+    // 离线：不换请求号/密钥；重试仍沿同一未决申请。
+    hub.set_mode(RecoveryMode::Offline);
+    let offline1 = runtime.ensure_ready_for(&fence).err().expect("offline");
+    assert_eq!(offline1.kind, PairingErrorKind::Network);
+    let offline2 = runtime.ensure_ready_for(&fence).err().expect("offline retry");
+    assert_eq!(offline2.kind, PairingErrorKind::Network);
+    let requests = hub.requests();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate().skip(1) {
+        let body = request.2.as_ref().unwrap_or_else(|| panic!("request {index} body"));
+        assert_eq!(body["clientRequestId"], original.client_request_id);
+        assert_eq!(body["attemptId"], original.attempt_id);
+    }
+    let kept_after = partition.load_pending_pairing().unwrap().expect("pending retained");
+    assert_eq!(kept_after.client_request_id, original.client_request_id);
+    assert_eq!(kept_after.attempt_id, original.attempt_id);
+    assert!(kept_after.install_id.is_none());
+}
+
+#[test]
+fn other_owner_or_unauthorized_404_preserves_binding_and_never_starts_repair() {
+    // 同一主人同数据代 404：拒绝且保留原安装标记/密钥，不自动重配、不发挑战。
+    let dir = TestDir::new("other-404");
+    let partition = WorkerStorage::new(dir.path().join("storage")).partition(HUB_BASE, OWNER_ID);
+    let key = sample_key(2);
+    partition.save_signing_key(&key).unwrap();
+    let old_install = uuid_n(21);
+    partition
+        .save_identity_marker(&DeviceIdentityRecord {
+            install_id: old_install.clone(),
+            revision: 3,
+            data_epoch: DATA_EPOCH.to_string(),
+            hostname: HOSTNAME.to_string(),
+        })
+        .unwrap();
+    let hub = RecoveryHub::new(RecoveryMode::RestoreDeleted, OWNER_ID, DATA_EPOCH);
+    hub.set_old_device(&old_install, false);
+    let (registry, fence) = registry_with(OWNER_ID, DATA_EPOCH, "owner");
+    let hooks = PairingHooks::default();
+    let runtime = PairingRuntime::new(&partition, &registry, &hub, HOSTNAME, &hooks);
+    let failure = runtime
+        .explicit_confirm_re_pair_for(&fence)
+        .err()
+        .expect("same-epoch 404 must not wipe or repair");
+    assert_eq!(failure.kind, PairingErrorKind::DeviceNotFound);
+    assert_eq!(
+        partition.load_identity_marker().unwrap().unwrap().install_id,
+        old_install
+    );
+    assert!(partition.load_signing_key().unwrap().is_some());
+    assert!(partition.load_pending_pairing().unwrap().is_none());
+    let requests = hub.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "GET");
+    assert!(requests[0].1.ends_with(&old_install));
+    assert!(hub.new_install_id().is_none());
+
+    // 他人/无权：主人 A 的分区在主人 B 会话下直接拒绝，零请求且不改写 A 的绑定。
+    let dir2 = TestDir::new("foreign-owner");
+    let partition_a =
+        WorkerStorage::new(dir2.path().join("storage")).partition(HUB_BASE, OWNER_ID);
+    let key_a = sample_key(3);
+    let credential_a = credential(&uuid_n(31), 2, DATA_EPOCH, &fixture_43('s', 31));
+    partition_a.save_signing_key(&key_a).unwrap();
+    partition_a.save_credential(&credential_a).unwrap();
+    partition_a
+        .save_identity_marker(&DeviceIdentityRecord {
+            install_id: uuid_n(31),
+            revision: 2,
+            data_epoch: DATA_EPOCH.to_string(),
+            hostname: HOSTNAME.to_string(),
+        })
+        .unwrap();
+    let hub_b = RecoveryHub::new(RecoveryMode::RestoreDeleted, OTHER_OWNER_ID, DATA_EPOCH);
+    let (registry_b, fence_b) = registry_with(OTHER_OWNER_ID, DATA_EPOCH, "owner");
+    let runtime_b = PairingRuntime::new(&partition_a, &registry_b, &hub_b, HOSTNAME, &hooks);
+    assert_eq!(
+        runtime_b.ensure_ready_for(&fence_b).unwrap_err().kind,
+        PairingErrorKind::Superseded
+    );
+    assert_eq!(
+        runtime_b.explicit_confirm_re_pair_for(&fence_b).unwrap_err().kind,
+        PairingErrorKind::Superseded
+    );
+    assert!(hub_b.requests().is_empty(), "other owner must not reach A's hub data");
+    let kept = partition_a.load_credential().unwrap().unwrap();
+    assert_eq!(kept.install_id, credential_a.install_id);
+    assert_eq!(kept.credential, credential_a.credential);
+    assert!(partition_a.load_pending_pairing().unwrap().is_none());
+
+    // 家人/非主人角色同样拒绝且零网络。
+    let hub_family = RecoveryHub::new(RecoveryMode::FirstPending404, OWNER_ID, DATA_EPOCH);
+    let (registry_family, mut fence_family) = registry_with(OWNER_ID, DATA_EPOCH, "owner");
+    fence_family.role = "family".to_string();
+    let runtime_family =
+        PairingRuntime::new(&partition_a, &registry_family, &hub_family, HOSTNAME, &hooks);
+    assert_eq!(
+        runtime_family
+            .explicit_confirm_re_pair_for(&fence_family)
+            .unwrap_err()
+            .kind,
+        PairingErrorKind::PairingSessionForbidden
+    );
+    assert!(hub_family.requests().is_empty());
+}
+
+#[test]
+fn restore_deleted_row_requires_verified_reconfirmation_then_uses_new_identity() {
+    let dir = TestDir::new("restore-deleted");
+    let partition = WorkerStorage::new(dir.path().join("storage")).partition(HUB_BASE, OWNER_ID);
+    let old_key = sample_key(4);
+    let old_install = uuid_n(41);
+    let old_secret = fixture_43('o', 41);
+    let old_credential = credential(&old_install, 2, DATA_EPOCH, &old_secret);
+    let old_pending = pending_initial(
+        &old_key,
+        &uuid_n(42),
+        &uuid_n(43),
+        Some(&old_install),
+        DATA_EPOCH,
+    );
+    partition.save_signing_key(&old_key).unwrap();
+    partition.save_credential(&old_credential).unwrap();
+    partition.save_pending_pairing(&old_pending).unwrap();
+    partition
+        .save_identity_marker(&DeviceIdentityRecord {
+            install_id: old_install.clone(),
+            revision: 2,
+            data_epoch: DATA_EPOCH.to_string(),
+            hostname: HOSTNAME.to_string(),
+        })
+        .unwrap();
+
+    let hub = RecoveryHub::new(RecoveryMode::RestoreDeleted, OWNER_ID, NEW_EPOCH);
+    hub.set_old_device(&old_install, true); // 中枢仍有原记录：不得清空或开新号
+    let (registry, fence) = registry_with(OWNER_ID, NEW_EPOCH, "owner");
+    let hooks = PairingHooks::default();
+    let runtime = PairingRuntime::new(&partition, &registry, &hub, HOSTNAME, &hooks);
+    assert_eq!(
+        runtime.ensure_ready_for(&fence).unwrap_err().kind,
+        PairingErrorKind::DataEpochChanged
+    );
+    assert!(hub.requests().is_empty(), "epoch mismatch must not auto-query or pair");
+    let failure = runtime
+        .explicit_confirm_re_pair_for(&fence)
+        .err()
+        .expect("old record still present must refuse fresh");
+    assert_eq!(failure.kind, PairingErrorKind::DataEpochChanged);
+    assert_eq!(
+        partition.load_credential().unwrap().unwrap().install_id,
+        old_install,
+        "old binding must remain when hub still has the row"
+    );
+    assert_eq!(
+        partition.load_pending_pairing().unwrap().unwrap().client_request_id,
+        old_pending.client_request_id
+    );
+    assert!(hub.new_install_id().is_none());
+    assert!(hub
+        .requests()
+        .iter()
+        .all(|request| request.0 == "GET" && request.1.ends_with(&old_install)));
+
+    // 恢复确实删行：旧设备 404 且旧代申请被中枢判定旧代冲突 → 主人确认后才新密钥/新安装号。
+    hub.set_old_device(&old_install, false);
+    hub.set_cancel_status(409);
+    let record = runtime
+        .explicit_confirm_re_pair_for(&fence)
+        .expect("verified restore re-pair should succeed");
+    let new_install = hub.new_install_id().expect("new install id");
+    assert_ne!(new_install, old_install);
+    assert_eq!(record.install_id, new_install);
+    assert_eq!(record.revision, 1);
+    assert_eq!(record.data_epoch, NEW_EPOCH);
+    assert_ne!(record.credential.as_deref(), Some(old_secret.as_str()));
+    let new_key = partition.load_signing_key().unwrap().expect("new signing key");
+    assert_ne!(new_key.public_key, old_key.public_key);
+    assert!(partition.load_pending_pairing().unwrap().is_none());
+    let identity = partition.load_identity_marker().unwrap().expect("new identity");
+    assert_eq!(identity.install_id, new_install);
+    assert_eq!(identity.data_epoch, NEW_EPOCH);
+    assert!(
+        !fs::read(partition.dir().join("credential.dpapi"))
+            .unwrap()
+            .windows(old_secret.len())
+            .any(|window| window == old_secret.as_bytes()),
+        "old plaintext credential must never appear in new credential file"
+    );
+    let requests = hub.requests();
+    assert!(requests
+        .iter()
+        .any(|request| request.0 == "POST" && request.1.ends_with("/challenges/cancel")
+            && request.2.as_ref().and_then(|body| body["clientRequestId"].as_str())
+                == Some(old_pending.client_request_id.as_str())));
+    assert!(requests
+        .iter()
+        .any(|request| request.0 == "POST" && request.1.ends_with("/challenges")));
+    assert!(requests
+        .iter()
+        .any(|request| request.0 == "POST" && request.1.ends_with("/issue")));
+}
+
+// ---------------------------------------------------------------------------
+// 2. 维护锁、预停回执、版本切换与回滚、升级保留、卸载清理
+// ---------------------------------------------------------------------------
+
+fn write_file(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn make_install(dir: &Path, version: &str, marker: &str) {
+    write_file(&dir.join("nbot-desktop.exe"), marker.as_bytes());
+    write_file(&dir.join("worker/node.exe"), format!("node-{marker}").as_bytes());
+    write_file(&dir.join("worker/worker.mjs"), format!("worker-{version}-{marker}").as_bytes());
+    write_file(
+        &dir.join("worker/bundle-manifest.json"),
+        format!("{{\"version\":\"{version}\"}}").as_bytes(),
+    );
+    write_file(&dir.join("resources/readme.txt"), format!("res-{version}").as_bytes());
+}
+
+fn receipt_for(id: &str, mode: MaintenanceMode) -> PreStopReceipt {
+    PreStopReceipt {
+        maintenance_id: id.to_string(),
+        mode,
+        shell_pid: 0,
+        hosted_processes: 0,
+        job_reaped: true,
+        exit_dispatched: true,
+        manual_confirmation: false,
+        completed_at_ms: 1000,
+    }
+}
+
+#[test]
+fn maintenance_lock_is_exclusive_and_released_on_drop() {
+    let dir = TestDir::new("maint-lock");
+    let maint = dir.path().join("maintenance");
+    let lock = acquire_maintenance_lock(&maint).expect("acquire first lock");
+    let (tx, rx) = mpsc::channel();
+    let maint_thread = maint.clone();
+    thread::spawn(move || {
+        let result = acquire_maintenance_lock(&maint_thread);
+        let _ = tx.send(result.map(|_lock| ()).map_err(|error| error.kind));
+    })
+    .join()
+    .expect("join contender");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Err(MaintenanceErrorKind::LockBusy));
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).expect("lock released after drop");
+    drop(reacquired);
+}
+
+#[test]
+fn prestop_receipt_protocol_rejects_live_shell_and_unreaped_descendants() {
+    let dir = TestDir::new("prestop");
+    let maint = dir.path().join("maintenance");
+    let id = uuid_n(51);
+    let request = PreStopRequest {
+        maintenance_id: id.clone(),
+        mode: MaintenanceMode::Update,
+        requested_at_ms: 123,
+    };
+    write_prestop_request(&maint, &request).unwrap();
+    assert_eq!(read_prestop_request(&maint).unwrap().unwrap(), request);
+
+    let good = receipt_for(&id, MaintenanceMode::Update);
+    write_prestop_receipt(&maint, &good).unwrap();
+    assert_eq!(read_prestop_receipt(&maint).unwrap().unwrap(), good);
+    validate_prestop_receipt(&good, &id, MaintenanceMode::Update, false, false).unwrap();
+
+    let mut live_shell = good.clone();
+    live_shell.shell_pid = std::process::id();
+    assert_eq!(
+        validate_prestop_receipt(&live_shell, &id, MaintenanceMode::Update, true, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    assert_eq!(
+        validate_prestop_receipt(&live_shell, &id, MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    let mut descendants = good.clone();
+    descendants.hosted_processes = 2;
+    assert_eq!(
+        validate_prestop_receipt(&descendants, &id, MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    let mut not_reaped = good.clone();
+    not_reaped.job_reaped = false;
+    assert_eq!(
+        validate_prestop_receipt(&not_reaped, &id, MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    let mut no_exit = good.clone();
+    no_exit.exit_dispatched = false;
+    assert_eq!(
+        validate_prestop_receipt(&no_exit, &id, MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    let mut manual = good.clone();
+    manual.manual_confirmation = true;
+    assert_eq!(
+        validate_prestop_receipt(&manual, &id, MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::ReceiptMismatch
+    );
+    validate_prestop_receipt(&manual, &id, MaintenanceMode::Update, false, true).unwrap();
+    assert_eq!(
+        validate_prestop_receipt(&good, &uuid_n(52), MaintenanceMode::Update, false, false)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::ReceiptMismatch
+    );
+    assert!(is_process_alive(std::process::id()));
+    assert!(!is_process_alive(0));
+    assert!(UNINSTALL_PROMPT_TEXT.contains("尚未补交"));
+    assert!(UNINSTALL_PROMPT_TEXT.contains("离线也可以卸载"));
+    assert!(UNINSTALL_PROMPT_TEXT.contains("CLI"));
+}
+
+#[test]
+fn prepare_update_refuses_unconfirmed_old_tree_or_legacy_without_touching_install() {
+    let dir = TestDir::new("prestop-refuse");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    let before = build_resource_set(&install, "0.1.0").unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(61);
+
+    let mut bad = receipt_for(&id, MaintenanceMode::Update);
+    bad.hosted_processes = 1;
+    let failure = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &bad,
+        false,
+        false,
+    )
+    .expect_err("descendants not zero must refuse replacement");
+    assert_eq!(failure.kind, MaintenanceErrorKind::TreeNotStopped);
+    verify_resource_set(&install, &before).unwrap();
+    assert!(read_switch_record(&maint).unwrap().is_none());
+    assert!(!maint.join("rollback").exists());
+
+    let mut live = receipt_for(&id, MaintenanceMode::Update);
+    live.shell_pid = 24;
+    assert_eq!(
+        prepare_update_switch(
+            &lock,
+            &maint,
+            &install,
+            "0.1.0",
+            "0.2.0",
+            &id,
+            &live,
+            true,
+            false
+        )
+        .unwrap_err()
+        .kind,
+        MaintenanceErrorKind::TreeNotStopped
+    );
+    let mut legacy_manual = receipt_for(&id, MaintenanceMode::Update);
+    legacy_manual.manual_confirmation = true;
+    assert_eq!(
+        prepare_update_switch(
+            &lock,
+            &maint,
+            &install,
+            "0.1.0",
+            "0.2.0",
+            &id,
+            &legacy_manual,
+            false,
+            false
+        )
+        .unwrap_err()
+        .kind,
+        MaintenanceErrorKind::ReceiptMismatch
+    );
+
+    // 旧版缺可靠回执、主人明确确认并核实旧树已清后才允许按 legacy manual 回执继续。
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &legacy_manual,
+        false,
+        true,
+    )
+    .expect("manual legacy confirmation allowed only when explicitly permitted");
+    assert_eq!(prepared.record.state, SwitchState::Prepared);
+    verify_resource_set(&prepared.backup_dir, &before).unwrap();
+    drop(lock);
+}
+
+#[test]
+fn replace_failure_rolls_back_complete_same_version_before_unlock() {
+    let dir = TestDir::new("replace-fail");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    let before = build_resource_set(&install, "0.1.0").unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(71);
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(prepared.record.state, SwitchState::Prepared);
+    let failure = replace_with_rollback(&lock, &maint, &install, &prepared, |target| {
+        // 部分覆盖、删除与多余文件混在一起，模拟复制中途失败。
+        fs::write(target.join("nbot-desktop.exe"), b"partial-new-exe").unwrap();
+        fs::remove_file(target.join("worker/worker.mjs")).unwrap();
+        fs::write(target.join("worker/new-only.bin"), b"new").unwrap();
+        Err(worker_maintenance::MaintenanceError {
+            kind: MaintenanceErrorKind::VerificationFailed,
+            detail: "fixture interrupted copy".to_string(),
+        })
+    })
+    .expect_err("replacement failure must surface");
+    assert_eq!(failure.kind, MaintenanceErrorKind::VerificationFailed);
+    verify_resource_set(&install, &before).expect("old full version restored exactly");
+    assert!(!install.join("worker/new-only.bin").exists());
+    let record = read_switch_record(&maint).unwrap().unwrap();
+    assert_eq!(record.state, SwitchState::RolledBack);
+    assert!(record.completed_at_ms.is_some());
+    let history = fs::read_to_string(maint.join("switch-history.log")).unwrap();
+    assert!(history.contains("rolledBack"));
+    // 恢复并校验完整同版后才允许重新取得维护锁。
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).expect("unlock after verified rollback");
+    drop(reacquired);
+}
+
+#[test]
+fn interrupted_update_restores_old_version_and_failed_verification_rolls_back() {
+    let dir = TestDir::new("interrupted");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    let before = build_resource_set(&install, "0.1.0").unwrap();
+
+    // 1) 中断：准备后只写了半套新文件，模拟安装器进程崩溃；下次取得锁先恢复完整旧版。
+    {
+        let lock = acquire_maintenance_lock(&maint).unwrap();
+        let id = uuid_n(81);
+        prepare_update_switch(
+            &lock,
+            &maint,
+            &install,
+            "0.1.0",
+            "0.2.0",
+            &id,
+            &receipt_for(&id, MaintenanceMode::Update),
+            false,
+            false,
+        )
+        .unwrap();
+        fs::write(install.join("nbot-desktop.exe"), b"partial").unwrap();
+        fs::remove_file(install.join("resources/readme.txt")).unwrap();
+        fs::write(install.join("worker/half-new.bin"), b"half").unwrap();
+        // 不放 rollback 状态，直接丢弃锁模拟安装器被终止（内核释放锁）。
+    }
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let recovered = recover_interrupted_update(&lock, &maint, &install)
+        .expect("recover interrupted")
+        .expect("active switch record");
+    assert_eq!(recovered.state, SwitchState::RolledBack);
+    verify_resource_set(&install, &before).expect("complete old version restored on recovery");
+    assert!(!install.join("worker/half-new.bin").exists());
+    assert!(fs::read_to_string(maint.join("switch-history.log"))
+        .unwrap()
+        .contains("interrupted-recovery"));
+
+    // 2) 复制完成但校验失败（例如资源损坏）：verify-and-record 必须回滚完整旧版再解锁。
+    let id2 = uuid_n(82);
+    let prepared2 = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id2,
+        &receipt_for(&id2, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    fs::write(install.join("nbot-desktop.exe"), b"corrupt-new").unwrap();
+    fs::remove_file(install.join("worker/node.exe")).unwrap();
+    fs::write(install.join("worker/extra-new.bin"), b"extra").unwrap();
+    let failure = verify_and_record_update(
+        &lock,
+        &maint,
+        &install,
+        &id2,
+        "0.2.0",
+        |_dir| Err("fixture bundle digest mismatch".to_string()),
+    )
+    .expect_err("validator failure must reject");
+    assert_eq!(failure.kind, MaintenanceErrorKind::VerificationFailed);
+    assert_eq!(
+        read_switch_record(&maint).unwrap().unwrap().state,
+        SwitchState::RolledBack
+    );
+    verify_resource_set(&install, &before).expect("old version restored after verify failure");
+    let _ = prepared2;
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+}
+
+#[test]
+fn successful_update_records_complete_old_and_new_resource_sets() {
+    let dir = TestDir::new("switch-records");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    let old_set = build_resource_set(&install, "0.1.0").unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(91);
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    let committed = replace_with_rollback(&lock, &maint, &install, &prepared, |target| {
+        // 替换为完整新版本资源集。
+        fs::remove_file(target.join("resources/readme.txt")).unwrap();
+        fs::write(target.join("nbot-desktop.exe"), b"new-exe").unwrap();
+        fs::write(target.join("worker/node.exe"), b"new-node").unwrap();
+        fs::write(target.join("worker/worker.mjs"), b"new-worker").unwrap();
+        fs::write(
+            target.join("worker/bundle-manifest.json"),
+            b"{\"version\":\"0.2.0\"}",
+        )
+        .unwrap();
+        fs::write(target.join("resources/new.txt"), b"new-resource").unwrap();
+        Ok(())
+    })
+    .expect("commit successful replacement");
+    assert_eq!(committed.state, SwitchState::Committed);
+    assert_eq!(committed.old_version.as_deref(), Some("0.1.0"));
+    assert_eq!(committed.new_version, "0.2.0");
+    let old_record_path = maint.join(committed.old_resources_file.as_deref().unwrap());
+    let new_record_path = maint.join(committed.new_resources_file.as_deref().unwrap());
+    let stored_old = read_resource_set(&old_record_path).unwrap();
+    let stored_new = read_resource_set(&new_record_path).unwrap();
+    assert_eq!(stored_old, old_set);
+    let actual_new = build_resource_set(&install, "0.2.0").unwrap();
+    assert_eq!(stored_new, actual_new);
+    verify_resource_set(&prepared.backup_dir, &stored_old).unwrap();
+    assert!(prepared.backup_dir.is_dir(), "recoverable old version set is retained");
+    let history = fs::read_to_string(maint.join("switch-history.log")).unwrap();
+    assert!(history.contains("|committed|"));
+    drop(lock);
+}
+
+#[test]
+fn upgrade_keeps_dpapi_credential_and_install_id_offline_without_touching_cli() {
+    let dir = TestDir::new("upgrade-preserve");
+    let local_app_data = dir.path().join("LocalAppData");
+    let install = dir.path().join("install");
+    let maint = worker_maintenance::maintenance_root(&local_app_data);
+    make_install(&install, "0.1.0", "old");
+    let storage = WorkerStorage::new(desktop_storage_root(&local_app_data));
+    let partition = storage.partition(HUB_BASE, OWNER_ID);
+    let key = sample_key(5);
+    let install_id = uuid_n(101);
+    let secret = fixture_43('u', 101);
+    partition.save_signing_key(&key).unwrap();
+    partition
+        .save_identity_marker(&DeviceIdentityRecord {
+            install_id: install_id.clone(),
+            revision: 2,
+            data_epoch: DATA_EPOCH.to_string(),
+            hostname: HOSTNAME.to_string(),
+        })
+        .unwrap();
+    partition
+        .save_credential(&credential(&install_id, 2, DATA_EPOCH, &secret))
+        .unwrap();
+    let credential_before = fs::read(partition.dir().join("credential.dpapi")).unwrap();
+    let identity_before = fs::read(partition.dir().join("device-identity.json")).unwrap();
+
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(102);
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    replace_with_rollback(&lock, &maint, &install, &prepared, |target| {
+        fs::write(target.join("nbot-desktop.exe"), b"new-exe").unwrap();
+        fs::write(target.join("worker/worker.mjs"), b"new-worker").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    drop(lock);
+
+    assert_eq!(
+        fs::read(partition.dir().join("credential.dpapi")).unwrap(),
+        credential_before,
+        "upgrade must preserve DPAPI ciphertext byte-for-byte"
+    );
+    assert_eq!(
+        fs::read(partition.dir().join("device-identity.json")).unwrap(),
+        identity_before
+    );
+    let reloaded = partition.load_credential().unwrap().unwrap();
+    assert_eq!(reloaded.install_id, install_id);
+    assert_eq!(reloaded.credential.as_deref(), Some(secret.as_str()));
+    assert_eq!(
+        partition.load_signing_key().unwrap().unwrap().public_key,
+        key.public_key
+    );
+}
+
+#[test]
+fn offline_uninstall_purges_only_desktop_product_data_and_keeps_independent_cli() {
+    let dir = TestDir::new("uninstall");
+    let local_app_data = dir.path().join("LocalAppData");
+    let product = worker_maintenance::product_root(&local_app_data);
+    let worker_dir = desktop_storage_root(&local_app_data);
+    // 本产品专属资料：DPAPI 密文、身份分区、待补证账本与维护记录。
+    write_file(&worker_dir.join("partitions/hash/credential.dpapi"), b"dpapi");
+    write_file(&worker_dir.join("partitions/hash/stop-ledger.dpapi"), b"ledger");
+    write_file(&worker_dir.join("partitions/hash/worker-home/receipts.json"), b"{}");
+    write_file(&product.join("maintenance/switch-state.ini"), b"state=committed\n");
+    // 独立 CLI 与其他应用目录：卸载绝不能触碰。
+    let cli_home = local_app_data.join("nbot-cli");
+    let user_nbot = dir.path().join("home/.nbot");
+    let other_app = local_app_data.join("other-app");
+    write_file(&cli_home.join("config.json"), b"{\"cli\":true}");
+    write_file(&user_nbot.join("config.json"), b"{\"cli-home\":true}");
+    write_file(&other_app.join("data.bin"), b"keep");
+
+    let report = purge_desktop_product_data(&local_app_data).unwrap();
+    assert!(report.removed_existed);
+    assert!(!product.exists(), "desktop product root removed");
+    assert!(!worker_dir.exists());
+    assert_eq!(fs::read(cli_home.join("config.json")).unwrap(), b"{\"cli\":true}");
+    assert_eq!(fs::read(user_nbot.join("config.json")).unwrap(), b"{\"cli-home\":true}");
+    assert_eq!(fs::read(other_app.join("data.bin")).unwrap(), b"keep");
+    // 幂等：重复卸载清理不报错。
+    let again = purge_desktop_product_data(&local_app_data).unwrap();
+    assert!(!again.removed_existed);
+}

@@ -1495,11 +1495,14 @@ export function AuthProvider({
   });
 
   // S11：只把当前主人窗口已核验在线的本机安装号交给 API 客户端附带目录授权目标；旧身份/退出/等待确认/家人立即清空。
+  // S14：数据恢复换代或待重配时旧安装号不得沿用，旧凭证与旧项目授权不能转给新安装。
   localWorkerInstallIdRef.current =
     desktopWorker.supported &&
     desktopWorker.localOnline &&
+    desktopWorker.status?.state === 'online' &&
     session?.user.role === 'owner' &&
-    !authHydrating
+    !authHydrating &&
+    Boolean(session?.dataEpoch)
       ? desktopWorker.status?.installId ?? null
       : null;
 
