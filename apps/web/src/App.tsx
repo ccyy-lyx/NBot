@@ -81,6 +81,7 @@ import { MemoryInlineToast } from './components/MemoryInlineToast';
 import { MentionPicker } from './components/MentionPicker';
 import { NewConversationModal } from './components/NewConversationModal';
 import { RenameConversationDialog } from './components/RenameConversationDialog';
+import { WorkerDevicePicker } from './components/WorkerDevicePicker';
 import type { SidebarItem } from './components/Sidebar';
 import { ToastHost, type ToastState } from './components/ToastHost';
 import {
@@ -94,6 +95,11 @@ import { pdfSendError } from './hooks/useChatPdfDraft';
 import { buildAttentionOwnershipKey, useCodeAttention, type AttentionClickInput, type AttentionRenderedEntry, type AttentionVisit, type AttentionVisitSync } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
+import {
+  describeChatTargetSendError,
+  isLocalFileReadCommand,
+  useChatWorkerTarget,
+} from './hooks/useChatWorkerTarget';
 import {
   adoptPermissionGeneration,
   ApiClientError,
@@ -331,6 +337,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     apiBase: authApiBase,
     serviceGeneration: authServiceGeneration,
     api,
+    desktopWorker,
     subscribeWs,
     subscribeWsState,
     setWsSyncing,
@@ -343,6 +350,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
   const userId = user?.id ?? null;
   const isOwnerRole = user?.role === 'owner';
+  // S11：仅桌面主窗口主人身份且本机已获中枢确认在线时可携带本机安装号作为目录授权目标；Web/手机/等待确认恒为 null。
+  const localWorkerInstallId =
+    isOwnerRole && desktopWorker.supported && desktopWorker.localOnline
+      ? desktopWorker.status?.installId ?? null
+      : null;
   const prevUserIdRef = useRef<string | null>(userId);
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
@@ -1770,7 +1782,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   const handleAddWorkspace = useCallback(
     async (body: AuthorizedProjectCreateReq) => {
-      const created = await api.createAuthorizedProject(body);
+      // S11：桌面主窗口授权本地目录时显式指向当前已确认本机；无本机目标（Web/手机）保持原请求。
+      const created = await api.createAuthorizedProject({
+        ...body,
+        ...(localWorkerInstallId ? { installId: localWorkerInstallId } : {}),
+      });
       setAddWorkspaceOpen(false);
       await refreshCodeWorkspace();
       setCodeDraftProjectId(created.id);
@@ -1782,7 +1798,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       navigate('/code');
       showToast('已添加工作区', `${created.name} · ${created.absPath}`);
     },
-    [api, navigate, refreshCodeWorkspace, showToast, leaveAttentionVisit]
+    [api, localWorkerInstallId, navigate, refreshCodeWorkspace, showToast, leaveAttentionVisit]
   );
 
   const clearProjectDeleteFollowup = useCallback((projectId: string) => {
@@ -4435,6 +4451,39 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [conversations, activeConvId]
   );
 
+  // S11/DR-03：单聊显式选择读取本机文件的目标电脑；目标只随所选会话保存，身份切换同帧清空。
+  // 纯 Web/未带 sid 的主人也拥有稳定的主人身份键；退出、换号、切服或权限代变化立即换键清场。
+  const chatTargetIdentityKey =
+    isOwnerRole && userId
+      ? JSON.stringify([
+          authApiBase,
+          authServiceGeneration,
+          loginInstanceId ?? '',
+          authGeneration,
+          userId,
+          user?.role ?? '',
+          tokenContext.sid ?? '',
+          tokenContext.dataEpoch ?? '',
+        ])
+      : null;
+  const chatWorkerTarget = useChatWorkerTarget({
+    identityKey: chatTargetIdentityKey,
+    role: user?.role ?? null,
+    conversationId:
+      activeConversation?.kind === 'dm' ? activeConversation.id : null,
+    api,
+    localInstallId: localWorkerInstallId,
+    fallbackNode: codeStatus
+      ? {
+          nodeId: codeStatus.nodeId,
+          hostname: codeStatus.hostname,
+          online: codeStatus.online,
+        }
+      : null,
+  });
+  const chatWorkerTargetRef = useRef(chatWorkerTarget);
+  chatWorkerTargetRef.current = chatWorkerTarget;
+
   const closeCodeAttention = useCallback(() => {
     attentionNavigation.current += 1;
     if (stagedAttentionVisit.current) {
@@ -4781,6 +4830,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     pdfDraftId?: string
   ) => {
     const cid = conv.id;
+    const localFileRead = isLocalFileReadCommand(content, pdfDraftId);
+    // S11/DR-03：明确选定的目标贯穿本次消息；未指定时省略目标字段，交由服务端沿用已确认绑定或唯一电脑。
+    const workerTarget = chatWorkerTargetRef.current.getSendTarget(cid);
     const primaryBot = conv.members.find((m) => m.memberType === 'bot');
     setErrorByConv((prev) => ({ ...prev, [cid]: null }));
     // PDF 正文仅供一次回答，通用的「重试」按钮无法重现附件内容。
@@ -4832,7 +4884,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
         triggerCollab,
         ...(images && images.length > 0 ? { images } : {}),
         ...(pdfDraftId ? { pdfDraftId } : {}),
+        ...workerTarget,
       });
+      if (localFileRead) {
+        chatWorkerTargetRef.current.handleSendSuccess(cid);
+      }
       if (conv.kind === 'group') {
         setTriggerCollabArmedByConv((prev) => ({ ...prev, [cid]: false }));
         setMentionsByConv((prev) => ({ ...prev, [cid]: [] }));
@@ -4895,12 +4951,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
         return next;
       });
       // 已知 PDF 错误在附件旁提示。其他发送失败仍保留原草稿和附件。
+      if (localFileRead && err instanceof ApiClientError) {
+        chatWorkerTargetRef.current.handleSendError(cid, err);
+      }
+      const targetErrorMessage = localFileRead
+        ? describeChatTargetSendError(err)
+        : null;
       if (!pdfDraftId || !pdfSendError(err)) {
         setErrorByConv((prev) => ({
           ...prev,
           [cid]:
             !pdfDraftId && err instanceof ApiClientError
-              ? { userMessage: err.userMessage, detailMessage: err.message }
+              ? {
+                  userMessage: targetErrorMessage ?? err.userMessage,
+                  detailMessage: err.message,
+                }
               : { userMessage: '消息发送失败，请稍后重试' },
         }));
       }
@@ -6037,24 +6102,48 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 ) : undefined
               }
               aboveComposerSlot={
+                (activeConversation.kind === 'dm' && isOwnerRole) ||
                 showMentionPicker ? (
-                  <MentionPicker
-                    bots={groupBots}
-                    visible={showMentionPicker}
-                    onSelect={(bot) => {
-                      setDraftByConv((prev) => {
-                        const cur = prev[cid] ?? '';
-                        const replaced = cur.replace(/@[^\s]*$/, `@${bot.name} `);
-                        return { ...prev, [cid]: replaced };
-                      });
-                      setMentionsByConv((prev) => ({
-                        ...prev,
-                        [cid]: Array.from(
-                          new Set([...(prev[cid] ?? []), bot.id])
-                        ),
-                      }));
-                    }}
-                  />
+                  <div className="flex flex-col gap-1">
+                    {activeConversation.kind === 'dm' && isOwnerRole && (
+                      <WorkerDevicePicker
+                        key={activeConversation.id}
+                        options={chatWorkerTarget.options}
+                        selected={chatWorkerTarget.selected}
+                        selectedState={chatWorkerTarget.selectedState}
+                        loaded={chatWorkerTarget.loaded}
+                        loading={chatWorkerTarget.loading}
+                        loadError={chatWorkerTarget.loadError}
+                        notice={chatWorkerTarget.notice}
+                        onOpen={() => void chatWorkerTarget.refreshDevices()}
+                        onRefresh={() => void chatWorkerTarget.refreshDevices()}
+                        onSelect={chatWorkerTarget.selectTarget}
+                        onClear={chatWorkerTarget.clearSelection}
+                      />
+                    )}
+                    {showMentionPicker && (
+                      <MentionPicker
+                        bots={groupBots}
+                        visible={showMentionPicker}
+                        onSelect={(bot) => {
+                          setDraftByConv((prev) => {
+                            const cur = prev[cid] ?? '';
+                            const replaced = cur.replace(
+                              /@[^\s]*$/,
+                              `@${bot.name} `
+                            );
+                            return { ...prev, [cid]: replaced };
+                          });
+                          setMentionsByConv((prev) => ({
+                            ...prev,
+                            [cid]: Array.from(
+                              new Set([...(prev[cid] ?? []), bot.id])
+                            ),
+                          }));
+                        }}
+                      />
+                    )}
+                  </div>
                 ) : undefined
               }
               composerLeftSlot={

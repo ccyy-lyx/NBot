@@ -97,10 +97,19 @@ export async function restartWorkerRuntime(): Promise<DesktopWorkerRuntimeStatus
 
 /** 在桌面端选择本地文件夹并自动注册到云端 authorized_projects 白名单 */
 export async function pickAndAuthorizeProject(
-  api: NBotApiClient
+  api: NBotApiClient,
+  target?: { installId?: string | null }
 ): Promise<AuthorizedProjectDto | null> {
   const absPath = await pickProjectDirectory();
   if (!absPath) return null;
   const name = extractFolderDisplayName(absPath);
-  return api.createAuthorizedProject({ name, absPath });
+  const installId =
+    typeof target?.installId === 'string'
+      ? target.installId.trim().toLowerCase()
+      : '';
+  return api.createAuthorizedProject({
+    name,
+    absPath,
+    ...(installId ? { installId } : {}),
+  });
 }

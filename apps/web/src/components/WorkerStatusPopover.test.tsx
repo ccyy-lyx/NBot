@@ -7,11 +7,11 @@
  * 4. 原入口展示当前中枢、本机识别、仅匹配时显示「本机在线」、通俗原因/确认时间；
  *    家人无主人详情与控制按钮；needs_repair / revoked 显式确认重配后先等待中枢确认再上线。
  */
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect, useRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { CodeWorkspaceStatusDto, UserSummary } from '@nbot/shared';
+import type { CodeWorkspaceStatusDto, UserSummary, WorkerDeviceStatus } from '@nbot/shared';
 import { AuthProvider, useAuth, type AuthContextValue } from '../context/AuthContext';
 import { useDesktopWorker, type DesktopWorkerAuthInput, type DesktopWorkerView } from '../hooks/useDesktopWorker';
 import {
@@ -274,6 +274,10 @@ function installHttpFetcher(options: {
     | Promise<CodeWorkspaceStatusDto>
     | Response
     | Promise<Response>;
+  workerDevices?: (
+    url: URL,
+    init?: RequestInit
+  ) => Response | unknown | Promise<Response | unknown>;
 } = {}) {
   const requests: Array<{ path: string; search: string; authorization: string | null }> = [];
   const hubCalls: string[] = [];
@@ -302,6 +306,13 @@ function installHttpFetcher(options: {
       }
       return jsonResponse(workspaceStatus({ online: true }));
     }
+    if (url.pathname === '/api/v1/code/worker-devices') {
+      const result = options.workerDevices
+        ? await options.workerDevices(url, init)
+        : { items: [] };
+      if (result instanceof Response) return result;
+      return jsonResponse(result);
+    }
     if (url.pathname === '/api/v1/auth/logout') return jsonResponse({ loggedOut: true });
     return jsonResponse({});
   });
@@ -312,12 +323,18 @@ function renderOwnerPopover(options: {
   propStatus?: CodeWorkspaceStatusDto | null;
   autoGetMe?: boolean;
   sessionOverrides?: Record<string, unknown>;
+  onCreateSession?: (params: {
+    projectId: string;
+    agentId: string;
+    title?: string;
+  }) => Promise<void>;
+  onAuthorizeLocalDir?: (target?: { installId?: string }) => Promise<void>;
 } = {}) {
   const session = storedSession(OWNER, options.sessionOverrides);
   const props = {
     status: options.propStatus ?? null,
-    onCreateSession: async () => undefined,
-    onAuthorizeLocalDir: async () => undefined,
+    onCreateSession: options.onCreateSession ?? (async () => undefined),
+    onAuthorizeLocalDir: options.onAuthorizeLocalDir ?? (async () => undefined),
   };
   const view = render(
     <AuthProvider initialSession={session} disableAutoWs>
@@ -1571,5 +1588,726 @@ describe('S4 WorkerStatusPopover 原入口展示与操作', () => {
         String(call[0]).includes('/api/v1/code/status')
       )
     ).toBe(false);
+  });
+});
+
+/* ============================== S11：设备列表、定向停用与明确重配等待 ============================== */
+
+const S11_INSTALL_A = 'aaaaaaaa-aaaa-4aaa-8aaa-11111111ab12';
+const S11_INSTALL_B = 'bbbbbbbb-bbbb-4bbb-8bbb-22222222ab12';
+const S11_NODE_A = 'aaaa1111-1111-4111-8111-111111111111';
+const S11_NODE_B = 'bbbb2222-2222-4222-8222-222222222222';
+
+interface S11FetchCall {
+  method: string;
+  path: string;
+  search: string;
+  body: unknown;
+  authorization: string | null;
+}
+
+function s11Device(
+  overrides: Partial<WorkerDeviceStatus> & { installId: string }
+): WorkerDeviceStatus {
+  return {
+    workerNodeId: S11_NODE_B,
+    hostname: '家庭电脑',
+    phase: 'active',
+    revision: 1,
+    online: true,
+    connectionId: CONN_B,
+    lastSeenAt: CONFIRMED_AT,
+    canDispatch: true,
+    permitSequence: 1,
+    ...overrides,
+  };
+}
+
+function installS11Fetch(options: {
+  devices: () => WorkerDeviceStatus[] | Promise<WorkerDeviceStatus[]>;
+  revoke?: (
+    installId: string,
+    expectedRevision: number,
+    callIndex: number
+  ) =>
+    | Response
+    | WorkerDeviceStatus
+    | Promise<Response | WorkerDeviceStatus>;
+  hubOnline?: () => boolean;
+}) {
+  const calls: S11FetchCall[] = [];
+  let revokeCount = 0;
+  const fetchSpy = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async (input, init) => {
+      const url = new URL(String(input), 'http://localhost');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      let body: unknown = null;
+      if (typeof init?.body === 'string') {
+        try {
+          body = JSON.parse(init.body);
+        } catch {
+          body = init.body;
+        }
+      }
+      calls.push({
+        method,
+        path: url.pathname,
+        search: url.search,
+        body,
+        authorization: new Headers(init?.headers).get('Authorization'),
+      });
+      if (url.pathname === '/api/v1/auth/me') {
+        return jsonResponse({
+          user: OWNER,
+          sid: SID_A,
+          dataEpoch: EP_A,
+          permissionGeneration: '1001',
+        });
+      }
+      if (
+        url.pathname === '/api/v1/code/worker-devices' &&
+        method === 'GET'
+      ) {
+        const items = await options.devices();
+        return jsonResponse({ items });
+      }
+      const revokeMatch = url.pathname.match(
+        /^\/api\/v1\/code\/worker-devices\/([^/]+)\/revoke$/
+      );
+      if (revokeMatch && method === 'POST') {
+        revokeCount += 1;
+        const installId = decodeURIComponent(revokeMatch[1]!);
+        const expectedRevision = Number(
+          (body as { expectedRevision?: unknown } | null)?.expectedRevision
+        );
+        if (options.revoke) {
+          const result = await options.revoke(installId, expectedRevision, revokeCount);
+          if (result instanceof Response) return result;
+          return jsonResponse(result);
+        }
+        return jsonResponse(
+          s11Device({
+            installId,
+            phase: 'revoked',
+            revision: expectedRevision + 1,
+            online: false,
+            connectionId: null,
+            canDispatch: false,
+            permitSequence: null,
+          })
+        );
+      }
+      if (url.pathname === '/api/v1/code/status') {
+        return jsonResponse(
+          workspaceStatus({
+            online: options.hubOnline ? options.hubOnline() : true,
+            hostname: '本机测试电脑',
+            projects: [],
+          })
+        );
+      }
+      if (url.pathname === '/api/v1/auth/logout') {
+        return jsonResponse({ loggedOut: true });
+      }
+      return jsonResponse({});
+    });
+  return { fetchSpy, calls, getRevokeCount: () => revokeCount };
+}
+
+describe('S11 主人设备列表、定向停用与明确重配等待', () => {
+  it('同名且缩写冲突自动展开；从客厅定向停用书房携带完整 installId 与 expectedRevision，不影响在线客厅', async () => {
+    setApiBaseUrl(BASE_A);
+    const user = userEvent.setup();
+    let deviceA = s11Device({
+      installId: S11_INSTALL_A,
+      workerNodeId: S11_NODE_A,
+      hostname: '家庭电脑',
+      revision: 3,
+      online: true,
+      connectionId: CONN_A,
+    });
+    const deviceB = s11Device({
+      installId: S11_INSTALL_B,
+      workerNodeId: S11_NODE_B,
+      hostname: '家庭电脑',
+      revision: 1,
+      online: true,
+      connectionId: CONN_B,
+    });
+    const fetchState = installS11Fetch({
+      devices: () => [deviceA, deviceB],
+      revoke: (installId, expectedRevision) => {
+        // 请求路径必须是完整安装号；旧缩写或他机号不可命中目标。
+        expect(installId).toBe(S11_INSTALL_A);
+        deviceA = s11Device({
+          ...deviceA,
+          phase: 'revoked',
+          revision: expectedRevision + 1,
+          online: false,
+          connectionId: null,
+          canDispatch: false,
+          permitSequence: null,
+        });
+        return deviceA;
+      },
+    });
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 11,
+            state: 'online',
+            installId: S11_INSTALL_B,
+            connectionId: CONN_B,
+            lastConfirmedAt: CONFIRMED_AT,
+          },
+          { handle: 'bridge-s11', sequence: 2 }
+        ),
+    });
+    renderOwnerPopover();
+    await waitFor(() => expect(fake.callsFor('sync_worker_session')).toHaveLength(1));
+    await openPopover();
+
+    const list = await screen.findByRole('list', { name: '已配对电脑列表' });
+    await waitFor(() =>
+      expect(within(list).getAllByRole('listitem')).toHaveLength(2)
+    );
+    // 两台电脑同名且安装编号尾部冲突（末四位同为 AB12），自动展开到末 5 位后互不相同。
+    expect(
+      within(list).getByText(/安装编号末 5 位 1AB12 · 修订 3/)
+    ).toBeInTheDocument();
+    expect(
+      within(list).getByText(/安装编号末 5 位 2AB12 · 修订 1/)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/已识别 · 安装编号末 5 位 2AB12/)).toBeInTheDocument();
+    expect(within(list).getByText('本机 · 家庭电脑')).toBeInTheDocument();
+
+    const stopAButton = within(list).getByRole('button', {
+      name: new RegExp(S11_INSTALL_A, 'i'),
+    });
+    expect(stopAButton).toHaveAccessibleName(/停用 家庭电脑/);
+    expect(fetchState.getRevokeCount()).toBe(0);
+
+    // 第一次停用：先出现二次确认，取消发零请求。
+    await user.click(stopAButton);
+    const confirmDialog = screen.getByRole('alertdialog', {
+      name: '确认停用这台电脑',
+    });
+    expect(confirmDialog).toHaveTextContent('确认停用「家庭电脑」');
+    expect(confirmDialog).toHaveTextContent(`完整安装编号：${S11_INSTALL_A}`);
+    expect(confirmDialog).toHaveTextContent('当前修订：3');
+    await user.click(within(confirmDialog).getByRole('button', { name: '取消' }));
+    expect(
+      screen.queryByRole('alertdialog', { name: '确认停用这台电脑' })
+    ).not.toBeInTheDocument();
+    expect(fetchState.getRevokeCount()).toBe(0);
+
+    // 再次确认停用：只停书房（A），请求携带完整 installId 与 revision 3。
+    await user.click(
+      within(list).getByRole('button', { name: new RegExp(S11_INSTALL_A, 'i') })
+    );
+    const confirmAgain = screen.getByRole('alertdialog', {
+      name: '确认停用这台电脑',
+    });
+    await user.click(
+      within(confirmAgain).getByRole('button', { name: '确认停用' })
+    );
+    await waitFor(() => expect(fetchState.getRevokeCount()).toBe(1));
+    const revokeCalls = fetchState.calls.filter(
+      (call) => call.method === 'POST' && call.path.endsWith('/revoke')
+    );
+    expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0]!.path).toBe(
+      `/api/v1/code/worker-devices/${S11_INSTALL_A}/revoke`
+    );
+    expect(revokeCalls[0]!.body).toEqual({ expectedRevision: 3 });
+    expect(revokeCalls[0]!.authorization).toMatch(/^Bearer /);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /已停用「家庭电脑」；这台电脑的旧凭证已失效，其他电脑仍可继续接单/
+        )
+      ).toBeInTheDocument()
+    );
+    const rowsAfter = within(list).getAllByRole('listitem');
+    const rowA = rowsAfter.find((row) => row.textContent?.includes('1AB12'))!;
+    const rowB = rowsAfter.find((row) => row.textContent?.includes('2AB12'))!;
+    expect(within(rowA).getByText('已停用')).toBeInTheDocument();
+    expect(within(rowA).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(rowB).getByText('在线')).toBeInTheDocument();
+    expect(
+      fetchState.calls.filter(
+        (call) => call.method === 'POST' && call.path.endsWith('/revoke')
+      )
+    ).toHaveLength(1);
+    // 客厅（本机 B）仍在线，未被连带停用。
+    expect(screen.getAllByText('本机在线').length).toBeGreaterThan(0);
+  });
+
+  it('停用遇 409 修订冲突：重读设备列表并按最新版本再次确认，不沿用旧 revision', async () => {
+    setApiBaseUrl(BASE_A);
+    const user = userEvent.setup();
+    let deviceA = s11Device({
+      installId: S11_INSTALL_A,
+      workerNodeId: S11_NODE_A,
+      hostname: '书房电脑',
+      revision: 3,
+      online: true,
+      connectionId: CONN_A,
+    });
+    const deviceB = s11Device({
+      installId: S11_INSTALL_B,
+      workerNodeId: S11_NODE_B,
+      hostname: '客厅电脑',
+      revision: 1,
+      online: true,
+      connectionId: CONN_B,
+    });
+    let listCalls = 0;
+    const fetchState = installS11Fetch({
+      devices: () => {
+        listCalls += 1;
+        return [deviceA, deviceB];
+      },
+      revoke: (installId, expectedRevision, callIndex) => {
+        expect(installId).toBe(S11_INSTALL_A);
+        if (callIndex === 1) {
+          // 模拟另一处已重新配对导致版本前进；旧 revision 被 409 拒绝。
+          deviceA = { ...deviceA, revision: 4 };
+          return jsonResponse(
+            {
+              code: 'PAIRING_REVISION_CONFLICT',
+              message: 'Binding revision mismatch',
+              userMessage: '设备状态已变化，请刷新当前版本后重试',
+            },
+            409
+          );
+        }
+        return s11Device({
+          ...deviceA,
+          phase: 'revoked',
+          revision: expectedRevision + 1,
+          online: false,
+          connectionId: null,
+          canDispatch: false,
+          permitSequence: null,
+        });
+      },
+    });
+    installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 4,
+            state: 'online',
+            installId: S11_INSTALL_B,
+            connectionId: CONN_B,
+            lastConfirmedAt: CONFIRMED_AT,
+          },
+          { handle: 'bridge-r', sequence: 2 }
+        ),
+    });
+    renderOwnerPopover();
+    await openPopover();
+    const findStopA = () =>
+      screen.findByRole('button', { name: new RegExp(S11_INSTALL_A, 'i') });
+
+    await user.click(await findStopA());
+    await user.click(
+      within(screen.getByRole('alertdialog', { name: '确认停用这台电脑' })).getByRole(
+        'button',
+        { name: '确认停用' }
+      )
+    );
+    await waitFor(() => expect(fetchState.getRevokeCount()).toBe(1));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/已重新读取已配对电脑列表，请核对后再操作/)
+      ).toBeInTheDocument()
+    );
+    // 409 后已重读列表，显示新版本 4；必须重新确认才会再次提交。
+    await waitFor(() =>
+      expect(screen.getByText(/安装编号末 5 位 1AB12 · 修订 4/)).toBeInTheDocument()
+    );
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+    expect(fetchState.getRevokeCount()).toBe(1);
+
+    await user.click(await findStopA());
+    const secondConfirm = screen.getByRole('alertdialog', {
+      name: '确认停用这台电脑',
+    });
+    expect(secondConfirm).toHaveTextContent('当前修订：4');
+    await user.click(
+      within(secondConfirm).getByRole('button', { name: '确认停用' })
+    );
+    await waitFor(() => expect(fetchState.getRevokeCount()).toBe(2));
+    const revokeCalls = fetchState.calls.filter(
+      (call) => call.method === 'POST' && call.path.endsWith('/revoke')
+    );
+    expect(revokeCalls.map((call) => call.path)).toEqual([
+      `/api/v1/code/worker-devices/${S11_INSTALL_A}/revoke`,
+      `/api/v1/code/worker-devices/${S11_INSTALL_A}/revoke`,
+    ]);
+    expect(revokeCalls.map((call) => call.body)).toEqual([
+      { expectedRevision: 3 },
+      { expectedRevision: 4 },
+    ]);
+    await waitFor(() => expect(screen.getAllByText('已停用').length).toBeGreaterThan(0));
+  });
+
+  it('确认重配后先进入可观察的等待中枢确认态且不可执行任务；普通重试仅恢复连接，不重提旧输入', async () => {
+    setApiBaseUrl(BASE_A);
+    const user = userEvent.setup();
+    const confirmCall = deferred<unknown>();
+    let confirmArgs: Record<string, unknown> | undefined;
+    const hubOnline = true;
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 7,
+            state: 'revoked',
+            reasonCode: 'credential_revoked',
+            installId: S11_INSTALL_A,
+          },
+          { handle: 'bridge-w', sequence: 5 }
+        ),
+      confirm_worker_pairing: (args) => {
+        confirmArgs = args;
+        return confirmCall.promise;
+      },
+      restart_worker_runtime: () =>
+        wireEnvelope(
+          {
+            generation: 8,
+            state: 'connecting',
+            installId: S11_INSTALL_A,
+          },
+          { handle: 'bridge-w', sequence: 7 }
+        ),
+    });
+    const fetchState = installS11Fetch({
+      devices: () => [
+        s11Device({
+          installId: S11_INSTALL_A,
+          workerNodeId: S11_NODE_A,
+          hostname: '书房电脑',
+          revision: 2,
+          phase: 'revoked',
+          online: false,
+          connectionId: null,
+          canDispatch: false,
+          permitSequence: null,
+        }),
+      ],
+      hubOnline: () => hubOnline,
+    });
+    const createSessionSpy = vi.fn(async () => undefined);
+    renderOwnerPopover({ onCreateSession: createSessionSpy });
+    await waitFor(() =>
+      expect(fake.callsFor('sync_worker_session')).toHaveLength(1)
+    );
+    await openPopover();
+    await waitFor(() =>
+      expect(screen.getAllByText('已停用').length).toBeGreaterThan(0)
+    );
+    expect(screen.getByText(/普通重启不能恢复/)).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: '确认重新配对本机' })
+    );
+    await waitFor(() =>
+      expect(fake.callsFor('confirm_worker_pairing')).toHaveLength(1)
+    );
+    expect(confirmArgs).toEqual({
+      bridge: { handle: 'bridge-w', sequence: 5 },
+    });
+    expect(
+      screen.getByText('正在提交重新配对申请，等待中枢确认…')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('本机在线')).not.toBeInTheDocument();
+
+    await act(async () => {
+      confirmCall.resolve(
+        wireEnvelope(
+          {
+            generation: 7,
+            state: 'pairing',
+            reasonCode: 'pairing_pending',
+            installId: S11_INSTALL_A,
+          },
+          { handle: 'bridge-w', sequence: 6 }
+        )
+      );
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /配对申请已提交，等待中枢确认；确认前这台电脑不能接单/
+        )
+      ).toBeInTheDocument()
+    );
+    expect(screen.getAllByText(/等待中枢确认/).length).toBeGreaterThan(0);
+    expect(screen.queryByText('本机在线')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /在所选目录新建并行 Code 会话/ })
+    ).not.toBeInTheDocument();
+    // 等待确认阶段不查中枢、不创建任务、不发送任何消息。
+    expect(
+      fetchState.calls.some((call) => call.path === '/api/v1/code/status')
+    ).toBe(false);
+    expect(createSessionSpy).not.toHaveBeenCalled();
+
+    // 仅当本安装本连接收到中枢确认并专属查询匹配后才上线。
+    await act(async () => {
+      fake.emit(WORKER_STATUS_EVENT, {
+        generation: 7,
+        state: 'online',
+        installId: S11_INSTALL_A,
+        connectionId: CONN_A,
+        lastConfirmedAt: CONFIRMED_AT,
+      });
+    });
+    await waitFor(() =>
+      expect(
+        fetchState.calls.some(
+          (call) =>
+            call.path === '/api/v1/code/status' &&
+            call.search.includes('installId=' + S11_INSTALL_A)
+        )
+      ).toBe(true)
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText('本机在线').length).toBeGreaterThan(0)
+    );
+
+    // 普通重试（断线后「重试本机连接」）只调壳恢复连接，绝不自动重提旧输入或创建任务。
+    await act(async () => {
+      fake.emit(WORKER_STATUS_EVENT, {
+        generation: 7,
+        state: 'offline',
+        reasonCode: 'connection_lost',
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByText('本机在线')).not.toBeInTheDocument()
+    );
+    await user.click(screen.getByRole('button', { name: '重试本机连接' }));
+    await waitFor(() =>
+      expect(fake.callsFor('restart_worker_runtime')).toHaveLength(1)
+    );
+    expect(fake.callsFor('restart_worker_runtime')[0]!.args).toEqual({
+      bridge: { handle: 'bridge-w', sequence: 6 },
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText('正在连接中枢…').length).toBeGreaterThan(0)
+    );
+    expect(createSessionSpy).not.toHaveBeenCalled();
+    expect(
+      fetchState.calls.filter(
+        (call) =>
+          call.method === 'POST' &&
+          (call.path.endsWith('/messages') ||
+            call.path.includes('/api/v1/code/sessions') ||
+            call.path.endsWith('/revoke'))
+      )
+    ).toHaveLength(0);
+    expect(hubOnline).toBe(true);
+  });
+
+  it('家人无设备控制入口且零设备请求；直接调用停用被服务端拒绝', async () => {
+    setApiBaseUrl(BASE_A);
+    const fetchState = installS11Fetch({
+      devices: () => [
+        s11Device({
+          installId: S11_INSTALL_A,
+          workerNodeId: S11_NODE_A,
+          hostname: '书房电脑',
+          revision: 3,
+        }),
+      ],
+    });
+    const fake = installFakeTauri({});
+    const session = storedSession(FAMILY);
+    render(
+      <AuthProvider initialSession={session} disableAutoWs>
+        <WorkerStatusPopover
+          status={workspaceStatus({ online: true, hostname: '书房电脑' })}
+          onCreateSession={async () => undefined}
+          onAuthorizeLocalDir={async () => undefined}
+        />
+      </AuthProvider>
+    );
+    await openPopover();
+    expect(screen.getAllByText('需主人登录').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('已配对电脑')).not.toBeInTheDocument();
+    expect(screen.queryByText('书房电脑')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /停用|确认重新配对|授权.*目录/ })
+    ).not.toBeInTheDocument();
+    expect(
+      fetchState.calls.some(
+        (call) =>
+          call.path.includes('/worker-devices') ||
+          call.path.includes('/code/status')
+      )
+    ).toBe(false);
+    expect(fake.calls).toHaveLength(0);
+
+    // 家人直接调用停用：服务端 requireOwner 拒绝 403，前端只显示通俗提示、不重试。
+    const directCalls: S11FetchCall[] = [];
+    fetchState.fetchSpy.mockImplementationOnce(async (input, init) => {
+      const url = new URL(String(input), 'http://localhost');
+      const body =
+        typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+      directCalls.push({
+        method: (init?.method ?? 'GET').toUpperCase(),
+        path: url.pathname,
+        search: url.search,
+        body,
+        authorization: new Headers(init?.headers).get('Authorization'),
+      });
+      return jsonResponse(
+        {
+          code: 'FORBIDDEN',
+          message: 'Owner role required',
+          userMessage: '需要主人登录后才能管理已配对电脑',
+        },
+        403
+      );
+    });
+    const familyApi = new NBotApiClient({
+      getAccessToken: () => 'family-direct-token',
+    });
+    await expect(
+      familyApi.revokeWorkerDevice(S11_INSTALL_A, 3)
+    ).rejects.toMatchObject({ status: 403, userMessage: '需要主人登录后才能管理已配对电脑' });
+    expect(directCalls).toHaveLength(1);
+    expect(directCalls[0]!.method).toBe('POST');
+    expect(directCalls[0]!.path).toBe(
+      `/api/v1/code/worker-devices/${S11_INSTALL_A}/revoke`
+    );
+    expect(directCalls[0]!.body).toEqual({ expectedRevision: 3 });
+  });
+
+  it('退出登录立即清场：设备列表与停用确认面板不残留，旧身份信息不再展示', async () => {
+    setApiBaseUrl(BASE_A);
+    const user = userEvent.setup();
+    installS11Fetch({
+      devices: () => [
+        s11Device({
+          installId: S11_INSTALL_A,
+          workerNodeId: S11_NODE_A,
+          hostname: '书房电脑',
+          revision: 3,
+          online: true,
+          connectionId: CONN_A,
+        }),
+        s11Device({
+          installId: S11_INSTALL_B,
+          workerNodeId: S11_NODE_B,
+          hostname: '客厅电脑',
+          revision: 1,
+          online: true,
+          connectionId: CONN_B,
+        }),
+      ],
+    });
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 3,
+            state: 'online',
+            installId: S11_INSTALL_B,
+            connectionId: CONN_B,
+            lastConfirmedAt: CONFIRMED_AT,
+          },
+          { handle: 'bridge-a', sequence: 2 }
+        ),
+      invalidate_worker_session: () =>
+        wireEnvelope(
+          { generation: 4, state: 'needs_owner', reasonCode: 'login_required' },
+          { handle: '', sequence: 0 }
+        ),
+    });
+    renderOwnerPopover();
+    await waitFor(() =>
+      expect(fake.callsFor('sync_worker_session')).toHaveLength(1)
+    );
+    await openPopover();
+    await screen.findByRole('list', { name: '已配对电脑列表' });
+    await user.click(
+      screen.getByRole('button', { name: new RegExp(S11_INSTALL_A, 'i') })
+    );
+    expect(
+      screen.getByRole('alertdialog', { name: '确认停用这台电脑' })
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      authRef?.logout();
+    });
+    await waitFor(() =>
+      expect(fake.callsFor('invalidate_worker_session')).toHaveLength(1)
+    );
+    expect(fake.callsFor('invalidate_worker_session')[0]!.args).toMatchObject({
+      bridge: { handle: 'bridge-a', sequence: 2 },
+      reason: 'session_ended',
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText('需主人登录').length).toBeGreaterThanOrEqual(2)
+    );
+    expect(screen.queryByText('已配对电脑')).not.toBeInTheDocument();
+    expect(screen.queryByText('书房电脑')).not.toBeInTheDocument();
+    expect(screen.queryByText('客厅电脑')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('alertdialog', { name: '确认停用这台电脑' })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /停用/ })).not.toBeInTheDocument();
+  });
+
+  it('桌面浮层目录授权入口把当前本机完整 installId 传给桥接回调', async () => {
+    setApiBaseUrl(BASE_A);
+    installS11Fetch({
+      devices: () => [
+        s11Device({
+          installId: S11_INSTALL_B,
+          workerNodeId: S11_NODE_B,
+          hostname: '客厅电脑',
+          revision: 1,
+        }),
+      ],
+    });
+    const fake = installFakeTauri({
+      sync_worker_session: () =>
+        wireEnvelope(
+          {
+            generation: 2,
+            state: 'online',
+            installId: S11_INSTALL_B,
+            connectionId: CONN_B,
+            lastConfirmedAt: CONFIRMED_AT,
+          },
+          { handle: 'bridge-a', sequence: 1 }
+        ),
+    });
+    const onAuthorizeLocalDir = vi.fn(async () => undefined);
+    renderOwnerPopover({ onAuthorizeLocalDir });
+    await waitFor(() =>
+      expect(fake.callsFor('sync_worker_session')).toHaveLength(1)
+    );
+    await openPopover();
+    await waitFor(() =>
+      expect(screen.getAllByText('本机在线').length).toBeGreaterThan(0)
+    );
+    const authorizeButton = await screen.findByRole('button', {
+      name: /选择并授权本地项目目录|授权新目录/,
+    });
+    await userEvent.setup().click(authorizeButton);
+    expect(onAuthorizeLocalDir).toHaveBeenCalledWith({
+      installId: S11_INSTALL_B,
+    });
   });
 });

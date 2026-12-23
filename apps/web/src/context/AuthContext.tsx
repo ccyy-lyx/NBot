@@ -923,6 +923,8 @@ export function AuthProvider({
   const identityConfirmedKeyRef = useRef<string | null>(null);
   // 当前页面已观察到的权限代水位（/auth/me、收件箱响应或已核验 WS 上下文）；只随当前登录存在，显式重登/切服/下线即清空。
   const attentionPermissionGenerationRef = useRef<string | null>(null);
+  // S11：当前主人桌面窗口已确认本机的安装号，仅用于目录授权等本机请求的目标字段；绝不落盘或跨身份沿用。
+  const localWorkerInstallIdRef = useRef<string | null>(null);
   // S22：点击前签名水位证据唯一保存点；绑定服务/登录实例/账号/角色/sid/数据代/权限代全字段，只保留同绑定最高水位。
   const attentionWatermarkRef = useRef<{ bindingKey: string; evidence: AttentionWatermarkEvidence } | null>(null);
   // 桌面本机代理同步需要感知权限代变化；与权威 ref 同步写入，仅在值真正前进时触发渲染。
@@ -1110,6 +1112,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      localWorkerInstallIdRef.current = null;
       setAttentionPermissionGeneration(null);
       attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
@@ -1155,6 +1158,7 @@ export function AuthProvider({
     // 同一登录续期保持本地登录代不变；显式重登、换号、退出或切服仍递增以失效旧请求。
     if (!isRefreshContinuation) {
       sessionGenerationRef.current += 1;
+      localWorkerInstallIdRef.current = null;
     }
     const nextGeneration = sessionGenerationRef.current;
     if (!isRefreshContinuation) {
@@ -1426,6 +1430,7 @@ export function AuthProvider({
         getRefreshToken: () => refreshRef.current,
         getSessionGeneration: () => sessionGenerationRef.current,
         getCredentialOwnership: () => credentialOwnershipRef.current,
+        getLocalWorkerInstallId: () => localWorkerInstallIdRef.current,
         getPermissionGeneration: () => attentionPermissionGenerationRef.current,
         onAttentionContextObserved: (data: unknown, context: AttentionObservationContext) => {
           if (!data || typeof data !== 'object') return;
@@ -1489,6 +1494,15 @@ export function AuthProvider({
     api,
   });
 
+  // S11：只把当前主人窗口已核验在线的本机安装号交给 API 客户端附带目录授权目标；旧身份/退出/等待确认/家人立即清空。
+  localWorkerInstallIdRef.current =
+    desktopWorker.supported &&
+    desktopWorker.localOnline &&
+    session?.user.role === 'owner' &&
+    !authHydrating
+      ? desktopWorker.status?.installId ?? null
+      : null;
+
   // 冷启动从 IndexedDB 单一 readonly 事务装载当前服务选中会话；完全忽略旧共享键 nbot.auth.session。
   useEffect(() => {
     if (initialSession !== undefined) {
@@ -1549,6 +1563,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      localWorkerInstallIdRef.current = null;
       setAttentionPermissionGeneration(null);
       attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();

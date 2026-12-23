@@ -7,14 +7,26 @@
  * 3. 手机、纯 Web 与非桌面入口继续沿用既有主力电脑/7 大助手展示与目录授权，不触发任何本机代理命令。
  */
 import { ChevronDown, FolderPlus, Laptop, Plus, RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import {
   CODE_AGENT_IDS,
   type CodeAgentId,
   type CodeWorkspaceStatusDto,
+  type WorkerDeviceStatus,
 } from '@nbot/shared';
 import { useOptionalAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
+import {
+  describeWorkerDeviceListError,
+  buildWorkerInstallIdLabels,
+} from '../hooks/useChatWorkerTarget';
 import type { DesktopWorkerHubCheck, DesktopWorkerView } from '../hooks/useDesktopWorker';
 import type { WorkerShellStatus } from '../lib/desktopWorker';
 import {
@@ -23,6 +35,10 @@ import {
   restartWorkerRuntime,
   type DesktopWorkerRuntimeStatus,
 } from '../lib/desktopBridge';
+import {
+  WorkerDeviceList,
+  type WorkerDeviceRevokeOutcome,
+} from './WorkerDevicePicker';
 
 export interface WorkerStatusPopoverProps {
   status: CodeWorkspaceStatusDto | null;
@@ -32,7 +48,7 @@ export interface WorkerStatusPopoverProps {
     title?: string;
   }) => Promise<void>;
   /** S14 仅在 Tauri 2 桌面壳环境触发系统原生文件夹选择器授权本地项目目录 */
-  onAuthorizeLocalDir?: () => Promise<void>;
+  onAuthorizeLocalDir?: (target?: { installId?: string }) => Promise<void>;
 }
 
 type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral';
@@ -247,6 +263,169 @@ export function WorkerStatusPopover({
   const isOwnerAuth = Boolean(auth?.user && auth.user.role === 'owner');
   const isDeniedAuth = Boolean(auth && !auth.authHydrating && !isOwnerAuth);
   const localMode = Boolean(desktopEnv && worker?.supported && isOwnerAuth && auth);
+  const apiClient = auth?.api ?? null;
+  const ownerDeviceIdentityKey =
+    localMode && auth?.user && auth.loginInstanceId
+      ? JSON.stringify([
+          auth.apiBase,
+          auth.serviceGeneration,
+          auth.loginInstanceId,
+          auth.user.id,
+          auth.authGeneration,
+        ])
+      : null;
+
+  const [deviceDirectory, setDeviceDirectory] = useState<{
+    identityKey: string | null;
+    devices: WorkerDeviceStatus[] | null;
+    loading: boolean;
+    error: string | null;
+  }>({ identityKey: null, devices: null, loading: false, error: null });
+  const deviceDirectoryKeyRef = useRef<string | null>(ownerDeviceIdentityKey);
+  deviceDirectoryKeyRef.current = ownerDeviceIdentityKey;
+  const deviceDirectorySeqRef = useRef(0);
+
+  const refreshOwnerDevices = useCallback(async () => {
+    const key = deviceDirectoryKeyRef.current;
+    if (!key || !apiClient) return;
+    const seq = ++deviceDirectorySeqRef.current;
+    setDeviceDirectory((previous) =>
+      previous.identityKey === key
+        ? { ...previous, loading: true, error: null }
+        : { identityKey: key, devices: null, loading: true, error: null }
+    );
+    try {
+      const result = await apiClient.listWorkerDevices();
+      if (
+        deviceDirectoryKeyRef.current !== key ||
+        deviceDirectorySeqRef.current !== seq
+      ) {
+        return;
+      }
+      const items = Array.isArray(result?.items) ? result.items : [];
+      setDeviceDirectory({
+        identityKey: key,
+        devices: items,
+        loading: false,
+        error: null,
+      });
+    } catch (error) {
+      if (
+        deviceDirectoryKeyRef.current !== key ||
+        deviceDirectorySeqRef.current !== seq
+      ) {
+        return;
+      }
+      setDeviceDirectory((previous) => ({
+        identityKey: key,
+        devices: previous.identityKey === key ? previous.devices : null,
+        loading: false,
+        error: describeWorkerDeviceListError(error),
+      }));
+    }
+  }, [apiClient]);
+
+  // 打开浮层或主人身份切换时按当前身份重建列表；旧身份迟到响应按身份键与序号丢弃。
+  useEffect(() => {
+    if (ownerDeviceIdentityKey === null) {
+      deviceDirectorySeqRef.current += 1;
+      setDeviceDirectory((previous) =>
+        previous.identityKey === null &&
+        previous.devices === null &&
+        !previous.loading &&
+        previous.error === null
+          ? previous
+          : { identityKey: null, devices: null, loading: false, error: null }
+      );
+      return;
+    }
+    if (!open || !apiClient) return;
+    void refreshOwnerDevices();
+    return () => {
+      deviceDirectorySeqRef.current += 1;
+    };
+  }, [open, ownerDeviceIdentityKey, apiClient, refreshOwnerDevices]);
+
+  const visibleDeviceDirectory =
+    ownerDeviceIdentityKey !== null &&
+    deviceDirectory.identityKey === ownerDeviceIdentityKey
+      ? deviceDirectory
+      : null;
+  const visibleDevices = visibleDeviceDirectory?.devices ?? null;
+  const visibleDeviceLoading =
+    visibleDeviceDirectory?.loading ??
+    Boolean(open && ownerDeviceIdentityKey !== null);
+  const visibleDeviceError = visibleDeviceDirectory?.error ?? null;
+
+  const handleRevokeDevice = useCallback(
+    async (
+      installId: string,
+      expectedRevision: number
+    ): Promise<WorkerDeviceRevokeOutcome> => {
+      const key = deviceDirectoryKeyRef.current;
+      if (!key || !apiClient) {
+        return { status: 'error', message: '需要主人登录后才能管理已配对电脑' };
+      }
+      try {
+        const updated = await apiClient.revokeWorkerDevice(
+          installId,
+          expectedRevision
+        );
+        if (deviceDirectoryKeyRef.current !== key) {
+          return { status: 'error', message: '登录状态已变化，请重新操作' };
+        }
+        setDeviceDirectory((previous) =>
+          previous.identityKey === key && previous.devices
+            ? {
+                ...previous,
+                devices: previous.devices.map((item) =>
+                  item.installId.toLowerCase() === updated.installId.toLowerCase()
+                    ? updated
+                    : item
+                ),
+                error: null,
+              }
+            : previous
+        );
+        return { status: 'success', message: null };
+      } catch (error) {
+        if (deviceDirectoryKeyRef.current !== key) {
+          return { status: 'error', message: '登录状态已变化，请重新操作' };
+        }
+        if (error instanceof ApiClientError) {
+          if (error.status === 409) {
+            void refreshOwnerDevices();
+            return {
+              status: 'conflict',
+              message:
+                '设备状态已变化（可能刚被停用或重新配对），已重新读取已配对电脑列表，请核对后再操作。',
+            };
+          }
+          if (error.status === 404) {
+            void refreshOwnerDevices();
+            return {
+              status: 'conflict',
+              message: '这台电脑的配对记录已不存在，已重新读取已配对电脑列表。',
+            };
+          }
+          if (error.status === 401) {
+            return {
+              status: 'error',
+              message: '登录状态已变化，请重新登录主人账号后再操作。',
+            };
+          }
+          if (error.status === 403) {
+            return { status: 'error', message: '需要主人登录后才能管理已配对电脑。' };
+          }
+          if (error.userMessage) {
+            return { status: 'error', message: error.userMessage };
+          }
+        }
+        return { status: 'error', message: '停用这台电脑失败，请稍后重试。' };
+      }
+    },
+    [apiClient, refreshOwnerDevices]
+  );
 
   // 旧版单测/脱离 AuthProvider 的桌面入口保持既有本地边车探针；正式 Provider 内一律走新窄命令。
   useEffect(() => {
@@ -302,7 +481,10 @@ export function WorkerStatusPopover({
     setAuthorizingDir(true);
     setErrorMsg(null);
     try {
-      await onAuthorizeLocalDir();
+      const targetInstallId = worker?.status?.installId;
+      await onAuthorizeLocalDir(
+        targetInstallId ? { installId: targetInstallId } : undefined
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof ApiClientError
@@ -513,7 +695,18 @@ export function WorkerStatusPopover({
         : localStatusHint(shellStatus, localOnline, hubCheck, worker?.hubError ?? null)
     : '';
   const installId = shellStatus?.installId ?? null;
-  const installShort = installId ? installId.slice(-4).toUpperCase() : null;
+  const localDeviceLabels = visibleDevices
+    ? buildWorkerInstallIdLabels(visibleDevices.map((device) => device.installId))
+    : null;
+  const localInstallLabel = installId
+    ? localDeviceLabels?.get(installId.trim().toLowerCase()) ?? null
+    : null;
+  const installShort = installId
+    ? localInstallLabel?.shortId ?? installId.slice(-4).toUpperCase()
+    : null;
+  const localInstallPhrase = installId
+    ? localInstallLabel?.phrase ?? `安装编号末四位 ${installShort}`
+    : null;
   const localHostname =
     localMode &&
     worker?.hubStatus?.hostname &&
@@ -598,7 +791,7 @@ export function WorkerStatusPopover({
               <span style={{ color: 'var(--muted)' }}>本机识别</span>
               <span className="font-semibold" title={installId ?? undefined}>
                 {installId
-                  ? `已识别 · 安装编号末四位 ${installShort}`
+                  ? `已识别 · ${localInstallPhrase}`
                   : shellStatus?.state === 'needs_owner'
                     ? '尚未识别（需主人登录）'
                     : '正在识别这台电脑…'}
@@ -688,6 +881,16 @@ export function WorkerStatusPopover({
             </div>
           )}
         </div>
+
+        <WorkerDeviceList
+          key={ownerDeviceIdentityKey ?? 'owner-device-list'}
+          devices={visibleDevices}
+          loading={visibleDeviceLoading}
+          error={visibleDeviceError}
+          localInstallId={shellStatus?.installId ?? null}
+          onRefresh={() => void refreshOwnerDevices()}
+          onRevoke={handleRevokeDevice}
+        />
 
         {effectiveStatus ? (
           <>

@@ -118,6 +118,10 @@ import {
   type VoiceTranscribeResp,
   type WorkflowBundleDto,
   type WorkflowUpgradeReport,
+  type WorkerDeviceListResp,
+  type WorkerDeviceStatus,
+  WorkerDeviceListRespSchema,
+  WorkerDeviceStatusSchema,
 } from '@nbot/shared';
 
 export type CodeSendMessageResult =
@@ -146,6 +150,34 @@ function attentionQuery(query: Record<string, string | number | undefined>): str
 const DEFAULT_TIMEOUT_MS = 30000;
 const ATTENTION_REFRESH_PROTOCOL = 1 as const;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** S11：设备标识/目标节点标识统一为去空白后的小写完整 UUID；非法值本地拒绝且不发请求。 */
+function normalizeRequiredWorkerTargetUuid(value: unknown, userMessage: string): string {
+  if (typeof value !== 'string') {
+    throw new ApiClientError(400, {
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'Worker target identifier must be a UUID string',
+      userMessage,
+    });
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!UUID_PATTERN.test(normalized)) {
+    throw new ApiClientError(400, {
+      code: ErrorCode.VALIDATION_ERROR,
+      message: 'Worker target identifier must be a UUID string',
+      userMessage,
+    });
+  }
+  return normalized;
+}
+
+function invalidWorkerDevicePayloadError(): ApiClientError {
+  return new ApiClientError(502, {
+    code: ErrorCode.INTERNAL_ERROR,
+    message: 'Worker device payload failed schema validation',
+    userMessage: '中枢返回的设备状态无法识别，请稍后重试',
+  });
+}
 
 type AccessTokenRefreshClaims = { sid: string; dataEpoch: string };
 
@@ -305,6 +337,11 @@ export interface ApiHooks {
   onCredentialOwnershipInvalid?: () => void;
   /** 显式写请求携带的权限代冻结值；仅用于客户端提示界面，权威核对在服务端事务内完成。 */
   getPermissionGeneration?: () => string | null | undefined;
+  /**
+   * S11：当前桌面主窗口已确认的本机安装号（完整 UUID）。
+   * 仅用于给目录授权等本机请求附带目标安装号；Web/手机端恒为 null，不触发任何本机代理行为。
+   */
+  getLocalWorkerInstallId?: () => string | null;
   /** 响应成功携带权限代水位时同步给认证上下文；原请求服务归属与令牌 sid/dataEpoch 随回调供单调校验。 */
   onAttentionContextObserved?: (data: unknown, context: AttentionObservationContext) => void;
   onTokensRefreshed?: (envelope: AuthRefreshEnvelope) => RefreshInstallResult | Promise<RefreshInstallResult>;
@@ -1948,14 +1985,29 @@ export class NBotApiClient {
 
   public sendMessage(
     conversationId: string,
-    body: SendMessageReq
+    body: SendMessageReq & { targetNodeId?: string; installId?: string }
   ): Promise<Omit<ChatPdfSendResult, 'streamId' | 'deduplicated'> & {
     deduplicated?: boolean;
     streamId?: number | string;
   }> {
+    // S11/DR-03：显式聊天读取目标必须为完整 UUID；传了非法值就本地拒绝，绝不静默降级为无目标请求。
+    const selector: { targetNodeId?: string; installId?: string } = {};
+    if (body.targetNodeId !== undefined) {
+      selector.targetNodeId = normalizeRequiredWorkerTargetUuid(
+        body.targetNodeId,
+        '目标电脑标识格式不正确'
+      );
+    }
+    if (body.installId !== undefined) {
+      selector.installId = normalizeRequiredWorkerTargetUuid(
+        body.installId,
+        '电脑安装标识格式不正确'
+      );
+    }
+    const payload = Object.keys(selector).length > 0 ? { ...body, ...selector } : body;
     return this.request(`/api/v1/conversations/${conversationId}/messages`, {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       notifyForbidden: !body.pdfDraftId,
     });
   }
@@ -2210,12 +2262,84 @@ export class NBotApiClient {
     return this.request('/api/v1/code/agent-activity');
   }
 
+  /**
+   * S11：读取当前主人的全部已配对电脑（含等待确认与已停用记录）。
+   * 仅主人可调用；响应不缓存且绝不包含凭证或摘要；畸形载荷拒绝为通俗提示，不进入界面状态。
+   */
+  public listWorkerDevices(): Promise<WorkerDeviceListResp> {
+    return this.request<unknown>('/api/v1/code/worker-devices').then((raw) => {
+      const parsed = WorkerDeviceListRespSchema.safeParse(raw);
+      if (!parsed.success) throw invalidWorkerDevicePayloadError();
+      return parsed.data;
+    });
+  }
+
+  /**
+   * S11：按完整 installId 定向停用一台已配对电脑。
+   * 必须携带目标 expectedRevision（非负整数）；409 等冲突由调用方重读列表后再确认，绝不改号重试或改停他机。
+   */
+  public revokeWorkerDevice(
+    installId: string,
+    expectedRevision: number
+  ): Promise<WorkerDeviceStatus> {
+    const normalized = normalizeRequiredWorkerTargetUuid(
+      installId,
+      '设备标识格式不正确'
+    );
+    if (
+      typeof expectedRevision !== 'number' ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0
+    ) {
+      throw new ApiClientError(400, {
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'expectedRevision must be a non-negative integer',
+        userMessage: '设备版本号格式不正确',
+      });
+    }
+    return this.request<unknown>(
+      `/api/v1/code/worker-devices/${encodeURIComponent(normalized)}/revoke`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ expectedRevision }),
+      }
+    ).then((raw) => {
+      const parsed = WorkerDeviceStatusSchema.safeParse(raw);
+      if (!parsed.success) throw invalidWorkerDevicePayloadError();
+      return parsed.data;
+    });
+  }
+
+  /**
+   * S11：授权本机目录入口。
+   * 桌面主窗口自动附带已确认本机的完整 installId（调用方显式传入时优先），Web/手机端保持原请求不变。
+   */
   public createAuthorizedProject(
-    body: AuthorizedProjectCreateReq
+    body: AuthorizedProjectCreateReq & { installId?: string }
   ): Promise<AuthorizedProjectDto> {
+    let installId: string | undefined;
+    if (body.installId !== undefined) {
+      installId = normalizeRequiredWorkerTargetUuid(
+        body.installId,
+        '电脑安装标识格式不正确'
+      );
+    } else {
+      const localInstallId = this.hooks.getLocalWorkerInstallId?.();
+      if (
+        typeof localInstallId === 'string' &&
+        UUID_PATTERN.test(localInstallId.trim())
+      ) {
+        installId = localInstallId.trim().toLowerCase();
+      }
+    }
+    const payload = {
+      name: body.name,
+      absPath: body.absPath,
+      ...(installId ? { installId } : {}),
+    };
     return this.request('/api/v1/code/projects', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     });
   }
 
