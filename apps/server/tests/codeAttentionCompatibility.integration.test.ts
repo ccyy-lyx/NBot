@@ -314,7 +314,12 @@ async function withCompatFixture(
     for (const socket of sockets) {
       try { socket.terminate(); } catch { /* 忽略已关闭连接 */ }
     }
-    if (bundle) await bundle.close();
+    if (bundle) {
+      // 多夹具用例结束时 afterEach 会逐个 DROP DATABASE；先主动 CHECKPOINT 刷盘，避免 Windows 上
+      // 每个 DROP 触发的强制检查点 fsync 累加超过 Vitest 默认 10s 钩子上限（不改变任何断言或业务行为）。
+      await bundle.dbContext.query('CHECKPOINT').catch(() => undefined);
+      await bundle.close();
+    }
     vi.unstubAllEnvs();
     await rm(home, { recursive: true, force: true });
   }

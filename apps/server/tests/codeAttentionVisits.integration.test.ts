@@ -884,6 +884,8 @@ it('无签名水位仍可登记但全部缺证项保持 ambiguous；元数据时
     expect(response.statusCode, response.body).toBe(200);
     const visitId = response.json().data.visitId as string;
     expect(response.json().data.lowerRevision).toBe('0');
+    // 接纳只跑一个短工作片，扫描完成由后台续片推进；先等 scanDone，避免在分块答复中与封存时序竞争。
+    await waitForVisitStatus(f, visitId, (data) => Boolean(data.scanDone));
     const chunk = await f.request('POST', `${attentionUrl}/visits/k-chunks`, {
       visitId, chunkNo: 1, pageProof: page.pageProof, digest: digestAttentionKItems(kItems),
       rowCount: kItems.length, ordinalStart: 1, items: kItems,
@@ -2100,17 +2102,26 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
         const cQueued = !cRow.scan_done && cRow.scanned_count === '512';
         if (aScanning && bScanning && cQueued) cQueuedObserved += 1;
         const [stats] = (await client.query<{
-          active: number; idle_tx: number; lock_wait: number; oldest_tx_ms: number;
+          active: number; idle_tx: number; idle_tx_long: number; queued_lease: number;
+          lock_wait: number; oldest_tx_ms: number; idle_detail: string | null;
         }>(`SELECT
             COUNT(*) FILTER (WHERE state = 'active')::int AS active,
             COUNT(*) FILTER (WHERE state = 'idle in transaction')::int AS idle_tx,
+            COUNT(*) FILTER (WHERE state = 'idle in transaction'
+              AND xact_start < clock_timestamp() - INTERVAL '1000 milliseconds')::int AS idle_tx_long,
+            (SELECT COUNT(*)::int FROM code_attention_visits
+              WHERE scan_done = FALSE AND queue_state = 'queued' AND queue_lease_token IS NOT NULL) AS queued_lease,
             COUNT(*) FILTER (WHERE wait_event_type = 'Lock')::int AS lock_wait,
-            COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(xact_start))) * 1000, 0)::float8 AS oldest_tx_ms
+            COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(xact_start))) * 1000, 0)::float8 AS oldest_tx_ms,
+            string_agg(pid::text || ':' || COALESCE(left(query, 120), ''), ' || ')
+              FILTER (WHERE state = 'idle in transaction') AS idle_detail
           FROM pg_stat_activity
           WHERE datname = current_database() AND pid <> pg_backend_pid()`)).rows;
         pgSamples.push({
           at: new Date().toISOString(), aScanning: Number(aScanning), bScanning: Number(bScanning),
           cQueued: Number(cQueued), cScanned: Number(cRow.scanned_count), ...stats,
+          idle_tx_long: Number(stats?.idle_tx_long ?? 0), queued_lease: Number(stats?.queued_lease ?? 0),
+          idle_detail: String(stats?.idle_detail ?? ''),
         });
         if (!aScanning && !bScanning) break;
         // 前台独立份额：真实手动标读与源写都和调度通道重叠，均须有界完成。
@@ -2219,8 +2230,12 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       const maxOpenTx = Math.max(...pgSamples.map((sample) => Number(sample.active) + Number(sample.idle_tx)));
       const maxOldestTx = Math.max(...pgSamples.map((sample) => Number(sample.oldest_tx_ms)));
       const maxLockWait = Math.max(...pgSamples.map((sample) => Number(sample.lock_wait)));
-      // 仅两个工作通道与短暂前台事务可占连接；排队访问不持有事务/连接，且没有长时间未提交事务。
-      expect(maxIdleTx).toBeLessThanOrEqual(2);
+      const maxIdleTxLong = Math.max(...pgSamples.map((sample) => Number(sample.idle_tx_long)));
+      const maxQueuedLease = Math.max(...pgSamples.map((sample) => Number(sample.queued_lease)));
+      // 两个扫描通道与短暂前台/调度事务（含观测捕获先取 PID 的查询）可能同时短暂处于 idle in transaction，
+      // 因此不能把瞬间空闲事务数钉死为 2；直接核对契约要求的不变量：无长时间空闲事务、排队访问不持有租约/通道、总打开事务有界。
+      expect(maxIdleTxLong, JSON.stringify(pgSamples.filter((sample) => Number(sample.idle_tx_long) > 0))).toBe(0);
+      expect(maxQueuedLease, JSON.stringify(pgSamples.filter((sample) => Number(sample.queued_lease) > 0))).toBe(0);
       expect(maxOpenTx).toBeLessThanOrEqual(6);
       expect(maxOldestTx).toBeLessThan(2_000);
       expect(maxActiveTx).toBeLessThanOrEqual(6);
@@ -2573,7 +2588,8 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
         rss: { baseline: scanStarted.rss, afterCleanup: afterCleanup.rss, peak: rssPeak },
         sizes: { baseline: scanStarted.sizes, afterScan: afterScan.sizes, afterCleanup: afterCleanup.sizes },
         concurrency: {
-          pgSamples: pgSamples.length, maxActiveTx, maxIdleTx, maxOpenTx, maxOldestTx, maxLockWait,
+          pgSamples: pgSamples.length, maxActiveTx, maxIdleTx, maxIdleTxLong, maxQueuedLease,
+          maxOpenTx, maxOldestTx, maxLockWait,
           cQueuedObserved,
           twoChannelRounds: twoChannelRounds.length,
           exampleTwoChannelRound: twoChannelRounds[0],
@@ -2606,7 +2622,7 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       })));
       console.log('[S20-OBS]', JSON.stringify({
         walBytesTotal, concurrency: summary.concurrency.pgSamples,
-        maxActiveTx, maxIdleTx, maxOldestTx, cQueuedObserved,
+        maxActiveTx, maxIdleTx, maxIdleTxLong, maxQueuedLease, maxOldestTx, cQueuedObserved,
         twoChannelRounds: twoChannelRounds.length,
         foregroundSamples: foregroundSamples.length,
         foregroundApprovals: approvalSamples.length, foregroundSends: sendSamples.length,
@@ -2865,13 +2881,17 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 跨实例公平队列：数据库租�
       expect(Number(afterReclaim!.claim_seq)).toBeGreaterThan(Number(beforeDead!.claim_seq));
       expect([instanceIdA, instanceIdB]).toContain(afterReclaim?.last_instance);
       // 回收后不丢访问、不重复写：剩余短工作片由同一实例继续完成，最终候选/引用/扫描数完全一致。
+      // 扫描完成在短工作片事务提交，租约释放随后在独立事务落盘；等两者都完成再断言，避免与释放事务竞争。
       const recoveryDeadline = Date.now() + 60_000;
       let recoveryDone = false;
       while (Date.now() < recoveryDeadline) {
-        const [row] = (await sampler.query<{ scan_done: boolean; scanned_count: string }>(
-          `SELECT scan_done, scanned_count::text AS scanned_count
+        const [row] = (await sampler.query<{
+          scan_done: boolean; scanned_count: string; lease_released: boolean;
+        }>(
+          `SELECT scan_done, scanned_count::text AS scanned_count,
+                  (queue_lease_token IS NULL AND queue_lease_instance_id IS NULL) AS lease_released
              FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
-        if (row?.scan_done && row.scanned_count === '4000') { recoveryDone = true; break; }
+        if (row?.scan_done && row.scanned_count === '4000' && row.lease_released) { recoveryDone = true; break; }
         await sleep(10);
       }
       expect(recoveryDone).toBe(true);
