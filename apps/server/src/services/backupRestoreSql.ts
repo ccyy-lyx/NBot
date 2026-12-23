@@ -707,10 +707,107 @@ const ARCHIVE_TIMEOUT_GUCS = new Set([
   'transaction_timeout',
 ]);
 
-/** S13：原生归档回放唯一允许的 TRIGGER 目标表与执行函数（0058 绑定撤销触发器）。 */
+/** S13：0058 绑定撤销触发器的规范名称、列与执行函数；只放行原定义，不接受任何变体。 */
 const RESTORE_ALLOWED_TRIGGER_TABLE = 'worker_device_bindings';
+const RESTORE_ALLOWED_TRIGGER_NAME = 'worker_device_bindings_node_detach';
+const RESTORE_ALLOWED_TRIGGER_COLUMN = 'node_id';
 const RESTORE_ALLOWED_TRIGGER_FUNCTION = 'worker_device_bindings_revoke_on_node_detach';
-const IDENTIFIER_NAME_RE = /^[a-z_][a-z0-9_]*$/i;
+
+/** 按 PostgreSQL 标识符语义匹配规范小写名：未加引号折叠小写，加引号保持原值精确匹配。 */
+function isPgIdentifier(token: SqlToken | undefined, canonical: string): boolean {
+  if (!token) return false;
+  if (token.type === 'word') return token.value.toLowerCase() === canonical;
+  return token.type === 'ident' && token.value === canonical;
+}
+
+/** 仅匹配未加引号的 SQL 关键字；引号包裹后按标识符处理，不能冒充关键字。 */
+function isPgKeyword(token: SqlToken | undefined, keyword: string): boolean {
+  return token?.type === 'word' && token.value.toLowerCase() === keyword;
+}
+
+/** 白名单要求显式 public.<对象名> 限定，返回下一个待检 token 下标。 */
+function consumePublicQualified(tokens: SqlToken[], start: number, name: string): number | null {
+  if (!isPgIdentifier(tokens[start], 'public') || !isSymbol(tokens[start + 1], '.')) return null;
+  if (!isPgIdentifier(tokens[start + 2], name)) return null;
+  return start + 3;
+}
+
+/** 精确匹配 0058 的 WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) 条件。 */
+function consumeAllowedTriggerWhen(tokens: SqlToken[], start: number): number | null {
+  if (!isSymbol(tokens[start], '(') || !isSymbol(tokens[start + 1], '(') || !isSymbol(tokens[start + 2], '(')) {
+    return null;
+  }
+  if (
+    !isPgKeyword(tokens[start + 3], 'old')
+    || !isSymbol(tokens[start + 4], '.')
+    || !isPgIdentifier(tokens[start + 5], RESTORE_ALLOWED_TRIGGER_COLUMN)
+    || !isPgKeyword(tokens[start + 6], 'is')
+    || !isPgKeyword(tokens[start + 7], 'not')
+    || !isPgKeyword(tokens[start + 8], 'null')
+    || !isSymbol(tokens[start + 9], ')')
+  ) {
+    return null;
+  }
+  if (
+    !isPgKeyword(tokens[start + 10], 'and')
+    || !isSymbol(tokens[start + 11], '(')
+    || !isPgKeyword(tokens[start + 12], 'new')
+    || !isSymbol(tokens[start + 13], '.')
+    || !isPgIdentifier(tokens[start + 14], RESTORE_ALLOWED_TRIGGER_COLUMN)
+    || !isPgKeyword(tokens[start + 15], 'is')
+    || !isPgKeyword(tokens[start + 16], 'null')
+    || !isSymbol(tokens[start + 17], ')')
+    || !isSymbol(tokens[start + 18], ')')
+    || !isSymbol(tokens[start + 19], ')')
+  ) {
+    return null;
+  }
+  return start + 20;
+}
+
+/** 只放行 0058 规范化 CREATE TRIGGER；语句必须以单个分号精确收尾且无尾随 token。 */
+function isAllowedTriggerCreate(tokens: SqlToken[]): boolean {
+  if (!isPgKeyword(tokens[0], 'create') || !isPgKeyword(tokens[1], 'trigger')) return false;
+  if (!isPgIdentifier(tokens[2], RESTORE_ALLOWED_TRIGGER_NAME)) return false;
+  if (
+    !isPgKeyword(tokens[3], 'before')
+    || !isPgKeyword(tokens[4], 'update')
+    || !isPgKeyword(tokens[5], 'of')
+    || !isPgIdentifier(tokens[6], RESTORE_ALLOWED_TRIGGER_COLUMN)
+    || !isPgKeyword(tokens[7], 'on')
+  ) {
+    return false;
+  }
+  let cursor = consumePublicQualified(tokens, 8, RESTORE_ALLOWED_TRIGGER_TABLE);
+  if (cursor === null) return false;
+  for (const keyword of ['for', 'each', 'row', 'when']) {
+    if (!isPgKeyword(tokens[cursor], keyword)) return false;
+    cursor += 1;
+  }
+  cursor = consumeAllowedTriggerWhen(tokens, cursor);
+  if (cursor === null) return false;
+  if (!isPgKeyword(tokens[cursor], 'execute') || !isPgKeyword(tokens[cursor + 1], 'function')) return false;
+  cursor = consumePublicQualified(tokens, cursor + 2, RESTORE_ALLOWED_TRIGGER_FUNCTION);
+  if (cursor === null) return false;
+  return (
+    isSymbol(tokens[cursor], '(')
+    && isSymbol(tokens[cursor + 1], ')')
+    && isSymbol(tokens[cursor + 2], ';')
+    && cursor + 3 === tokens.length
+  );
+}
+
+/** 只放行 0058 触发器清理语句 DROP TRIGGER [IF EXISTS] ... ON public.<表>;。 */
+function isAllowedTriggerDrop(tokens: SqlToken[]): boolean {
+  if (!isPgKeyword(tokens[0], 'drop') || !isPgKeyword(tokens[1], 'trigger')) return false;
+  let cursor = 2;
+  if (isPgKeyword(tokens[cursor], 'if') && isPgKeyword(tokens[cursor + 1], 'exists')) cursor += 2;
+  if (!isPgIdentifier(tokens[cursor], RESTORE_ALLOWED_TRIGGER_NAME)) return false;
+  if (!isPgKeyword(tokens[cursor + 1], 'on')) return false;
+  const next = consumePublicQualified(tokens, cursor + 2, RESTORE_ALLOWED_TRIGGER_TABLE);
+  if (next === null) return false;
+  return isSymbol(tokens[next], ';') && next + 1 === tokens.length;
+}
 
 const CONTROLLED_ARCHIVE_GUCS = new Set(['row_security', 'search_path', 'standard_conforming_strings', 'client_encoding']);
 const ALLOWED_ARCHIVE_GUCS = new Set([
@@ -847,6 +944,11 @@ export class RestoreSqlPolicy {
     }
 
     if (first === 'create') {
+      // S13：仅精确放行 0058 规范触发器定义，其他 CREATE 语句沿用原白名单。
+      if (isWord(tokens[1], 'trigger')) {
+        if (!isAllowedTriggerCreate(tokens)) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        return { kind: 'execute' };
+      }
       let idx = 1;
       let kind = tokenLower(tokens[idx]);
       if (kind === 'or' && isWord(tokens[idx + 1], 'replace')) {
@@ -908,59 +1010,6 @@ export class RestoreSqlPolicy {
         assertOnlyPublicQualified(tokens);
         return { kind: 'execute' };
       }
-      if (kind === 'trigger') {
-        // S13：仅放行 0058 设备绑定撤销触发器的 CREATE TRIGGER（public 白名单表 + 指定函数）。
-        const triggerToken = tokens[idx + 1];
-        if (
-          !triggerToken
-          || (triggerToken.type !== 'word' && triggerToken.type !== 'ident')
-          || !IDENTIFIER_NAME_RE.test(triggerToken.value)
-        ) {
-          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        }
-        let onIndex = -1;
-        let executeIndex = -1;
-        for (let i = idx + 2; i < tokens.length; i += 1) {
-          if (isWord(tokens[i], 'on') && onIndex < 0) onIndex = i;
-          if (isWord(tokens[i], 'execute') && executeIndex < 0) executeIndex = i;
-        }
-        if (onIndex < 0 || executeIndex < 0) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        const target = parseQualifiedName(tokens, onIndex + 1);
-        if (!target) restoreError('RESTORE_OBJECT_NAME_INVALID');
-        assertPublicObject(target.schema, target.name);
-        if (target.name !== RESTORE_ALLOWED_TRIGGER_TABLE) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        if (!isWord(tokens[executeIndex + 1], 'function') && !isWord(tokens[executeIndex + 1], 'procedure')) {
-          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        }
-        const fn = parseQualifiedName(tokens, executeIndex + 2);
-        if (
-          !fn
-          || fn.schema !== 'public'
-          || fn.name !== RESTORE_ALLOWED_TRIGGER_FUNCTION
-          || !isSymbol(tokens[fn.next], '(')
-          || !isSymbol(tokens[fn.next + 1], ')')
-        ) {
-          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        }
-        // 触发器条件中的 old/new 列限定仅在 WHEN 之后放行；其他限定必须是 public。
-        let inWhenCondition = false;
-        for (let i = 0; i < tokens.length - 2; i += 1) {
-          const first = tokens[i]!;
-          if (isWord(first, 'when')) {
-            inWhenCondition = true;
-            continue;
-          }
-          if ((first.type === 'word' || first.type === 'ident') && isSymbol(tokens[i + 1], '.')) {
-            const next = tokens[i + 2]!;
-            if (next.type === 'word' || next.type === 'ident') {
-              const qualifier = first.value.toLowerCase();
-              if (inWhenCondition && (qualifier === 'old' || qualifier === 'new')) continue;
-              if (qualifier !== 'public') restoreError('RESTORE_OBJECT_SCHEMA_UNSUPPORTED');
-            }
-          }
-        }
-        return { kind: 'execute' };
-      }
       restoreError('RESTORE_UNSUPPORTED_OBJECT');
     }
 
@@ -1007,6 +1056,11 @@ export class RestoreSqlPolicy {
 
     if (first === 'drop') {
       if (stagedOnly) restoreError('RESTORE_UNSUPPORTED_STAGED_STATEMENT');
+      // S13：仅精确放行 0058 规范触发器清理语句，其他 DROP 沿用原白名单。
+      if (isWord(tokens[1], 'trigger')) {
+        if (!isAllowedTriggerDrop(tokens)) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        return { kind: 'execute' };
+      }
       const targetKind = tokenLower(tokens[1]);
       let cursor = 2;
       if (isWord(tokens[cursor], 'if') && isWord(tokens[cursor + 1], 'exists')) cursor += 2;
@@ -1021,24 +1075,6 @@ export class RestoreSqlPolicy {
         const name = parseQualifiedName(tokens, cursor);
         if (!name) restoreError('RESTORE_OBJECT_NAME_INVALID');
         assertPublicObject(name.schema, name.name);
-        assertOnlyPublicQualified(tokens);
-        return { kind: 'execute' };
-      }
-      if (targetKind === 'trigger') {
-        // S13：仅放行 0058 绑定撤销触发器在回收清理时的 DROP TRIGGER ... ON public.worker_device_bindings。
-        const triggerToken = tokens[cursor];
-        if (
-          !triggerToken
-          || (triggerToken.type !== 'word' && triggerToken.type !== 'ident')
-          || !IDENTIFIER_NAME_RE.test(triggerToken.value)
-        ) {
-          restoreError('RESTORE_OBJECT_NAME_INVALID');
-        }
-        if (!isWord(tokens[cursor + 1], 'on')) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
-        const target = parseQualifiedName(tokens, cursor + 2);
-        if (!target) restoreError('RESTORE_OBJECT_NAME_INVALID');
-        assertPublicObject(target.schema, target.name);
-        if (target.name !== RESTORE_ALLOWED_TRIGGER_TABLE) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
         assertOnlyPublicQualified(tokens);
         return { kind: 'execute' };
       }

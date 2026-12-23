@@ -1070,8 +1070,9 @@ function invalidArchive(reason: string): RestoreValidationError {
   return new RestoreValidationError(reason, MSG_ARCHIVE_INVALID);
 }
 
-/** 原生归档目录中允许出现的 TRIGGER 目标表白名单（0058 绑定撤销触发器）。 */
-const ALLOWED_ARCHIVE_TRIGGER_TABLES = new Set(['worker_device_bindings']);
+/** 原生归档目录唯一允许的 0058 TRIGGER：目标表与触发器名均精确绑定。 */
+const ALLOWED_ARCHIVE_TRIGGER_TABLE = 'worker_device_bindings';
+const ALLOWED_ARCHIVE_TRIGGER_NAME = 'worker_device_bindings_node_detach';
 
 export function parseToc(text: string): ParsedToc {
   const tables = new Set<string>();
@@ -1141,16 +1142,16 @@ export function parseToc(text: string): ParsedToc {
       continue;
     }
     if (kind === 'TRIGGER') {
-      // S13：0058 设备绑定撤销触发器；仅接受 public schema、合法表名/触发器名，
-      // 且目标表必须属于明确允许的表集合并在该归档表清单中存在。
+      // S13：仅接受 0058 设备绑定撤销触发器的原表名、原触发器名；归档平台或对象形态不符即拒绝。
       requirePublicSchema(rest[0]);
       const table = rest[1];
       const triggerName = rest[2];
       if (!table || !/^[a-z_][a-z0-9_]*$/.test(table)) throw invalidArchive('Invalid archive trigger table');
-      if (!ALLOWED_ARCHIVE_TRIGGER_TABLES.has(table)) throw invalidArchive('Archive trigger table unsupported');
+      if (table !== ALLOWED_ARCHIVE_TRIGGER_TABLE) throw invalidArchive('Archive trigger table unsupported');
       if (!triggerName || !/^[a-z_][a-z0-9_]*$/.test(triggerName)) {
         throw invalidArchive('Invalid archive trigger name');
       }
+      if (triggerName !== ALLOWED_ARCHIVE_TRIGGER_NAME) throw invalidArchive('Archive trigger name unsupported');
       const owner = rest[3];
       if (rest.length !== 4 || !owner || !/^[a-z_][a-z0-9_]*$/.test(owner)) {
         throw invalidArchive('Invalid archive trigger entry');

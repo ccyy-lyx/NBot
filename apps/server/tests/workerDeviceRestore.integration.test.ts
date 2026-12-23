@@ -858,7 +858,7 @@ describe('M3/S13 恢复与备份清单', () => {
     }
   }, 120_000);
 
-  it('parseToc 仅接受白名单 public TRIGGER，拒绝非 public/非白名单/缺表/非法名称与其他未知对象', () => {
+  it('parseToc 仅接受 0058 原触发器名，拒绝偏离名称/非 public/非白名单/缺表/非法名称与其他未知对象', () => {
     const baseHeader = [
       '; Archive created at 2026-12-23 00:00:00 UTC',
       ';     dbname: fixture',
@@ -901,6 +901,15 @@ describe('M3/S13 恢复与备份清单', () => {
       '101; 0 0 TABLE DATA public users postgres',
       '104; 0 0 TRIGGER public worker_device_bindings worker_device_bindings_node_detach postgres',
     ], /Archive trigger references missing table/);
+    // 白名单目标表上的其他触发器名也必须拒绝，TOC 不能只绑定表和对象形态。
+    rejects('wrong-trigger-name', [
+      ...tableLines,
+      '104; 0 0 TRIGGER public worker_device_bindings other_trigger postgres',
+    ], /Archive trigger name unsupported/);
+    rejects('wrong-trigger-name-case', [
+      ...tableLines,
+      '104; 0 0 TRIGGER public worker_device_bindings Worker_Device_Bindings_Node_Detach postgres',
+    ], /Invalid archive trigger name/);
     // 非法触发器名 / 缺 owner / 额外列。
     rejects('invalid-trigger-name', [
       ...tableLines,
@@ -924,48 +933,107 @@ describe('M3/S13 恢复与备份清单', () => {
     ], /Archive object schema unsupported: TABLE/);
   });
 
-  it('RestoreSqlPolicy 仅放行 public worker_device_bindings 与指定函数的 DROP/CREATE TRIGGER，拒绝非白名单/非 public/任意函数', () => {
+  it('RestoreSqlPolicy 精确放行 0058 规范触发器语句，拒绝触发器名/时机/事件/WHEN/尾 token/CASCADE 偏离', () => {
     const policy = new RestoreSqlPolicy();
-    const createSql = (overrides: string = '') =>
-      `CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION ${overrides || 'public.worker_device_bindings_revoke_on_node_detach'}();`;
-    expect(policy.classifyMemory(createSql())).toEqual({ kind: 'execute' });
+    const canonicalCreate =
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();';
+    const canonicalDrop =
+      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.worker_device_bindings;';
+    expect(policy.classifyMemory(canonicalCreate)).toEqual({ kind: 'execute' });
+    expect(policy.classifyMemory(canonicalDrop)).toEqual({ kind: 'execute' });
     expect(policy.classifyMemory(
-      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.worker_device_bindings;'
+      'DROP TRIGGER worker_device_bindings_node_detach ON public.worker_device_bindings;'
+    )).toEqual({ kind: 'execute' });
+    // PostgreSQL 标识符语义：未加引号折叠小写；加引号仅精确匹配规范小写名。
+    expect(policy.classifyMemory(
+      'CrEaTe TrIgGeR "worker_device_bindings_node_detach" BEFORE UPDATE OF "node_id" ON "public"."worker_device_bindings" FOR EACH ROW WHEN (((OLD."node_id" IS NOT NULL) AND (NEW."node_id" IS NULL))) EXECUTE FUNCTION "public"."worker_device_bindings_revoke_on_node_detach"();'
     )).toEqual({ kind: 'execute' });
     expect(policy.classifyMemory(
-      'DROP TRIGGER worker_device_bindings_node_detach ON worker_device_bindings;'
+      'DROP TRIGGER IF EXISTS "worker_device_bindings_node_detach" ON "public"."worker_device_bindings";'
     )).toEqual({ kind: 'execute' });
 
     const rejects = (name: string, sql: string) => {
       expect(() => policy.classifyMemory(sql), name).toThrow();
     };
-    // 非白名单表。
+    // 触发器名必须精确等于 0058 原触发器名，引号大写属于另一标识符。
+    rejects('create-wrong-trigger-name',
+      'CREATE TRIGGER worker_device_bindings_node_detach_extra BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-wrong-quoted-trigger-name',
+      'CREATE TRIGGER "Worker_Device_Bindings_Node_Detach" BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('drop-wrong-trigger-name',
+      'DROP TRIGGER IF EXISTS other_trigger ON public.worker_device_bindings;');
+    rejects('drop-wrong-quoted-trigger-name',
+      'DROP TRIGGER IF EXISTS "Worker_Device_Bindings_Node_Detach" ON public.worker_device_bindings;');
+    // 触发器时机、事件、列、FOR EACH ROW 必须与规范定义一致。
+    rejects('create-after-timing',
+      'CREATE TRIGGER worker_device_bindings_node_detach AFTER UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-delete-event',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE DELETE ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-update-without-column',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-update-other-column',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF other_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-or-replace',
+      'CREATE OR REPLACE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-for-row-without-each',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    // 非白名单表、非 public schema 或缺失 public 限定均拒绝。
     rejects('create-other-table',
-      'CREATE TRIGGER audit_trigger BEFORE UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.users FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
     rejects('drop-other-table',
-      'DROP TRIGGER IF EXISTS audit_trigger ON public.users;');
-    // 非 public schema。
+      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.users;');
     rejects('create-non-public-schema',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON other.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON other.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
     rejects('drop-non-public-schema',
       'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON other.worker_device_bindings;');
-    // 任意函数（含非白名单函数、非 public 函数、带参数函数、其他限定）。
+    rejects('create-unqualified-table',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('drop-unqualified-table',
+      'DROP TRIGGER worker_device_bindings_node_detach ON worker_device_bindings;');
+    // WHEN 只接受规范条件表达式：额外/任意函数调用、条件篡改或括号偏离全部拒绝。
+    rejects('create-when-extra-function',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL)) AND (public.some_helper() IS NOT NULL)) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-when-arbitrary-function',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (public.some_helper(old.node_id)) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-when-tampered-old',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-when-tampered-new',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NOT NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-when-alternate-parentheses',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN ((old.node_id IS NOT NULL) AND (new.node_id IS NULL)) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    // 执行函数必须精确为 public.worker_device_bindings_revoke_on_node_detach() 且无参数。
     rejects('create-arbitrary-function',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION public.some_other_function();');
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.some_other_function();');
     rejects('create-non-public-function',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION other.worker_device_bindings_revoke_on_node_detach();');
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION other.worker_device_bindings_revoke_on_node_detach();');
+    rejects('create-unqualified-function',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION worker_device_bindings_revoke_on_node_detach();');
     rejects('create-function-with-args',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach(1);');
-    rejects('create-non-public-when-qualifier',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW WHEN (other.table.col IS NULL) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
-    // old/new 限定只在 WHEN 条件上下文放行；之前出现不作为合法条件。
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach(1);');
+    rejects('create-procedure-keyword',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE PROCEDURE public.worker_device_bindings_revoke_on_node_detach();');
+    // 语句必须恰以单个分号结尾，不接受缺失或多余尾 token。
+    rejects('create-missing-semicolon',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach()');
+    rejects('create-trailing-token',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach() EXTRA;');
+    rejects('create-trailing-statement',
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach(); SELECT 1;');
+    rejects('drop-cascade',
+      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.worker_device_bindings CASCADE;');
+    rejects('drop-trailing-token',
+      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.worker_device_bindings EXTRA;');
+    rejects('drop-missing-semicolon',
+      'DROP TRIGGER IF EXISTS worker_device_bindings_node_detach ON public.worker_device_bindings');
+    // WHEN 前出现 old/new 限定及其他对象语句不作为合法条件。
     rejects('create-old-before-when',
-      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF old.node_id ON public.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+      'CREATE TRIGGER worker_device_bindings_node_detach BEFORE UPDATE OF old.node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
     rejects('create-invalid-trigger-name',
-      'CREATE TRIGGER 1bad BEFORE UPDATE ON public.worker_device_bindings FOR EACH ROW EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+      'CREATE TRIGGER 1bad BEFORE UPDATE OF node_id ON public.worker_device_bindings FOR EACH ROW WHEN (((old.node_id IS NOT NULL) AND (new.node_id IS NULL))) EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach();');
+    rejects('drop-trigger-invalid-name',
+      'DROP TRIGGER IF EXISTS 1bad ON public.worker_device_bindings;');
     // 其他对象类型仍拒绝。
     rejects('create-view', 'CREATE VIEW public.some_view AS SELECT 1;');
-    rejects('drop-trigger-invalid-name', 'DROP TRIGGER IF EXISTS 1bad ON public.worker_device_bindings;');
   });
 });
 
