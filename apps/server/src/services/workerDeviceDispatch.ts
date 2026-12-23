@@ -76,13 +76,16 @@ export type OwnershipRowState =
   | { kind: 'owned'; ownership: DispatchOwnership }
   | { kind: 'malformed' };
 
-/** 归属失效但证据证明尚未交接时可用的取消原因（保留正文与原键，仅作一次条件封口）。 */
-export const OWNERSHIP_INVALID_CANCEL_REASON =
-  '原提交身份或目标电脑登录已失效，任务已取消，请重新提交新任务';
-
-/** 归属失效且可能已交接时禁止重派的原因（保留正文、原键与运输证据，等待补证核对）。 */
-export const OWNERSHIP_POSSIBLY_SENT_REASON =
-  '原提交身份或目标电脑登录已失效，任务可能已执行，已禁止重派，等待核对执行结果';
+export {
+  OWNERSHIP_INVALID_CANCEL_REASON,
+  OWNERSHIP_POSSIBLY_SENT_REASON,
+  cancelPossiblySentQueueDispatchTx,
+  cancelUnsentDirectInputTx,
+  cancelUnsentQueueDispatchTx,
+  ownedInputHandoffState,
+  type HandoffEvidenceInput,
+  type QueueHandoffEvidence,
+} from './workerDeviceMigration.js';
 
 /** 提交者无法取得可冻结身份（缺 sid/权限代等）时的统一拒绝。 */
 export function dispatchOwnershipError(userMessage?: string): AppError {
@@ -198,9 +201,13 @@ const OWNERSHIP_COLUMN_KEYS = [
   'target_login_generation',
 ] as const;
 
-/** 读取行上的原输入归属：全空为遗留行，完整合法为受保护输入，其余视为损坏。 */
+/** 读取行上的原输入归属：全空为遗留行，完整合法为受保护输入，其余视为损坏。
+ * S13：持久标记 legacy_unbound 的旧输入按损坏/隔离处理，绝不进入可派发路径。 */
 export function readOwnershipRow(row: Record<string, unknown> | null | undefined): OwnershipRowState {
   if (!row) return { kind: 'none' };
+  if (row.legacy_unbound === true || row.legacy_unbound === 't' || row.legacy_unbound === 1) {
+    return { kind: 'malformed' };
+  }
   const ownership = parseOwnershipColumns(row);
   if (ownership) return { kind: 'owned', ownership };
   const hasAny = OWNERSHIP_COLUMN_KEYS.some((key) => row[key] != null);
@@ -786,170 +793,6 @@ export async function validateOwnedDispatchTx(
   return { ok: true };
 }
 
-export interface HandoffEvidenceInput {
-  dispatch_seq?: string | number | null;
-  dispatch_transport_state?: string | null;
-  dispatch_run_id?: string | null;
-}
-
-export interface QueueHandoffEvidence {
-  run_id?: string | null;
-  lease_transport_state?: string | null;
-  attempts?: string | number | null;
-  status?: string | null;
-}
-
-/**
- * 判断输入是否可能已交接给 Worker。
- * 仅当持久证据明确表明从未调用传输时返回 not_handed_off；其余未知/已发布状态保守按 possibly_sent。
- */
-export function ownedInputHandoffState(
-  input: HandoffEvidenceInput | undefined,
-  queue?: QueueHandoffEvidence | undefined
-): 'not_handed_off' | 'possibly_sent' {
-  const state = input?.dispatch_transport_state ?? null;
-  const seq = input?.dispatch_seq ?? null;
-  if (input?.dispatch_run_id) return 'possibly_sent';
-  if (state === 'call_pending' || state === 'invoked' || state === 'acknowledged') {
-    return 'possibly_sent';
-  }
-  if (seq !== null && state === null) return 'possibly_sent';
-  if (seq !== null && state === 'not_called') {
-    return 'not_handed_off';
-  }
-  if (
-    seq === null &&
-    (state === null || state === 'unstarted' || state === 'reserved' || state === 'not_called')
-  ) {
-    if (queue) {
-      if (queue.run_id) return 'possibly_sent';
-      if (
-        queue.lease_transport_state === 'call_pending' ||
-        queue.lease_transport_state === 'invoked'
-      ) {
-        return 'possibly_sent';
-      }
-      // 旧记录缺少运输状态且有领取痕迹：按未知处理。
-      if (queue.lease_transport_state == null && Number(queue.attempts ?? 0) > 0 && state == null) {
-        return 'possibly_sent';
-      }
-    }
-    return 'not_handed_off';
-  }
-  return 'possibly_sent';
-}
-
-/**
- * 原归属失效且证据证明从未交接时，条件封口队列项一次。
- * 保留正文与原键：只在状态仍为 queued/sending、run_id 为空且消息无调用痕迹时更新。
- */
-export async function cancelUnsentQueueDispatchTx(
-  tx: DbTx,
-  input: { queueId: string; sessionId: string; clientMsgId: string; reason?: string }
-): Promise<boolean> {
-  const reason = input.reason ?? OWNERSHIP_INVALID_CANCEL_REASON;
-  const [canceled] = await tx.query<{ id: string }>(
-    `UPDATE code_send_queue q
-        SET status = 'canceled', error = $4, lease_token = NULL, lease_transport_state = NULL,
-            lease_mode = NULL, updated_at = NOW()
-      WHERE q.id = $1::uuid AND q.code_session_id = $2::uuid AND q.client_msg_id = $3
-        AND q.status IN ('queued', 'sending') AND q.run_id IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM code_messages m
-           WHERE m.code_session_id = q.code_session_id AND m.client_msg_id = q.client_msg_id
-             AND (m.dispatch_transport_state IN ('call_pending', 'invoked', 'acknowledged')
-                  OR (m.dispatch_seq IS NOT NULL AND m.dispatch_transport_state IS NULL)
-                  OR m.dispatch_run_id IS NOT NULL)
-        )
-      RETURNING q.id`,
-    [input.queueId, input.sessionId, input.clientMsgId, reason]
-  );
-  if (!canceled) return false;
-  // 原消息同键保留：仅封口从未交接的预占，不删除正文。
-  await tx.query(
-    `UPDATE code_messages
-        SET dispatch_close_reason = 'canceled', dispatch_reservation_id = NULL, dispatch_changed_at = NOW()
-      WHERE code_session_id = $1::uuid AND client_msg_id = $2
-        AND dispatch_close_reason IS NULL AND dispatch_run_id IS NULL
-        AND dispatch_transport_state IN ('reserved', 'unstarted', 'not_called')
-        AND (dispatch_seq IS NULL OR dispatch_transport_state = 'not_called')`,
-    [input.sessionId, input.clientMsgId]
-  );
-  return true;
-}
-
-/**
- * 归属失效且可能已交接时禁止重派：保留队列正文、原键和运输证据（消息行不改），
- * 仅把队列项条件封为取消以释放后续合法输入，等待补证核对原执行结果。
- */
-export async function cancelPossiblySentQueueDispatchTx(
-  tx: DbTx,
-  input: { queueId: string; sessionId: string; clientMsgId: string; reason?: string }
-): Promise<boolean> {
-  const reason = input.reason ?? OWNERSHIP_POSSIBLY_SENT_REASON;
-  const [canceled] = await tx.query<{ id: string }>(
-    `UPDATE code_send_queue
-        SET status = 'canceled', error = $4, lease_token = NULL, lease_transport_state = NULL,
-            lease_mode = NULL, updated_at = NOW()
-      WHERE id = $1::uuid AND code_session_id = $2::uuid AND client_msg_id = $3
-        AND status IN ('queued', 'sending')
-      RETURNING id`,
-    [input.queueId, input.sessionId, input.clientMsgId, reason]
-  );
-  if (!canceled) return false;
-  // S9：可能已交接的旧输入不能再只靠取消队列项结束；为原会话建立待确认停止版本，
-  // 保留正文、原键与运输证据，等待原安装通过 stop-evidence 补交匹配的停止事实后解门。
-  await tx.query(
-    `UPDATE code_sessions s
-        SET dispatch_stop_epoch = CASE
-              WHEN COALESCE(s.dispatch_stop_epoch, 0) > COALESCE(s.dispatch_stop_ack_epoch, 0)
-                THEN s.dispatch_stop_epoch
-              ELSE COALESCE(s.dispatch_stop_epoch, 0) + 1
-            END,
-            dispatch_stop_run_id = COALESCE(
-              s.dispatch_stop_run_id,
-              s.active_run_id,
-              (SELECT m.dispatch_run_id
-                 FROM code_messages m
-                WHERE m.code_session_id = s.id AND m.client_msg_id = $2
-                LIMIT 1),
-              (SELECT r.run_id
-                 FROM code_turn_runs r
-                WHERE r.code_session_id = s.id
-                  AND r.client_msg_id = $2
-                ORDER BY r.started_at DESC
-                LIMIT 1)
-            ),
-            legacy_dispatch_fenced_at = COALESCE(s.legacy_dispatch_fenced_at, NOW()),
-            updated_at = NOW()
-      WHERE s.id = $1::uuid AND s.archived_at IS NULL`,
-    [input.sessionId, input.clientMsgId]
-  );
-  return true;
-}
-
-/**
- * 直发预占在从未交接时因原归属失效条件封口一次：保留正文与原键，供同键入队去重与用户新键重提。
- */
-export async function cancelUnsentDirectInputTx(
-  tx: DbTx,
-  input: { sessionId: string; clientMsgId: string; reason?: string }
-): Promise<boolean> {
-  const [canceled] = await tx.query<{ id: string }>(
-    `UPDATE code_messages
-        SET dispatch_close_reason = 'canceled', dispatch_reservation_id = NULL,
-            dispatch_transport_state = CASE WHEN dispatch_transport_state = 'reserved'
-              THEN 'not_called' ELSE dispatch_transport_state END,
-            dispatch_changed_at = NOW()
-      WHERE code_session_id = $1::uuid AND client_msg_id = $2
-        AND dispatch_close_reason IS NULL AND dispatch_run_id IS NULL
-        AND dispatch_transport_state IN ('reserved', 'unstarted', 'not_called')
-        AND (dispatch_seq IS NULL OR dispatch_transport_state = 'not_called')
-      RETURNING id`,
-    [input.sessionId, input.clientMsgId]
-  );
-  return Boolean(canceled);
-}
 
 /**
  * 为新的持久输入解析并冻结目标归属（必须在已锁定安装与会话的事务内调用）。

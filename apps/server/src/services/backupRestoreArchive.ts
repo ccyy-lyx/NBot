@@ -1070,10 +1070,14 @@ function invalidArchive(reason: string): RestoreValidationError {
   return new RestoreValidationError(reason, MSG_ARCHIVE_INVALID);
 }
 
-function parseToc(text: string): ParsedToc {
+/** 原生归档目录中允许出现的 TRIGGER 目标表白名单（0058 绑定撤销触发器）。 */
+const ALLOWED_ARCHIVE_TRIGGER_TABLES = new Set(['worker_device_bindings']);
+
+export function parseToc(text: string): ParsedToc {
   const tables = new Set<string>();
   const tableData = new Set<string>();
   const constraintTables = new Set<string>();
+  const triggerTables = new Set<string>();
   let formatOk = false;
   let dumpVersion = '';
   let integerOk = false;
@@ -1136,6 +1140,24 @@ function parseToc(text: string): ParsedToc {
       constraintTables.add(table);
       continue;
     }
+    if (kind === 'TRIGGER') {
+      // S13：0058 设备绑定撤销触发器；仅接受 public schema、合法表名/触发器名，
+      // 且目标表必须属于明确允许的表集合并在该归档表清单中存在。
+      requirePublicSchema(rest[0]);
+      const table = rest[1];
+      const triggerName = rest[2];
+      if (!table || !/^[a-z_][a-z0-9_]*$/.test(table)) throw invalidArchive('Invalid archive trigger table');
+      if (!ALLOWED_ARCHIVE_TRIGGER_TABLES.has(table)) throw invalidArchive('Archive trigger table unsupported');
+      if (!triggerName || !/^[a-z_][a-z0-9_]*$/.test(triggerName)) {
+        throw invalidArchive('Invalid archive trigger name');
+      }
+      const owner = rest[3];
+      if (rest.length !== 4 || !owner || !/^[a-z_][a-z0-9_]*$/.test(owner)) {
+        throw invalidArchive('Invalid archive trigger entry');
+      }
+      triggerTables.add(table);
+      continue;
+    }
     if (kind === 'INDEX') {
       requirePublicSchema(rest[0]);
       if (!rest[1]) throw invalidArchive('Invalid archive index entry');
@@ -1169,6 +1191,9 @@ function parseToc(text: string): ParsedToc {
   if (entries === 0) throw invalidArchive('Archive TOC is empty');
   for (const table of constraintTables) {
     if (!tables.has(table)) throw invalidArchive('Archive constraint references missing table');
+  }
+  for (const table of triggerTables) {
+    if (!tables.has(table)) throw invalidArchive('Archive trigger references missing table');
   }
   for (const table of tableData) {
     if (!tables.has(table)) throw invalidArchive('Archive table data references missing table');

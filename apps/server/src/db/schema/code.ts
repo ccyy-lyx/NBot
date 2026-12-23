@@ -476,6 +476,8 @@ export const codeMessages = pgTable('code_messages', {
   targetRevision: integer('target_revision'),
   targetDesktopSid: uuid('target_desktop_sid'),
   targetLoginGeneration: bigint('target_login_generation', { mode: 'number' }),
+  /** S13：0057 遗留无归属输入的持久分类，隔离于领取/重连/恢复重放/直发去重 */
+  legacyUnbound: boolean('legacy_unbound').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   uniqueIndex('uq_code_message_dispatch_generation').on(table.codeSessionId, table.dispatchSeq)
@@ -682,6 +684,8 @@ export const codeSendQueue = pgTable('code_send_queue', {
   targetRevision: integer('target_revision'),
   targetDesktopSid: uuid('target_desktop_sid'),
   targetLoginGeneration: bigint('target_login_generation', { mode: 'number' }),
+  /** S13：0057 遗留无归属队列输入的持久分类；封口为 canceled 后旧应用不可再领取 */
+  legacyUnbound: boolean('legacy_unbound').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
@@ -925,5 +929,33 @@ export const workerDeviceStopEvidenceReceipts = pgTable('worker_device_stop_evid
     table.installId,
     table.sessionId,
     table.clientMsgId
+  ),
+]);
+
+/** S13 0057 遗留输入迁移分类台账：已停 / 确认未发 / 未确认，恢复后在事务内重新派生。 */
+export const workerDeviceInputMigrationLedger = pgTable('worker_device_input_migration_ledger', {
+  ledgerId: uuid('ledger_id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  clientMsgId: varchar('client_msg_id', { length: 64 }).notNull(),
+  ownershipKind: text('ownership_kind').notNull(),
+  classification: text('classification').notNull(),
+  disposition: text('disposition').notNull(),
+  reason: text('reason'),
+  queueId: uuid('queue_id'),
+  previousQueueStatus: varchar('previous_queue_status', { length: 16 }),
+  queueStatusAfter: varchar('queue_status_after', { length: 16 }),
+  previousCloseReason: varchar('previous_close_reason', { length: 16 }),
+  messageClosed: boolean('message_closed').notNull().default(false),
+  evidence: jsonb('evidence').notNull().default({}),
+  dataEpoch: uuid('data_epoch'),
+  migratedAt: timestamp('migrated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  unique('worker_device_input_ledger_input_key').on(table.codeSessionId, table.clientMsgId),
+  index('idx_worker_device_input_migration_ledger_class').on(
+    table.classification,
+    table.ownershipKind,
+    table.migratedAt
   ),
 ]);

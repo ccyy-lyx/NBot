@@ -29,6 +29,7 @@ import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerWorkerDeviceRoutes } from './routes/workerDevices.js';
 import { WorkerDeviceConnections } from './services/workerDeviceConnections.js';
+import { runWorkerDeviceLegacyMigration } from './services/workerDeviceMigration.js';
 import type { WorkerDevicePairingRuntime } from './services/workerDevicePairing.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
@@ -1102,6 +1103,8 @@ export async function createApp(
     if (options.autoMigrate !== false) {
       await dbContext.runMigrations();
     }
+    // S13：无论是否本轮自动迁移，开放派发器前都要完成遗留输入分类与防回退封口。
+    await runWorkerDeviceLegacyMigration(dbContext);
     await codeAttention.start(() => app.log.warn('Code 收件箱定期对账失败'));
     await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));
     codeSendDispatcher.start();

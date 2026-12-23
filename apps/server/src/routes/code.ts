@@ -4441,11 +4441,34 @@ export function registerCodeRoutes(
         const locked = await lockCodeDispatchSlot(tx, id);
         if (!locked) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
           message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
-        const [queued] = await tx.query<{ status: string }>(
-          `SELECT status FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [id, body.clientMsgId]
+        const [queued] = await tx.query<{ status: string; legacy_unbound: boolean; error: string | null; last_error: string | null }>(
+          `SELECT status, legacy_unbound, error, last_error FROM code_send_queue
+            WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [id, body.clientMsgId]
         );
-        if (queued) return { queued: true as const, status: queued.status };
+        if (queued) {
+          if (queued.legacy_unbound) {
+            // S13：0057 遗留输入已封口隔离；原键重提只查回原记录，绝不新建或重新派发。
+            const [legacyRow] = await tx.query<CodeMessageRow & Record<string, unknown>>(
+              'SELECT * FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2', [id, body.clientMsgId]
+            );
+            return { legacySealed: true as const, row: legacyRow ?? null, queueError: queued.error ?? queued.last_error ?? null };
+          }
+          return { queued: true as const, status: queued.status };
+        }
         const existing = await readCodeDispatchInput(tx, id, body.clientMsgId);
+        if (existing) {
+          const [legacyFlag] = await tx.query<{ legacy_unbound: boolean }>(
+            `SELECT legacy_unbound FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [id, body.clientMsgId]
+          );
+          if (legacyFlag?.legacy_unbound) {
+            // S13：遗留无归属直发预占：原键重提只查回原记录，零执行、零改写。
+            const [legacyRow] = await tx.query<CodeMessageRow & Record<string, unknown>>(
+              'SELECT * FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2', [id, body.clientMsgId]
+            );
+            return { legacySealed: true as const, row: legacyRow ?? null, queueError: null };
+          }
+        }
         if (existing?.dispatch_close_reason && (existing.dispatch_seq === null || existing.dispatch_transport_state === 'not_called')) {
           throw directDispatchBusy(id);
         }
@@ -4586,6 +4609,25 @@ export function registerCodeRoutes(
         );
         return Number(count?.cnt ?? 1);
       };
+      if ('legacySealed' in txResult) {
+        // S13：原键重提只返回被封口的原记录，不新建输入、不重新派发。
+        const concurrentWarningCount = await countRunning();
+        if (txResult.row) {
+          const legacyDelivery = readContextDelivery(txResult.row.context_delivery);
+          return reply.status(200).send(createSuccess({
+            message: toMessageDto(txResult.row),
+            concurrentWarningCount,
+            deduplicated: true,
+            ...(legacyDelivery ? { contextDelivery: legacyDelivery } : {}),
+          }));
+        }
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.SESSION_BUSY,
+          message: 'Legacy unbound input sealed',
+          userMessage: txResult.queueError ?? '该旧消息已隔离，请核对后使用新消息重新提交',
+        });
+      }
       if ('queued' in txResult) {
         const concurrentWarningCount = await countRunning();
         const dispatchOutcome = txResult.status === 'queued'

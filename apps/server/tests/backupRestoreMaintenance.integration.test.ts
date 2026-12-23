@@ -510,6 +510,70 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
     }
   }, 60_000);
 
+  it('PGlite S13 逻辑清单结构不匹配在切换前 422 拒绝：缺 0058 设备表或含未知表不进入维护，原库原代保留', async () => {
+    const storage = await startMemoryWebDav();
+    const bundle = await createApp(baseAppOptions('pglite://memory'));
+    try {
+      const owner = await setupOwner(bundle, 's13gate');
+      await configureWebDav(bundle, storage.endpoint, 's13gate');
+      const convId = await addConversation(bundle, owner.userId);
+      await seedMessages(bundle, convId);
+      const [epochBefore] = await bundle.dbContext.query<{ data_epoch: string }>(
+        'SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton'
+      );
+      const envelope = await bundle.backupService['exportDatabaseEnvelope']();
+      expect(envelope.format).toBe('nbot_logical_v1');
+      const tables = envelope.tables!;
+      const makePayload = (mutate: (copy: Record<string, unknown>) => void) => {
+        const copy = structuredClone(tables) as Record<string, unknown>;
+        mutate(copy);
+        return { format: 'nbot_logical_v1', archiveVersion: 2, exportedAt: new Date().toISOString(), tables: copy };
+      };
+      const cases: Array<{ name: string; payload: Record<string, unknown>; message: string }> = [
+        {
+          name: 'missing-0058-device-table',
+          payload: makePayload((copy) => { delete copy.worker_device_bindings; }),
+          message: '备份清单不完整或与版本不匹配',
+        },
+        {
+          name: 'unknown-future-table',
+          payload: makePayload((copy) => { copy._unknown_future_table = []; }),
+          message: '不支持的逻辑表',
+        },
+      ];
+      for (const item of cases) {
+        const objectKey = `s13gate/${item.name}-${randomUUID()}.nbotbk.enc`;
+        const blob = Buffer.concat([
+          Buffer.from('NBOTBK01', 'ascii'),
+          encryptBuffer(gzipSync(Buffer.from(JSON.stringify(item.payload), 'utf8')), testBackupKey),
+        ]);
+        await storage.put(objectKey, blob);
+        const res = await bundle.app.inject({
+          method: 'POST',
+          url: '/api/v1/backups/restore',
+          headers: { authorization: `Bearer ${owner.token}` },
+          payload: { objectKey, confirmed: true },
+        });
+        expect(res.statusCode, `${item.name}: ${res.body}`).toBe(422);
+        expect(res.json().ok).toBe(false);
+        expect(res.json().error.userMessage).toContain(item.message);
+        expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+        expect(bundle.backupService.getMaintenanceState().accepting).toBe(true);
+        const [epochAfter] = await bundle.dbContext.query<{ data_epoch: string }>(
+          'SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton'
+        );
+        expect(epochAfter!.data_epoch, item.name).toBe(epochBefore!.data_epoch);
+        expect(await bundle.dbContext.query(
+          'SELECT content FROM chat_messages WHERE conversation_id = $1 AND sender_type = $2', [convId, 'user']
+        )).toEqual([{ content: '在哪集合，几点？' }]);
+        expect((await bundle.app.inject({ method: 'GET', url: '/api/v1/health' })).statusCode).toBe(200);
+      }
+    } finally {
+      await bundle.close();
+      await storage.close();
+    }
+  }, 60_000);
+
   it('PGlite 持久库重启：启动先核验待核验的成功与未提交凭证再运行迁移与业务', async () => {
     const storage = await startMemoryWebDav();
     const dir = await mkdtemp(path.join(os.tmpdir(), 'nbot-s11-pglite-'));

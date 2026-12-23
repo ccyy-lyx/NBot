@@ -13,6 +13,7 @@ import {
 } from 'drizzle-orm/node-postgres';
 import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import pg from 'pg';
+import { runWorkerDeviceLegacyMigration } from '../services/workerDeviceMigration.js';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultMigrationsDir = path.resolve(currentDir, '../../drizzle');
@@ -240,6 +241,8 @@ export async function createDbContext(
       },
       async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
         const applied = await applySqlMigrations(ctx, migrationsDir);
+        // S13：0058 迁移与保表回退再升级后，在开放任何派发器前完成 0057 遗留输入分类与封口。
+        await runWorkerDeviceLegacyMigration(ctx);
         await ensureChatSearchIndex(ctx);
         return applied;
       },
@@ -312,6 +315,8 @@ export async function createDbContext(
     },
     async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
       const applied = await applySqlMigrations(ctx, migrationsDir);
+      // S13：0058 迁移与保表回退再升级后，在开放任何派发器前完成 0057 遗留输入分类与封口。
+      await runWorkerDeviceLegacyMigration(ctx);
       await ensureChatSearchIndex(ctx);
       return applied;
     },

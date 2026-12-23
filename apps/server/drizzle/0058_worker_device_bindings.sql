@@ -266,3 +266,38 @@ CREATE TABLE IF NOT EXISTS worker_device_stop_evidence_receipts (
 
 CREATE INDEX IF NOT EXISTS idx_worker_device_stop_evidence_receipts_install
   ON worker_device_stop_evidence_receipts(install_id, session_id, client_msg_id);
+
+-- ===== M3 S13：0057 遗留输入迁移分类、防回退封口与台账 =====
+-- 原归属缺任一适用字段的未决旧输入持久标记 legacy_unbound；队列行同步写既有终态 canceled，
+-- 保留正文、原去重键与执行证据，使保表回退后的 0057 应用领取/扫描/直发去重都无法再命中该键。
+ALTER TABLE code_messages ADD COLUMN IF NOT EXISTS legacy_unbound BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE code_send_queue ADD COLUMN IF NOT EXISTS legacy_unbound BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- 迁移分类台账：清楚区分已停（already_stopped）、确认未发（confirmed_unsent）与未确认（unconfirmed）。
+-- 恢复后重新派生，不进入逻辑备份清单；原生归档回放后同事务清空并按当前数据重新分类。
+CREATE TABLE IF NOT EXISTS worker_device_input_migration_ledger (
+  ledger_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_session_id UUID NOT NULL REFERENCES code_sessions(id) ON DELETE CASCADE,
+  client_msg_id VARCHAR(64) NOT NULL,
+  ownership_kind TEXT NOT NULL CHECK (ownership_kind IN ('legacy_unbound', 'owned_stale')),
+  classification TEXT NOT NULL CHECK (classification IN ('already_stopped', 'confirmed_unsent', 'unconfirmed')),
+  disposition TEXT NOT NULL CHECK (disposition IN ('kept_terminal', 'sealed_canceled', 'sealed_unconfirmed')),
+  reason TEXT,
+  queue_id UUID,
+  previous_queue_status VARCHAR(16),
+  queue_status_after VARCHAR(16),
+  previous_close_reason VARCHAR(16),
+  message_closed BOOLEAN NOT NULL DEFAULT FALSE,
+  evidence JSONB NOT NULL DEFAULT '{}'::jsonb,
+  data_epoch UUID,
+  migrated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT worker_device_input_ledger_input_key UNIQUE (code_session_id, client_msg_id),
+  CONSTRAINT worker_device_input_ledger_disp_check CHECK (
+    (classification = 'already_stopped' AND disposition IN ('kept_terminal', 'sealed_canceled'))
+    OR (classification = 'confirmed_unsent' AND disposition = 'sealed_canceled')
+    OR (classification = 'unconfirmed' AND disposition = 'sealed_unconfirmed')
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_device_input_migration_ledger_class
+  ON worker_device_input_migration_ledger(classification, ownership_kind, migrated_at);

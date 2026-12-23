@@ -707,6 +707,11 @@ const ARCHIVE_TIMEOUT_GUCS = new Set([
   'transaction_timeout',
 ]);
 
+/** S13：原生归档回放唯一允许的 TRIGGER 目标表与执行函数（0058 绑定撤销触发器）。 */
+const RESTORE_ALLOWED_TRIGGER_TABLE = 'worker_device_bindings';
+const RESTORE_ALLOWED_TRIGGER_FUNCTION = 'worker_device_bindings_revoke_on_node_detach';
+const IDENTIFIER_NAME_RE = /^[a-z_][a-z0-9_]*$/i;
+
 const CONTROLLED_ARCHIVE_GUCS = new Set(['row_security', 'search_path', 'standard_conforming_strings', 'client_encoding']);
 const ALLOWED_ARCHIVE_GUCS = new Set([
   ...ARCHIVE_TIMEOUT_GUCS,
@@ -903,6 +908,59 @@ export class RestoreSqlPolicy {
         assertOnlyPublicQualified(tokens);
         return { kind: 'execute' };
       }
+      if (kind === 'trigger') {
+        // S13：仅放行 0058 设备绑定撤销触发器的 CREATE TRIGGER（public 白名单表 + 指定函数）。
+        const triggerToken = tokens[idx + 1];
+        if (
+          !triggerToken
+          || (triggerToken.type !== 'word' && triggerToken.type !== 'ident')
+          || !IDENTIFIER_NAME_RE.test(triggerToken.value)
+        ) {
+          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        }
+        let onIndex = -1;
+        let executeIndex = -1;
+        for (let i = idx + 2; i < tokens.length; i += 1) {
+          if (isWord(tokens[i], 'on') && onIndex < 0) onIndex = i;
+          if (isWord(tokens[i], 'execute') && executeIndex < 0) executeIndex = i;
+        }
+        if (onIndex < 0 || executeIndex < 0) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        const target = parseQualifiedName(tokens, onIndex + 1);
+        if (!target) restoreError('RESTORE_OBJECT_NAME_INVALID');
+        assertPublicObject(target.schema, target.name);
+        if (target.name !== RESTORE_ALLOWED_TRIGGER_TABLE) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        if (!isWord(tokens[executeIndex + 1], 'function') && !isWord(tokens[executeIndex + 1], 'procedure')) {
+          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        }
+        const fn = parseQualifiedName(tokens, executeIndex + 2);
+        if (
+          !fn
+          || fn.schema !== 'public'
+          || fn.name !== RESTORE_ALLOWED_TRIGGER_FUNCTION
+          || !isSymbol(tokens[fn.next], '(')
+          || !isSymbol(tokens[fn.next + 1], ')')
+        ) {
+          restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        }
+        // 触发器条件中的 old/new 列限定仅在 WHEN 之后放行；其他限定必须是 public。
+        let inWhenCondition = false;
+        for (let i = 0; i < tokens.length - 2; i += 1) {
+          const first = tokens[i]!;
+          if (isWord(first, 'when')) {
+            inWhenCondition = true;
+            continue;
+          }
+          if ((first.type === 'word' || first.type === 'ident') && isSymbol(tokens[i + 1], '.')) {
+            const next = tokens[i + 2]!;
+            if (next.type === 'word' || next.type === 'ident') {
+              const qualifier = first.value.toLowerCase();
+              if (inWhenCondition && (qualifier === 'old' || qualifier === 'new')) continue;
+              if (qualifier !== 'public') restoreError('RESTORE_OBJECT_SCHEMA_UNSUPPORTED');
+            }
+          }
+        }
+        return { kind: 'execute' };
+      }
       restoreError('RESTORE_UNSUPPORTED_OBJECT');
     }
 
@@ -963,6 +1021,24 @@ export class RestoreSqlPolicy {
         const name = parseQualifiedName(tokens, cursor);
         if (!name) restoreError('RESTORE_OBJECT_NAME_INVALID');
         assertPublicObject(name.schema, name.name);
+        assertOnlyPublicQualified(tokens);
+        return { kind: 'execute' };
+      }
+      if (targetKind === 'trigger') {
+        // S13：仅放行 0058 绑定撤销触发器在回收清理时的 DROP TRIGGER ... ON public.worker_device_bindings。
+        const triggerToken = tokens[cursor];
+        if (
+          !triggerToken
+          || (triggerToken.type !== 'word' && triggerToken.type !== 'ident')
+          || !IDENTIFIER_NAME_RE.test(triggerToken.value)
+        ) {
+          restoreError('RESTORE_OBJECT_NAME_INVALID');
+        }
+        if (!isWord(tokens[cursor + 1], 'on')) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
+        const target = parseQualifiedName(tokens, cursor + 2);
+        if (!target) restoreError('RESTORE_OBJECT_NAME_INVALID');
+        assertPublicObject(target.schema, target.name);
+        if (target.name !== RESTORE_ALLOWED_TRIGGER_TABLE) restoreError('RESTORE_UNSUPPORTED_STATEMENT');
         assertOnlyPublicQualified(tokens);
         return { kind: 'execute' };
       }

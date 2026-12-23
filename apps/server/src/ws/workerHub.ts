@@ -874,6 +874,8 @@ export class WorkerHub {
   /** S6：按节点索引的已登记设备安装与连接上下文 */
   private readonly deviceInstallByNode = new Map<string, string>();
   private readonly deviceSocketMeta = new WeakMap<WebSocket, DeviceSocketMeta>();
+  /** S13：活设备连接 socket 集合，维护/恢复时逐个关闭并清理连接上下文。 */
+  private readonly liveDeviceSockets = new Set<WebSocket>();
   /** S9：每安装单调递增的执行许可序号（跨连接代不重置，旧序号回包不会命中新挑战） */
   private readonly devicePermitSequenceByInstall = new Map<string, number>();
   /** S7：设备节点尚未确认的目录增量授权，按节点保留待重连/周期补偿。 */
@@ -988,6 +990,26 @@ export class WorkerHub {
     this.hubStreamOffsets.clear();
     this.residentTurnBodies.clear();
     this.completingTerminals.clear();
+    // S13：恢复前关闭全部设备连接并清理连接/许可/待补授权上下文，旧票与旧订阅不得跨代存活。
+    for (const deviceSocket of [...this.liveDeviceSockets]) {
+      const meta = this.deviceSocketMeta.get(deviceSocket);
+      if (meta) this.clearDevicePermitTimers(meta);
+      this.deviceSocketMeta.delete(deviceSocket);
+      this.deviceConnections.removeSocket(deviceSocket as unknown as WorkerDeviceSocket);
+      this.rejectPendingRpcsForSocket(deviceSocket, 'restore_maintenance');
+      try {
+        if (deviceSocket.readyState === 0 || deviceSocket.readyState === 1) {
+          deviceSocket.close(1012, 'MAINTENANCE');
+        }
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+    this.liveDeviceSockets.clear();
+    this.deviceInstallByNode.clear();
+    this.pendingDeviceDirectoryGrants.clear();
+    this.flushingDeviceDirectoryGrants.clear();
+    this.devicePermitSequenceByInstall.clear();
     if (socket && socket.readyState === 1) {
       try {
         socket.close(1012, 'MAINTENANCE');
@@ -1609,10 +1631,12 @@ export class WorkerHub {
                 permit: createDevicePermitState(),
               };
               this.deviceSocketMeta.set(deviceSocket, socketMeta);
+              this.liveDeviceSockets.add(deviceSocket);
               try {
                 socket.send(JSON.stringify({ type: 'worker.registered', payload: registeredPayload }));
               } catch {
                 this.deviceSocketMeta.delete(deviceSocket);
+                this.liveDeviceSockets.delete(deviceSocket);
                 this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
                 if (this.deviceInstallByNode.get(nodeResult.nodeId) === ticketRecord.installId &&
                     !registration.replaced) {
@@ -1822,6 +1846,7 @@ export class WorkerHub {
       if (closingMeta) this.clearDevicePermitTimers(closingMeta);
       const removed = this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
       this.deviceSocketMeta.delete(socket as unknown as WebSocket);
+      this.liveDeviceSockets.delete(socket as unknown as WebSocket);
       this.rejectPendingRpcsForSocket(socket as unknown as WebSocket, 'device_socket_closed');
       if (removed && this.deviceInstallByNode.get(removed.nodeId) === removed.installId) {
         // 仅当该节点仍指向被移除连接所属安装时才清理索引，避免迟到 close 清掉新连接。

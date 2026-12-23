@@ -6,7 +6,7 @@
  * 3. 换机/灾难一键恢复：先下载并严格校验魔数、SHA-256 与 AES-256-GCM 认证标签（任一字节篡改立即拒绝，原库零改动），校验全过后再在事务/维护锁内恢复；
  * 4. 定时 Cron 调度（默认每日 03:00）与失败告警（仅广播给 owner，对家人严格隐藏，绝不影响主业务）。
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
@@ -89,10 +89,13 @@ import {
   replayNativeArchive,
   RestoreStagingArea,
   RestoreValidationError,
+  createStagingDecryptStream,
   RESTORE_MAX_OUTER_BYTES,
   RESTORE_MAX_PG_ARCHIVE_BYTES,
+  type DecodedBackupEnvelope,
   type NativeArchivePreflight,
 } from './backupRestoreArchive.js';
+import { settleRestoredDispatchInputsTx } from './workerDeviceMigration.js';
 import {
   createEmptyRestoreMetrics,
   isUnambiguousLogicalTemporalText,
@@ -139,6 +142,8 @@ const LOGICAL_TABLES_ORDERED = [
   'worker_nodes',
   'authorized_projects',
   'code_sessions',
+  // S13：0058 清单新增持久队列（含原输入归属列）
+  'code_send_queue',
   'code_messages',
   'code_approvals',
   'code_questions',
@@ -148,7 +153,50 @@ const LOGICAL_TABLES_ORDERED = [
   'code_attention_meta',
   'workflow_bundle_state',
   'notification_channels',
+  // S13：0058 清单新增设备绑定与配对/登录代/停工证据表（父表先于子表）
+  'worker_device_pairing_requests',
+  'worker_device_bindings',
+  'worker_device_challenges',
+  'worker_device_login_generations',
+  'worker_device_stop_evidence_challenges',
+  'worker_device_stop_evidence_receipts',
 ] as const;
+
+/** S13：0058 逻辑清单独有的表键；0057 旧归档若夹带其一即结构不匹配。 */
+const LOGICAL_TABLES_0058_ONLY = new Set<string>([
+  'code_send_queue',
+  'worker_device_pairing_requests',
+  'worker_device_bindings',
+  'worker_device_challenges',
+  'worker_device_login_generations',
+  'worker_device_stop_evidence_challenges',
+  'worker_device_stop_evidence_receipts',
+]);
+
+/** S13：0058 逻辑清单必须完整包含的表键（父子顺序导入）。 */
+const LOGICAL_MANIFEST_0058_REQUIRED_TABLES = [
+  'code_send_queue',
+  'worker_device_pairing_requests',
+  'worker_device_bindings',
+  'worker_device_challenges',
+  'worker_device_login_generations',
+  'worker_device_stop_evidence_challenges',
+  'worker_device_stop_evidence_receipts',
+] as const;
+
+/** S13：0058 设备表集合（原生归档结构预检与恢复失效共用）。 */
+const DEVICE_TABLES_0058 = [
+  'worker_device_pairing_requests',
+  'worker_device_bindings',
+  'worker_device_challenges',
+  'worker_device_login_generations',
+  'worker_device_stop_evidence_challenges',
+  'worker_device_stop_evidence_receipts',
+] as const;
+
+/** 0057 逻辑清单版本（缺省或显式 1）；0058 逻辑清单版本为 2。 */
+const LOGICAL_MANIFEST_VERSION_0057 = 1;
+const LOGICAL_MANIFEST_VERSION_0058 = 2;
 
 /** S19 恢复控制记录：原生/逻辑备份均排除，恢复时保留当前值而不是从旧归档回退。 */
 const RESTORE_CONTROL_TABLES = ['backup_restore_data_epoch', 'code_attention_permission_state'] as const;
@@ -1387,6 +1435,12 @@ export class BackupService {
               if (pid) this.diagnostics.restorePreflightChildPids.push(pid);
             },
           });
+          // S13：按归档迁移版本核对 0058 设备表结构完整性；不匹配/未知结构在进入维护前拒绝。
+          await this.preflightNativeDeviceStructure(
+            decodedEnvelope.archiveFile!,
+            archivePrecheck.archivedFiles,
+            remainingPerfMs
+          );
         } catch (error) {
           if (error instanceof RestoreValidationError) {
             throw this.validationRestoreError(error.reason, error.userMessage);
@@ -1411,9 +1465,11 @@ export class BackupService {
             '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
           );
         }
+        const manifestVersion = this.resolveLogicalManifestVersion(tablesRaw);
         logicalTables = await this.validateLogicalTables(
           tablesRaw,
-          decodedEnvelope.archiveVersion ?? LEGACY_LOGICAL_ARCHIVE_VERSION
+          decodedEnvelope.archiveVersion ?? LEGACY_LOGICAL_ARCHIVE_VERSION,
+          manifestVersion
         );
       }
       if (remainingPerfMs() <= 0) {
@@ -1964,7 +2020,14 @@ export class BackupService {
         tables[table] = rows.map((row) => {
           const clean: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(row)) {
-            clean[k] = v instanceof Date ? v.toISOString() : v;
+            // S13：bytea 列（设备公钥/摘要等）按 PostgreSQL hex 文本导出，避免 Buffer JSON 化后无法回填。
+            if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
+              clean[k] = `\\x${Buffer.from(v).toString('hex')}`;
+            } else if (typeof v === 'bigint') {
+              clean[k] = v.toString();
+            } else {
+              clean[k] = v instanceof Date ? v.toISOString() : v;
+            }
           }
           return clean;
         });
@@ -1978,10 +2041,26 @@ export class BackupService {
     };
   }
 
-  /** 校验逻辑快照表结构、时间字段完整性与无歧义格式，仅接受本地支持的权威表。 */
+  /**
+   * S13：解析逻辑清单版本。清单版本由权威表键集合判定：含任一 0058 专属表
+   * （队列与设备绑定/发放表）按 0058 清单校验，否则按 0057 旧清单兼容；
+   * 0057 清单夹带 0058 表键或 0058 清单缺必备表都会在切换前被拒绝。
+   */
+  private resolveLogicalManifestVersion(tablesRaw: unknown): number {
+    const keys =
+      tablesRaw && typeof tablesRaw === 'object' && !Array.isArray(tablesRaw)
+        ? Object.keys(tablesRaw as Record<string, unknown>)
+        : [];
+    return keys.some((key) => LOGICAL_TABLES_0058_ONLY.has(key))
+      ? LOGICAL_MANIFEST_VERSION_0058
+      : LOGICAL_MANIFEST_VERSION_0057;
+  }
+
+  /** 校验逻辑快照表结构、清单版本匹配、时间字段完整性与无歧义格式，仅接受本地支持的权威表。 */
   private async validateLogicalTables(
     raw: unknown,
-    archiveVersion: number
+    archiveVersion: number,
+    manifestVersion: number = LOGICAL_MANIFEST_VERSION_0057
   ): Promise<Record<string, Array<Record<string, unknown>>>> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw this.validationRestoreError(
@@ -2027,6 +2106,25 @@ export class BackupService {
               LOGICAL_BACKUP_INVALID_MESSAGE
             );
           }
+        }
+      }
+    }
+    if (manifestVersion === LOGICAL_MANIFEST_VERSION_0057) {
+      for (const key of Object.keys(tables)) {
+        if (LOGICAL_TABLES_0058_ONLY.has(key)) {
+          throw this.validationRestoreError(
+            `Logical backup manifest 0057 contains 0058-only table ${key}`,
+            '备份清单与版本不匹配，已拒绝恢复，当前数据完好未动'
+          );
+        }
+      }
+    } else {
+      for (const table of LOGICAL_MANIFEST_0058_REQUIRED_TABLES) {
+        if (!Object.prototype.hasOwnProperty.call(tables, table) || !Array.isArray(tables[table])) {
+          throw this.validationRestoreError(
+            `Logical backup manifest 0058 is missing required table ${table}`,
+            '备份清单不完整或与版本不匹配，已拒绝恢复，当前数据完好未动'
+          );
         }
       }
     }
@@ -2171,6 +2269,22 @@ export class BackupService {
       for (const table of RESTORE_COMPAT_DROP_TABLES) {
         await tx.exec(`DROP TABLE IF EXISTS public.${table}`);
       }
+      // S13：0057 及更早原生归档不含 0058 设备表；回放前按子→父顺序移除当前 0058 设备表，
+      // 避免其指向 users/worker_nodes/code_sessions 的外键阻止旧归档 DROP TABLE，回放后由待补 0058 迁移重建。
+      const archivedMigrations = options.archivePrecheck?.archivedFiles ?? [];
+      if (!archivedMigrations.includes('0058_worker_device_bindings.sql')) {
+        for (const table of [
+          'worker_device_input_migration_ledger',
+          'worker_device_stop_evidence_receipts',
+          'worker_device_stop_evidence_challenges',
+          'worker_device_login_generations',
+          'worker_device_challenges',
+          'worker_device_bindings',
+          'worker_device_pairing_requests',
+        ]) {
+          await tx.exec(`DROP TABLE IF EXISTS public.${table}`);
+        }
+      }
       await refresh();
       checkDeadline();
       this.diagnostics.stage = 'replay';
@@ -2245,17 +2359,62 @@ export class BackupService {
       for (const table of [...LOGICAL_TABLES_ORDERED].reverse()) {
         await tx.query(`DELETE FROM ${table}`);
       }
+      // S13：配对申请自引用 previous_install_id 可能在同表后续行；先不带该列导入，全部行落库后回填。
+      const deferredPairingPrevious: Array<{ installId: string; previousInstallId: string }> = [];
+      // S13：逻辑清单包含设备表 bytea 列（公钥/摘要/随机数），JSON 以 PostgreSQL hex 文本保存，写入前还原为二进制参数。
+      const byteaColumnsByTable = new Map<string, Set<string>>();
+      const importTables = LOGICAL_TABLES_ORDERED.filter(
+        (table) => VALID_TABLE_SET.has(table) && Array.isArray(options.logicalTables?.[table])
+          && options.logicalTables![table]!.length > 0
+      );
+      if (importTables.length > 0) {
+        const byteaRows = await tx.query<{ table_name: string; column_name: string }>(
+          `SELECT table_name, column_name FROM information_schema.columns
+            WHERE table_schema = 'public' AND data_type = 'bytea' AND table_name = ANY($1::text[])`,
+          [importTables]
+        );
+        for (const row of byteaRows) {
+          const set = byteaColumnsByTable.get(row.table_name) ?? new Set<string>();
+          set.add(row.column_name);
+          byteaColumnsByTable.set(row.table_name, set);
+        }
+      }
       for (const table of LOGICAL_TABLES_ORDERED) {
         if (!VALID_TABLE_SET.has(table)) continue;
         const rows = options.logicalTables[table];
         if (!Array.isArray(rows) || rows.length === 0) continue;
+        const byteaColumns = byteaColumnsByTable.get(table);
         for (const row of rows) {
-          const cols = Object.keys(row).filter((c) => VALID_IDENT_RE.test(c));
+          let cols = Object.keys(row).filter((c) => VALID_IDENT_RE.test(c));
+          if (table === 'worker_device_pairing_requests') {
+            cols = cols.filter((c) => c !== 'previous_install_id');
+            const installId = row.install_id;
+            const previousInstallId = row.previous_install_id;
+            if (typeof installId === 'string' && typeof previousInstallId === 'string') {
+              deferredPairingPrevious.push({ installId, previousInstallId });
+            }
+          }
           if (cols.length === 0) continue;
           const placeholders = cols.map((_, idx) => `$${idx + 1}`).join(', ');
           const values = cols.map((c) => {
             const val = row[c];
             if (val === undefined) return null;
+            if (byteaColumns?.has(c)) {
+              if (typeof val === 'string' && /^\\x[0-9a-f]*$/i.test(val)) {
+                return Buffer.from(val.slice(2), 'hex');
+              }
+              if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+                return Buffer.from(val);
+              }
+              if (
+                val && typeof val === 'object' && !Array.isArray(val)
+                && (val as { type?: unknown }).type === 'Buffer'
+                && Array.isArray((val as { data?: unknown }).data)
+              ) {
+                return Buffer.from((val as { data: number[] }).data);
+              }
+              return val;
+            }
             if (val !== null && typeof val === 'object' && !(val instanceof Date)) {
               return JSON.stringify(val);
             }
@@ -2266,6 +2425,14 @@ export class BackupService {
             values
           );
         }
+      }
+      for (const link of deferredPairingPrevious) {
+        await tx.query(
+          `UPDATE worker_device_pairing_requests
+              SET previous_install_id = $2::uuid
+            WHERE install_id = $1::uuid`,
+          [link.installId, link.previousInstallId]
+        );
       }
       // 旧逻辑快照可能缺收件箱元数据表，同事务幂等补默认行，已有快照值优先。
       await tx.query(
@@ -2318,6 +2485,8 @@ export class BackupService {
     await tx.query(
       `UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE revoked_at IS NULL`
     );
+    // S13：作废恢复得到的全部设备凭证与登录代；遗留输入按证据重新分类封口，保留原归属的过期输入隔离待核对。
+    await this.finalizeRestoredDeviceStateTx(tx);
     await tx.query(
       `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
        ON CONFLICT (singleton) DO NOTHING`
@@ -2382,6 +2551,139 @@ export class BackupService {
     return updated[0]!;
   }
 
+  /** S13：作废恢复得到的全部设备凭证与登录代，并重新分类/隔离恢复的历史输入。 */
+  private async finalizeRestoredDeviceStateTx(tx: DbTx): Promise<void> {
+    // 恢复得到的绑定统一脱节并撤销：node_id 置空（触发器同步升版，保留 bound_at 墓碑事实）。
+    await tx.query(
+      `UPDATE worker_device_bindings
+          SET node_id = NULL, revision = revision + 1, phase = 'revoked', credential_hash = NULL, changed_at = NOW()`
+    );
+    await tx.query(
+      `UPDATE worker_device_login_generations
+          SET retired_at = COALESCE(retired_at, NOW()),
+              retired_reason = COALESCE(retired_reason, 'restore')
+        WHERE retired_at IS NULL`
+    );
+    await tx.query(
+      `UPDATE worker_device_challenges
+          SET invalidated_at = COALESCE(invalidated_at, NOW())
+        WHERE consumed_at IS NULL AND invalidated_at IS NULL`
+    );
+    await tx.query(
+      `UPDATE worker_device_stop_evidence_challenges
+          SET invalidated_at = COALESCE(invalidated_at, NOW())
+        WHERE consumed_at IS NULL AND invalidated_at IS NULL`
+    );
+    await settleRestoredDispatchInputsTx(tx);
+  }
+
+  /**
+   * S13：原生归档结构预检。按归档迁移记录判定 0057/0058 版本：
+   * 0058 必须完整包含设备表与迁移台账；0057 不得夹带 0058 设备表；未知/不匹配在切换前拒绝。
+   */
+  private async preflightNativeDeviceStructure(
+    archiveFile: NonNullable<DecodedBackupEnvelope['archiveFile']>,
+    archivedFiles: string[],
+    remainingPerfMs: () => number
+  ): Promise<void> {
+    const tables = await this.listNativeArchiveTableNames(archiveFile, remainingPerfMs);
+    const has0058 = archivedFiles.includes('0058_worker_device_bindings.sql');
+    const s13Tables = [...DEVICE_TABLES_0058, 'worker_device_input_migration_ledger'] as const;
+    if (has0058) {
+      const missing = s13Tables.filter((table) => !tables.has(table));
+      if (missing.length > 0) {
+        throw this.validationRestoreError(
+          `Native 0058 archive is missing device tables: ${missing.join(', ')}`,
+          '备份归档结构与迁移版本不匹配，已拒绝恢复，当前数据完好未动'
+        );
+      }
+    } else {
+      const unexpected = s13Tables.filter((table) => tables.has(table));
+      if (unexpected.length > 0) {
+        throw this.validationRestoreError(
+          `Native pre-0058 archive unexpectedly contains device tables: ${unexpected.join(', ')}`,
+          '备份归档结构与迁移版本不匹配，已拒绝恢复，当前数据完好未动'
+        );
+      }
+    }
+  }
+
+  /** 仅从解密流读取 pg_restore --list 的表名集合（受容量与期限约束，错误只输出固定提示）。 */
+  private async listNativeArchiveTableNames(
+    archiveFile: NonNullable<DecodedBackupEnvelope['archiveFile']>,
+    remainingPerfMs: () => number
+  ): Promise<Set<string>> {
+    const timeoutMs = Math.max(1, Math.min(30_000, remainingPerfMs()));
+    const maxBytes = 4 * 1024 * 1024;
+    const invalidUserMessage = '备份归档损坏、超出预检容量或与当前版本不兼容，已拒绝恢复，当前数据完好未动';
+    return new Promise<Set<string>>((resolve, reject) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn('pg_restore', ['--list'], { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
+      } catch {
+        reject(new RestoreValidationError('pg_restore unavailable for device structure preflight', invalidUserMessage));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let settled = false;
+      const fail = (reason: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // 忽略子进程已退出
+        }
+        reject(new RestoreValidationError(reason, invalidUserMessage));
+      };
+      const timer = setTimeout(
+        () => fail('Native device structure preflight timed out'),
+        timeoutMs
+      );
+      (timer as unknown as { unref?: () => void }).unref?.();
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          fail('Native archive TOC exceeds device structure preflight capacity');
+          return;
+        }
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      child.stderr?.on('data', () => undefined);
+      child.once('error', () => fail('pg_restore spawn failed for device structure preflight'));
+      child.once('close', (code) => {
+        if (settled) return;
+        if (code !== 0) {
+          fail('pg_restore --list failed for device structure preflight');
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        const text = Buffer.concat(chunks).toString('utf8');
+        const tables = new Set<string>();
+        for (const rawLine of text.split(/\r?\n/)) {
+          const match = /^\d+;\s+\d+\s+\d+\s+TABLE\s+public\s+([a-z_][a-z0-9_]*)\s/.exec(rawLine.trimEnd());
+          if (match) tables.add(match[1]!);
+        }
+        if (tables.size === 0) {
+          reject(new RestoreValidationError('Native archive TOC missing tables', invalidUserMessage));
+          return;
+        }
+        resolve(tables);
+      });
+      if (!child.stdin) {
+        fail('pg_restore stdin unavailable for device structure preflight');
+        return;
+      }
+      pipeline(createStagingDecryptStream(archiveFile), child.stdin).catch(() => {
+        fail('Native archive decrypt stream failed during device structure preflight');
+      });
+    });
+  }
+
   /** 核对恢复后的完整表、关键列与约束/索引，防止半迁移或旧结构被开放。 */
   private async validateRestoredSchema(tx: DbTx): Promise<void> {
     const requiredTables = [
@@ -2394,6 +2696,7 @@ export class BackupService {
       'backup_configs',
       'backup_runs',
       ...RESTORE_CONTROL_TABLES,
+      'worker_device_input_migration_ledger',
     ];
     const tableRows = await tx.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables
@@ -2409,7 +2712,10 @@ export class BackupService {
         'size_bytes', 'page_count', 'truncated', 'failure_code', 'text_ciphertext', 'attempt_id',
         'publication_sealed', 'created_at', 'expires_at', 'bound_message_id']],
       ['chat_messages', ['pdf_send_draft_id']],
-      ['code_messages', ['context_exclusion_snapshot', 'context_delivery']],
+      ['code_messages', ['context_exclusion_snapshot', 'context_delivery', 'legacy_unbound',
+        'origin_data_epoch', 'origin_owner_id', 'origin_sid', 'origin_permission_generation',
+        'target_project_id', 'target_node_id', 'target_channel', 'target_install_id',
+        'target_revision', 'target_desktop_sid', 'target_login_generation']],
       ['code_attention_meta', ['singleton', 'forward_from']],
       ['code_questions', ['id', 'code_session_id', 'req_id', 'title', 'questions_json', 'response_mode',
         'status', 'answers_json', 'closed_reason', 'created_at', 'answered_at']],
@@ -2445,7 +2751,33 @@ export class BackupService {
         'attention_resolved_through_at', 'context_session_exclusions', 'context_prefs_revision']],
       ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
         'worker_node_id', 'scan_generation', 'last_scanned_at', 'snapshot', 'read_evidence']],
-      ['code_send_queue', ['context_exclusion_snapshot', 'context_delivery']],
+      ['code_send_queue', ['context_exclusion_snapshot', 'context_delivery', 'legacy_unbound',
+        'origin_data_epoch', 'origin_owner_id', 'origin_sid', 'origin_permission_generation',
+        'target_project_id', 'target_node_id', 'target_channel', 'target_install_id',
+        'target_revision', 'target_desktop_sid', 'target_login_generation']],
+      ['worker_device_pairing_requests', ['install_id', 'owner_id', 'client_request_id',
+        'installation_public_key', 'public_key_fingerprint', 'attempt_id', 'data_epoch', 'status',
+        'previous_install_id', 'created_at', 'updated_at', 'decided_at']],
+      ['worker_device_bindings', ['install_id', 'owner_id', 'node_id', 'bound_at',
+        'installation_public_key', 'hostname', 'revision', 'phase', 'credential_hash', 'attempt_id',
+        'changed_at']],
+      ['worker_device_challenges', ['challenge_id', 'install_id', 'owner_id', 'sid', 'purpose',
+        'nonce', 'public_key_fingerprint', 'expected_revision', 'attempt_id', 'context',
+        'signing_bytes', 'expires_at', 'consumed_at', 'invalidated_at', 'created_at']],
+      ['worker_device_login_generations', ['install_id', 'generation', 'owner_id', 'sid',
+        'data_epoch', 'permission_generation', 'created_at', 'retired_at', 'retired_reason']],
+      ['worker_device_stop_evidence_challenges', ['challenge_id', 'install_id', 'owner_id', 'sid',
+        'data_epoch', 'receipt_store_id', 'session_id', 'client_msg_id', 'dispatch_seq', 'run_id',
+        'stop_epoch', 'expected_revision', 'nonce', 'public_key_fingerprint', 'context',
+        'signing_bytes', 'expires_at', 'consumed_at', 'invalidated_at', 'created_at']],
+      ['worker_device_stop_evidence_receipts', ['receipt_id', 'challenge_id', 'install_id',
+        'owner_id', 'session_id', 'client_msg_id', 'dispatch_seq', 'run_id', 'receipt_store_id',
+        'stop_epoch', 'stop_watermark', 'outcome', 'evidence_digest', 'submitted_sid',
+        'expected_revision', 'applied_at']],
+      ['worker_device_input_migration_ledger', ['ledger_id', 'code_session_id', 'client_msg_id',
+        'ownership_kind', 'classification', 'disposition', 'reason', 'queue_id',
+        'previous_queue_status', 'queue_status_after', 'previous_close_reason', 'message_closed',
+        'evidence', 'data_epoch', 'migrated_at']],
       ['backup_runs', ['request_id', 'request_owner_id', 'request_owner_token_version']],
     ];
     for (const [table, columns] of expectedColumns) {
@@ -2496,6 +2828,15 @@ export class BackupService {
       ['code_attention_legacy_checkpoints', 'p', 1],
       ['code_attention_legacy_checkpoints', 'f', 1],
       ['code_attention_legacy_checkpoints', 'c', 3],
+      ['worker_device_pairing_requests', 'p', 1],
+      ['worker_device_bindings', 'p', 1],
+      ['worker_device_bindings', 'f', 2],
+      ['worker_device_challenges', 'p', 1],
+      ['worker_device_login_generations', 'p', 1],
+      ['worker_device_stop_evidence_challenges', 'p', 1],
+      ['worker_device_stop_evidence_receipts', 'p', 1],
+      ['worker_device_input_migration_ledger', 'p', 1],
+      ['worker_device_input_migration_ledger', 'u', 1],
     ];
     for (const [table, contype, minimum] of constraintChecks) {
       const [row] = await tx.query<{ count: number }>(
