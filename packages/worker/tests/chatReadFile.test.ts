@@ -160,4 +160,43 @@ describe('R3 chat.read_file 本机读取安全', () => {
     expect(response?.ok).toBe(true);
     expect(response?.data?.content).toBe('你好，NBot');
   });
+
+  it('S8/DR-03 同名文件只读已授权目录，另一目录与越界路径均被路径安全拦截', async () => {
+    const root = makeHome();
+    const dirA = path.join(root, 'authorized-a');
+    const dirB = path.join(root, 'authorized-b');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    const fileA = path.join(dirA, 'same-name.txt');
+    const fileB = path.join(dirB, 'same-name.txt');
+    fs.writeFileSync(fileA, 'MARKER-FROM-STUDY-A', 'utf8');
+    fs.writeFileSync(fileB, 'MARKER-FROM-LIVING-B', 'utf8');
+    const { call } = createClient([dirA]);
+
+    // 已授权目录内同名文件可读，返回本机已授权目录的内容标记。
+    const allowed = await call({ path: fileA });
+    expect(allowed?.ok).toBe(true);
+    expect(allowed?.data?.content).toBe('MARKER-FROM-STUDY-A');
+
+    // 另一台电脑的同名文件（未授权目录）被兜底拦截，不泄露内容。
+    const sibling = await call({ path: fileB });
+    expect(sibling?.ok).toBe(false);
+    expect(sibling?.error).toContain('路径安全拦截');
+    expect(sibling?.error).not.toContain('MARKER-FROM-LIVING-B');
+
+    // 通过 ../ 路径穿越到未授权目录同样被拦截。
+    const traversal = await call({
+      path: path.join(dirA, '..', path.basename(dirB), 'same-name.txt'),
+    });
+    expect(traversal?.ok).toBe(false);
+    expect(traversal?.error).toContain('路径安全拦截');
+
+    // 授权目录内的链接指向未授权目录时按真实路径拒绝。
+    const link = path.join(dirA, 'linked-b');
+    fs.symlinkSync(dirB, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const linked = await call({ path: path.join(link, 'same-name.txt') });
+    expect(linked?.ok).toBe(false);
+    expect(linked?.error).toContain('路径安全拦截');
+    expect(linked?.error).not.toContain('MARKER-FROM-LIVING-B');
+  });
 });

@@ -534,3 +534,57 @@ export const WorkerDeviceRegisteredSchema = z
   })
   .strict();
 export type WorkerDeviceRegistered = z.infer<typeof WorkerDeviceRegisteredSchema>;
+
+/**
+ * M2/S8 DR-03：普通聊天 `/read` 的目标选择契约与错误码。
+ * 请求可附 `targetNodeId`（稳定节点标识）与桌面 `installId`（安装 UUID），解析后锁定到本次请求；
+ * 显式目标或聊天既有确认绑定失效时一律拒绝，严禁回退到他机或全局活跃节点。
+ */
+export const CHAT_READ_ERROR_CODES = {
+  /** 多候选未指定目标：409，提示选择电脑（沿用 S7 同码） */
+  TARGET_REQUIRED: 'TARGET_REQUIRED',
+  /** 主人没有任何可寻址的登记目标：409，提示未配置 */
+  TARGET_NOT_CONFIGURED: 'CHAT_READ_TARGET_NOT_CONFIGURED',
+  /** 显式目标或聊天既有确认绑定失效、不一致或不属于会话可访问目标：409，禁止回退 */
+  TARGET_INVALID: 'CHAT_READ_TARGET_INVALID',
+  /** 目标电脑离线或未就绪：409（沿用 WORKER_OFFLINE 语义） */
+  TARGET_OFFLINE: 'WORKER_OFFLINE',
+  /** 从实际回包到送入模型之前目标、连接代或目录授权已变化：拒绝内容进入模型 */
+  TARGET_CHANGED: 'CHAT_READ_TARGET_CHANGED',
+} as const;
+export type ChatReadErrorCode =
+  (typeof CHAT_READ_ERROR_CODES)[keyof typeof CHAT_READ_ERROR_CODES];
+
+/** `/read` 请求可选目标选择器：节点标识与桌面安装 UUID 可单独或同时提供 */
+export const ChatReadTargetReqSchema = z.object({
+  targetNodeId: z
+    .string()
+    .trim()
+    .transform((value) => value.toLowerCase())
+    .pipe(z.string().uuid('目标电脑标识格式不正确'))
+    .optional(),
+  installId: z
+    .string()
+    .trim()
+    .transform((value) => value.toLowerCase())
+    .pipe(z.string().uuid('电脑安装标识格式不正确'))
+    .optional(),
+});
+export type ChatReadTargetReq = z.infer<typeof ChatReadTargetReqSchema>;
+
+/** 解析后锁定到本次请求的读取目标：桌面目标带 installId，CLI 目标为 null */
+export interface ChatReadTarget {
+  nodeId: string;
+  installId: string | null;
+  channel: 'cli' | 'desktop';
+  hostname: string | null;
+}
+
+/** 落盘在聊天消息 meta_json.readTarget 的确认绑定，供无显式目标时沿用 */
+export const ChatReadBindingSchema = z
+  .object({
+    targetNodeId: z.string().uuid(),
+    installId: z.string().uuid().nullable(),
+  })
+  .strict();
+export type ChatReadBinding = z.infer<typeof ChatReadBindingSchema>;

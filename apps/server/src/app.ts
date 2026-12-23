@@ -8,10 +8,14 @@ import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
 import {
+  CHAT_READ_ERROR_CODES,
+  ChatReadBindingSchema,
   createError,
   createSuccess,
   ErrorCode,
   redactSensitiveText,
+  WORKER_DEVICE_ERROR_CODES,
+  type ChatReadTarget,
   type HealthData,
 } from '@nbot/shared';
 import {
@@ -75,7 +79,7 @@ import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
 import { ConversationTitleService } from './services/conversationTitle.js';
 import { ClientHub, registerClientWsRoute } from './ws/clientHub.js';
-import { WorkerHub } from './ws/workerHub.js';
+import { WorkerHub, type ChatReadConnectionSnapshot } from './ws/workerHub.js';
 
 export interface AppRuntimeConfig {
   /** 应用主加密密钥（未显式传入则由 crypto 工具读 APP_MASTER_KEY） */
@@ -484,26 +488,307 @@ export async function createApp(
     deviceConnections: workerDeviceConnections,
   });
   workerHub.registerRoute(app);
-  chatHooks.readLocalFile = async ({ path }) => {
-    if (!workerHub.isOnline()) {
+  /**
+   * S8（DR-03）：解析并锁定普通聊天 `/read` 的目标。
+   * 顺序：主人身份与绑定归属 → 主人可寻址登记目标（有效桌面绑定 + CLI 稳定节点，含离线候选）
+   * → 显式 targetNodeId/installId 或该聊天已确认的绑定 → 唯一候选单机入口 → 在线就绪校验。
+   * 显式目标或既有绑定失效一律拒绝，绝不回退到其他电脑或全局活跃节点。
+   */
+  chatHooks.resolveReadTarget = async ({
+    conversationId,
+    userId,
+    targetNodeId,
+    installId,
+  }): Promise<ChatReadTarget> => {
+    const label = (hostname: string | null): string =>
+      hostname ? `「${hostname}」` : '目标电脑';
+    const ensureOnline = (target: ChatReadTarget): ChatReadTarget => {
+      const connection = workerHub.captureChatReadConnection(target.nodeId);
+      if (
+        !connection ||
+        connection.channel !== target.channel ||
+        (target.channel === 'desktop' &&
+          connection.installId !== target.installId)
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Target worker is offline for chat read',
+          userMessage: `${label(target.hostname)}当前离线，请先在那台电脑上线后再读取本机文件`,
+        });
+      }
+      return target;
+    };
+    const invalidTarget = (message: string): AppError =>
+      new AppError({
+        statusCode: 409,
+        code: CHAT_READ_ERROR_CODES.TARGET_INVALID,
+        message,
+        userMessage: '所选电脑已失效或不属于当前会话可访问的电脑，请重新选择电脑后再读取本机文件',
+      });
+
+    // 1) 显式安装号：按当前 Hub、主人与设备绑定解析；失效即拒绝，不降级为单机推断。
+    if (installId) {
+      const [binding] = await dbContext.query<{
+        owner_id: string;
+        node_id: string | null;
+        hostname: string;
+        phase: string;
+        bound_at: Date | string | null;
+      }>(
+        `SELECT owner_id::text AS owner_id, node_id::text AS node_id, hostname, phase, bound_at
+           FROM worker_device_bindings
+          WHERE install_id = $1::uuid`,
+        [installId]
+      );
+      if (!binding || binding.owner_id !== userId) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: 'Worker device binding not found',
+          userMessage: '未找到这台电脑的配对记录',
+        });
+      }
+      if (binding.phase !== 'active' || !binding.bound_at || !binding.node_id) {
+        throw new AppError({
+          statusCode: 409,
+          code:
+            binding.phase === 'revoked'
+              ? WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_REVOKED
+              : ErrorCode.WORKER_OFFLINE,
+          message: 'Target desktop device is not active',
+          userMessage:
+            binding.phase === 'revoked'
+              ? '这台电脑的配对已停用，请重新配对后再读取本机文件'
+              : '这台电脑尚未完成配对确认，请先在那台电脑上线后再读取本机文件',
+        });
+      }
+      if (targetNodeId && targetNodeId !== binding.node_id) {
+        throw new AppError({
+          statusCode: 409,
+          code: CHAT_READ_ERROR_CODES.TARGET_INVALID,
+          message: 'installId and targetNodeId refer to different targets',
+          userMessage: '所选电脑与安装标识不一致，请重新选择电脑',
+        });
+      }
+      return ensureOnline({
+        nodeId: binding.node_id,
+        installId,
+        channel: 'desktop',
+        hostname: binding.hostname,
+      });
+    }
+
+    // 2) 主人可寻址的登记目标（含离线）：有效桌面绑定 + CLI 单槽稳定节点。
+    const deviceRows = await dbContext.query<{
+      install_id: string;
+      node_id: string;
+      hostname: string;
+    }>(
+      `SELECT install_id::text AS install_id, node_id::text AS node_id, hostname
+         FROM worker_device_bindings
+        WHERE owner_id = $1::uuid AND phase = 'active'
+          AND node_id IS NOT NULL AND bound_at IS NOT NULL
+        ORDER BY bound_at ASC NULLS LAST, install_id ASC`,
+      [userId]
+    );
+    const candidates: ChatReadTarget[] = deviceRows.map((row) => ({
+      nodeId: row.node_id,
+      installId: row.install_id,
+      channel: 'desktop' as const,
+      hostname: row.hostname,
+    }));
+    const cliNodeId = workerHub.getCliRegisteredNodeId();
+    if (
+      cliNodeId &&
+      !candidates.some((candidate) => candidate.nodeId === cliNodeId)
+    ) {
+      const [cliRow] = await dbContext.query<{ hostname: string }>(
+        `SELECT hostname FROM worker_nodes WHERE id = $1::uuid`,
+        [cliNodeId]
+      );
+      candidates.push({
+        nodeId: cliNodeId,
+        installId: null,
+        channel: 'cli',
+        hostname: cliRow?.hostname ?? null,
+      });
+    }
+
+    // 3) 显式节点标识：必须属于会话可访问目标，否则拒绝且零回退。
+    if (targetNodeId) {
+      const match = candidates.find(
+        (candidate) => candidate.nodeId === targetNodeId
+      );
+      if (!match) throw invalidTarget('targetNodeId is not an accessible owner target');
+      return ensureOnline(match);
+    }
+
+    // 4) 无显式目标：优先沿用该聊天已确认的绑定；绑定失效绝不降级为单机推断。
+    const [confirmedRow] = await dbContext.query<{ read_target: unknown }>(
+      `SELECT meta_json->'readTarget' AS read_target
+         FROM chat_messages
+        WHERE conversation_id = $1::uuid AND sender_type = 'user'
+          AND jsonb_typeof(meta_json->'readTarget') = 'object'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1`,
+      [conversationId]
+    );
+    if (confirmedRow) {
+      const parsed = ChatReadBindingSchema.safeParse(confirmedRow.read_target);
+      if (!parsed.success) {
+        throw invalidTarget('Confirmed chat read binding is malformed');
+      }
+      const binding = parsed.data;
+      const match = candidates.find(
+        (candidate) =>
+          candidate.nodeId === binding.targetNodeId &&
+          candidate.installId === binding.installId
+      );
+      if (match) return ensureOnline(match);
+      if (binding.installId) {
+        const [row] = await dbContext.query<{
+          owner_id: string;
+          phase: string;
+        }>(
+          `SELECT owner_id::text AS owner_id, phase
+             FROM worker_device_bindings WHERE install_id = $1::uuid`,
+          [binding.installId]
+        );
+        if (row && row.owner_id === userId && row.phase === 'revoked') {
+          throw new AppError({
+            statusCode: 409,
+            code: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_REVOKED,
+            message: 'Confirmed chat read target device was revoked',
+            userMessage:
+              '该聊天之前选定的电脑已停用，请重新选择电脑后再读取本机文件',
+          });
+        }
+        if (row && row.owner_id === userId && row.phase === 'pending') {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Confirmed chat read target device is pending confirmation',
+            userMessage:
+              '该聊天之前选定的电脑尚未完成配对确认，请重新选择电脑后再读取本机文件',
+          });
+        }
+      }
+      throw new AppError({
+        statusCode: 409,
+        code: CHAT_READ_ERROR_CODES.TARGET_INVALID,
+        message: 'Confirmed chat read target is no longer accessible',
+        userMessage: '该聊天之前选定的电脑已失效，请重新选择电脑后再读取本机文件',
+      });
+    }
+
+    // 5) 无既有绑定：仅在恰好一个可寻址登记目标时沿用单机入口。
+    if (candidates.length > 1) {
+      throw new AppError({
+        statusCode: 409,
+        code: CHAT_READ_ERROR_CODES.TARGET_REQUIRED,
+        message: 'Multiple registered worker targets; chat read target is required',
+        userMessage: '检测到多台已登记的电脑，请先选择要从哪台电脑读取文件',
+      });
+    }
+    if (candidates.length === 0) {
+      throw new AppError({
+        statusCode: 409,
+        code: CHAT_READ_ERROR_CODES.TARGET_NOT_CONFIGURED,
+        message: 'No registered worker target available for chat read',
+        userMessage: '还没有配置可读取文件的电脑，请先让一台电脑上线并授权目录',
+      });
+    }
+    return ensureOnline(candidates[0]!);
+  };
+  /**
+   * S8（DR-03）：按已锁定目标读取本机文件，并返回送入模型前的二次复核入口。
+   * 发帧与回包绑定目标连接代（connectionId/loginGeneration/authorizationGeneration）与目录授权；
+   * 失效或变更只给通俗提示，绝不把文件内容送入模型。
+   */
+  chatHooks.readLocalFile = async ({ path, target, ownerId }) => {
+    if (!target) {
       return {
         ok: false as const,
-        error: '主力电脑当前离线，暂时无法读取本机文件',
+        error: '未确定要读取文件的电脑，请重新发送读取请求',
       };
     }
+    let snapshot: ChatReadConnectionSnapshot | null = null;
+    // 桌面目标每次复核都回查绑定行：归属、有效阶段、节点、版本与主人必须保持原样。
+    const bindingMatches = async (
+      expectedRevision: number | null
+    ): Promise<boolean> => {
+      if (target.channel !== 'desktop') return true;
+      if (!target.installId) return false;
+      try {
+        const [binding] = await dbContext.query<{
+          owner_id: string;
+          node_id: string | null;
+          phase: string;
+          bound_at: Date | string | null;
+          revision: number;
+        }>(
+          `SELECT owner_id::text AS owner_id, node_id::text AS node_id, phase, bound_at, revision
+             FROM worker_device_bindings WHERE install_id = $1::uuid`,
+          [target.installId]
+        );
+        if (
+          !binding ||
+          binding.phase !== 'active' ||
+          !binding.bound_at ||
+          !binding.node_id ||
+          binding.node_id !== target.nodeId ||
+          (ownerId && binding.owner_id !== ownerId)
+        ) {
+          return false;
+        }
+        return expectedRevision === null || binding.revision === expectedRevision;
+      } catch {
+        return false;
+      }
+    };
+    const verifyTarget = async (): Promise<boolean> => {
+      try {
+        if (!snapshot) return false;
+        const current = snapshot;
+        if (!(await bindingMatches(current.revision))) return false;
+        return workerHub.verifyChatReadSnapshot(current, target);
+      } catch {
+        // 复核异常一律按失效处理：内容不得进入模型。
+        return false;
+      }
+    };
     try {
-      const file = await workerHub.callWorkerRpc<{
+      // 发帧前再核对目标归属仍有效，失效时零 RPC 直接返回通俗提示。
+      if (!(await bindingMatches(null))) {
+        return {
+          ok: false as const,
+          error: '所选电脑的配对状态已变化，本次读取已取消',
+        };
+      }
+      const read = await workerHub.readChatFileForTarget<{
         path: string;
         content: string;
         truncated: boolean;
-      }>('chat.read_file', { path });
+      }>(target, 'chat.read_file', { path });
+      snapshot = read.snapshot;
+      if (!(await verifyTarget())) {
+        return {
+          ok: false as const,
+          error: '目标电脑连接或目录授权已变化，本次读取已取消',
+        };
+      }
       return {
         ok: true as const,
-        path: file.path,
-        content: file.content,
-        truncated: file.truncated,
+        path: read.data.path,
+        content: read.data.content,
+        truncated: read.data.truncated,
+        verifyTarget,
       };
     } catch (error) {
+      if (error instanceof AppError) {
+        return { ok: false as const, error: error.userMessage };
+      }
       const raw = error instanceof Error ? error.message : String(error);
       const friendly = raw.split('|').slice(1).join('|').trim();
       return {

@@ -17,6 +17,7 @@ import type WebSocket from 'ws';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
+  CHAT_READ_ERROR_CODES,
   ContextBlockedProofSchema,
   ContextDeliverySchema,
   ContextExclusionSnapshotSchema,
@@ -28,6 +29,7 @@ import {
   sanitizeWorkerDeviceHostname,
   WORKER_DEVICE_ERROR_CODES,
   WORKER_DEVICE_TICKET_HEADER,
+  type ChatReadTarget,
   type CodeAgentCapabilitiesDto,
   type CodeAgentActivityDto,
   type CodeAgentId,
@@ -129,6 +131,24 @@ interface DeviceSocketMeta {
 
 /** S7：按节点解析出的完整连接上下文（CLI 或桌面设备），含授权代际与就绪标志。 */
 export interface WorkerNodeConnection extends CodeDispatchConnection {
+  readonly authorizationGeneration: number;
+  readonly authorizedDirs: readonly string[];
+  readonly ready: boolean;
+}
+
+/**
+ * S8（DR-03）：普通聊天 `chat.read_file` 发帧时锁定的连接快照。
+ * 回包与送入模型前都必须仍与当前活连接同一对象、同一连接代/登录代与授权代，否则内容不得进入模型。
+ */
+export interface ChatReadConnectionSnapshot {
+  readonly identity: WebSocket;
+  readonly nodeId: string;
+  readonly channel: 'cli' | 'desktop';
+  readonly installId: string | null;
+  readonly connectionId: string | null;
+  readonly loginGeneration: string | null;
+  readonly revision: number | null;
+  readonly ownerId: string | null;
   readonly authorizationGeneration: number;
   readonly authorizedDirs: readonly string[];
   readonly ready: boolean;
@@ -523,6 +543,9 @@ interface PendingRpc {
   nodeId: string | null;
   connectionId: string | null;
   authorizationGeneration: number | null;
+  /** S8：普通聊天 chat.read_file 绑定发帧时的目标与连接快照；回包和送模型前都要复核。 */
+  readSnapshot?: ChatReadConnectionSnapshot;
+  readTarget?: ChatReadTarget;
 }
 
 export interface WorkerApprovalInbound {
@@ -665,6 +688,16 @@ export class WorkerRpcRejection extends Error {
   constructor(message: string, public readonly data?: unknown) {
     super(message);
   }
+}
+
+/** S8：聊天读取的连接代、登录代或授权代在回包/送模型前变化时的统一拒绝（只给通俗提示）。 */
+function chatReadTargetChangedError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: CHAT_READ_ERROR_CODES.TARGET_CHANGED,
+    message: 'Chat read target connection or authorization changed',
+    userMessage: '目标电脑连接或目录授权已变化，本次读取已取消',
+  });
 }
 
 /** CLI 或设备握手被拒绝：携带稳定错误码与通俗提示，绝不包含票、凭证或内部堆栈。 */
@@ -1192,7 +1225,20 @@ export class WorkerHub {
           if (pending?.socket === socket) {
             clearTimeout(pending.timer);
             this.pendingRpcs.delete(msg.reqId);
-            if (msg.ok) {
+            if (pending.readSnapshot && pending.readTarget) {
+              // S8：CLI chat.read_file 回包必须仍绑定发帧时的节点、连接对象与授权代，变化则拒绝。
+              if (
+                !this.verifyChatReadSnapshot(pending.readSnapshot, pending.readTarget)
+              ) {
+                pending.reject(chatReadTargetChangedError());
+              } else if (msg.ok) {
+                pending.resolve(msg.data);
+              } else {
+                pending.reject(
+                  new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data)
+                );
+              }
+            } else if (msg.ok) {
               pending.resolve(msg.data);
             } else {
               pending.reject(new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data));
@@ -1561,9 +1607,37 @@ export class WorkerHub {
       if (msg.type === 'rpc.response' && typeof msg.reqId === 'string') {
         const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
         const live = this.deviceConnections.getLiveConnection(current.installId);
+        const pending = this.pendingRpcs.get(msg.reqId);
+        if (
+          pending?.readSnapshot &&
+          pending.readTarget &&
+          pending.socket === (socket as unknown as WebSocket)
+        ) {
+          // S8：chat.read_file 回包按发帧时快照复核目标、连接代、登录代与授权代；失效则明确拒绝。
+          clearTimeout(pending.timer);
+          this.pendingRpcs.delete(msg.reqId);
+          const sameConnection =
+            Boolean(meta?.ready) &&
+            live === current &&
+            meta?.installId === current.installId &&
+            meta?.nodeId === pending.nodeId &&
+            meta?.connectionId === pending.connectionId;
+          if (
+            !sameConnection ||
+            !this.verifyChatReadSnapshot(pending.readSnapshot, pending.readTarget)
+          ) {
+            pending.reject(chatReadTargetChangedError());
+          } else if (msg.ok) {
+            pending.resolve(msg.data);
+          } else {
+            pending.reject(
+              new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data)
+            );
+          }
+          return;
+        }
         if (meta?.ready && live === current && meta.installId === current.installId &&
             meta.connectionId === current.connectionId) {
-          const pending = this.pendingRpcs.get(msg.reqId);
           if (pending && pending.socket === (socket as unknown as WebSocket) && pending.channel === 'desktop' &&
               pending.nodeId === meta.nodeId && pending.connectionId === meta.connectionId &&
               (pending.authorizationGeneration == null ||
@@ -2373,6 +2447,176 @@ export class WorkerHub {
     return this.issueDeviceRpc<T>(connection, method, params, timeoutMs ?? RPC_TIMEOUT_MS);
   }
 
+  /** S8：CLI 单槽当前或最近登记的稳定节点；从未建立 CLI 连接或维护清空后返回 null。 */
+  public getCliRegisteredNodeId(): string | null {
+    if (this.closed || !this.nodeId) return null;
+    // 换线握手校验期间旧连接已不再是可寻址目标。
+    if (this.pendingReplacementSocket) return null;
+    return this.nodeId;
+  }
+
+  /**
+   * S8：捕获指定节点用于普通聊天 `chat.read_file` 的连接快照。
+   * 桌面连接要求已登记就绪；CLI 连接要求在线且授权快照/对账就绪，未就绪一律视为不可用。
+   */
+  public captureChatReadConnection(nodeId: string): ChatReadConnectionSnapshot | null {
+    if (this.closed) return null;
+    const cli = this.captureCodeControlConnection();
+    if (cli && cli.nodeId === nodeId) {
+      if (!cli.ready) return null;
+      return Object.freeze({
+        identity: cli.identity as WebSocket,
+        nodeId: cli.nodeId,
+        channel: 'cli' as const,
+        installId: cli.installId ?? null,
+        connectionId: null,
+        loginGeneration: null,
+        revision: null,
+        ownerId: null,
+        authorizationGeneration: cli.authorizationGeneration,
+        authorizedDirs: Object.freeze([...cli.authorizedDirs]),
+        ready: true,
+      });
+    }
+    const device = this.captureDeviceNodeConnection(nodeId);
+    if (!device || device.channel !== 'desktop' || !device.ready) return null;
+    return Object.freeze({
+      identity: device.identity as WebSocket,
+      nodeId: device.nodeId,
+      channel: 'desktop' as const,
+      installId: device.installId ?? null,
+      connectionId: device.connectionId ?? null,
+      loginGeneration: device.loginGeneration ?? null,
+      revision: device.revision ?? null,
+      ownerId: device.ownerId ?? null,
+      authorizationGeneration: device.authorizationGeneration,
+      authorizedDirs: Object.freeze([...device.authorizedDirs]),
+      ready: true,
+    });
+  }
+
+  /** S8：连接快照是否仍对应已锁定的读取目标（桌面须同时匹配安装号，CLI 目标不得带安装号）。 */
+  private matchesChatReadTarget(
+    snapshot: ChatReadConnectionSnapshot,
+    target: ChatReadTarget
+  ): boolean {
+    if (snapshot.nodeId !== target.nodeId || snapshot.channel !== target.channel) {
+      return false;
+    }
+    if (target.channel === 'desktop') {
+      return snapshot.installId !== null && snapshot.installId === target.installId;
+    }
+    return target.installId === null;
+  }
+
+  /**
+   * S8：回包与送入模型前复核目标、连接对象、连接代（connectionId/loginGeneration）、
+   * 授权代与目录快照均未变化且仍就绪；任一变化返回 false，内容不得进入模型。
+   */
+  public verifyChatReadSnapshot(
+    snapshot: ChatReadConnectionSnapshot,
+    target?: ChatReadTarget
+  ): boolean {
+    if (this.closed) return false;
+    if (target && !this.matchesChatReadTarget(snapshot, target)) return false;
+    const current = this.captureChatReadConnection(snapshot.nodeId);
+    if (!current || !current.ready) return false;
+    return (
+      current.identity === snapshot.identity &&
+      current.channel === snapshot.channel &&
+      current.installId === snapshot.installId &&
+      current.connectionId === snapshot.connectionId &&
+      current.loginGeneration === snapshot.loginGeneration &&
+      current.revision === snapshot.revision &&
+      current.ownerId === snapshot.ownerId &&
+      current.authorizationGeneration === snapshot.authorizationGeneration &&
+      current.authorizedDirs.length === snapshot.authorizedDirs.length &&
+      current.authorizedDirs.every(
+        (dir, index) => dir === snapshot.authorizedDirs[index]
+      )
+    );
+  }
+
+  /**
+   * S8（DR-03）：按已锁定的聊天读取目标发起 `chat.read_file`。
+   * 发帧前捕获目标当前连接代快照；回包、授权代变化与送入模型前都按同一快照复核，
+   * 任何变化都会立即拒绝并按通俗提示返回，绝不把内容交给模型或改投其他电脑。
+   */
+  public readChatFileForTarget<T = unknown>(
+    target: ChatReadTarget,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = RPC_TIMEOUT_MS
+  ): Promise<{
+    data: T;
+    snapshot: ChatReadConnectionSnapshot;
+    verifyTarget: () => boolean;
+  }> {
+    const snapshot = this.captureChatReadConnection(target.nodeId);
+    if (!snapshot || !this.matchesChatReadTarget(snapshot, target)) {
+      const label = target.hostname ? `「${target.hostname}」` : '目标电脑';
+      return Promise.reject(
+        new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Target worker is offline or connection changed for chat read',
+          userMessage: `${label}当前离线或连接已变化，请先在那台电脑上线后再读取本机文件`,
+        })
+      );
+    }
+    const reqId = `rpc-${++this.rpcSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(reqId);
+        reject(
+          new AppError({
+            statusCode: 504,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: `Worker RPC ${method} timed out`,
+            userMessage: '目标电脑响应超时，请确认那台电脑在线后重试',
+          })
+        );
+      }, timeoutMs);
+      this.pendingRpcs.set(reqId, {
+        socket: snapshot.identity,
+        resolve: (data) =>
+          resolve({
+            data: data as T,
+            snapshot,
+            verifyTarget: () => this.verifyChatReadSnapshot(snapshot, target),
+          }),
+        reject,
+        timer,
+        channel: snapshot.channel,
+        nodeId: snapshot.nodeId,
+        connectionId: snapshot.connectionId,
+        authorizationGeneration: snapshot.authorizationGeneration,
+        readSnapshot: snapshot,
+        readTarget: target,
+      });
+      try {
+        snapshot.identity.send(
+          JSON.stringify({ type: 'rpc.request', reqId, method, params })
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(reqId);
+        reject(error);
+      }
+    });
+  }
+
+  /** S8：连接代、登录代或授权代变化后，立即拒绝已失效的聊天读取 RPC，迟到回包不再交回调用方。 */
+  private rejectInvalidChatReadRpcs(): void {
+    for (const [reqId, pending] of this.pendingRpcs) {
+      if (!pending.readSnapshot || !pending.readTarget) continue;
+      if (this.verifyChatReadSnapshot(pending.readSnapshot, pending.readTarget)) continue;
+      clearTimeout(pending.timer);
+      pending.reject(chatReadTargetChangedError());
+      this.pendingRpcs.delete(reqId);
+    }
+  }
+
   /**
    * S7：向停止结果所属原节点发送停止帧并发布注意变更；连接不在位时返回 false（待办由重放补偿）。
    */
@@ -2744,7 +2988,11 @@ export class WorkerHub {
     const meta = this.deviceMetaForConnection(connection);
     if (!meta) return false;
     meta.authorizedDirs = [...dirs];
-    if (bumpGeneration) meta.authorizationGeneration += 1;
+    if (bumpGeneration) {
+      meta.authorizationGeneration += 1;
+      // 授权代推进即作废此前发帧的聊天读取：迟到的读取回包不得按旧目录授权送入模型。
+      this.rejectInvalidChatReadRpcs();
+    }
     return true;
   }
 
@@ -2774,6 +3022,7 @@ export class WorkerHub {
         this.activeAuthorizedDirs = added.authorizedDirs
           .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
         this.authorizationGeneration += 1;
+        this.rejectInvalidChatReadRpcs();
       }
     } catch (error) {
       // 授权已落库，换线后让对应安装同步权威目录。
@@ -2833,9 +3082,11 @@ export class WorkerHub {
       const meta = this.deviceMetaForConnection(connection);
       if (!meta) return undefined;
       meta.authorizationGeneration += 1;
+      this.rejectInvalidChatReadRpcs();
       return meta.authorizationGeneration;
     }
     this.authorizationGeneration += 1;
+    this.rejectInvalidChatReadRpcs();
     return this.authorizationGeneration;
   }
 
@@ -2858,6 +3109,7 @@ export class WorkerHub {
         .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
     }
     this.authorizationGeneration += 1;
+    this.rejectInvalidChatReadRpcs();
   }
 
   /** R8-ENG-4：重连或周期补偿时重放持久化的隔离目录清理意图。 */
@@ -2919,6 +3171,7 @@ export class WorkerHub {
   private scheduleAuthorizationReconcile(socket: WebSocket): void {
     this.authorizationPendingSockets.add(socket);
     this.authorizationGeneration += 1;
+    this.rejectInvalidChatReadRpcs();
     this.reconcilingSocket = socket;
     setImmediate(() => this.retryWorkerReconcile());
   }
@@ -3092,6 +3345,7 @@ export class WorkerHub {
       } else {
         this.activeAuthorizedDirs = dirs;
         this.authorizationGeneration += 1;
+        this.rejectInvalidChatReadRpcs();
       }
     }
     await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed.map((sessionId) => ({
@@ -3228,6 +3482,7 @@ export class WorkerHub {
       this.activeAuthorizedDirs = synced.authorizedDirs
         .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
       this.authorizationGeneration += 1;
+      this.rejectInvalidChatReadRpcs();
     }
     if (!precise) {
       await this.reconcileLegacyProjectRevocations(nodeId, socket, pendingRevocations);
@@ -3312,6 +3567,7 @@ export class WorkerHub {
               // 仅当同步结果属于当前 socket/安装/授权代际时才开放派发。
               this.authorizationPendingSockets.delete(socket);
               this.authorizationGeneration += 1;
+              this.rejectInvalidChatReadRpcs();
               return true;
             }
             return false;
