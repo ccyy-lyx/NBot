@@ -77,6 +77,13 @@ import {
   recordProjectRevocationProbe, PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
 } from '../services/codeProjectRevocations.js';
 import { replayWorktreeCleanupIntents, WORKTREE_CLEANUPS_KEY } from '../services/codeWorktree.js';
+import {
+  lockDeviceBindingByNodeTx,
+  readDeviceBindingByNode,
+  readOwnershipRow,
+  recordLoginGenerationForHelloTx,
+  validateOwnedDispatchTx,
+} from '../services/workerDeviceDispatch.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -101,6 +108,48 @@ const WORKFLOW_PREAMBLE_MARKER = '【NBot 内置编程工作流运行时指令';
 const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
   '因开发电脑离线已中断，请检查本地改动后决定是否重试';
+/** 设备连接在当前进程内的派发/登录上下文（仅登记后有效，不影响 CLI 单槽在线语义） */
+interface DeviceSocketMeta {
+  installId: string;
+  nodeId: string;
+  ownerId: string;
+  sid: string;
+  revision: number;
+  connectionId: string;
+  receiptStoreId: string | null;
+  contextProtocol: 1 | null;
+  loginGeneration: string;
+  ready: boolean;
+}
+
+interface WorkerSocketContext {
+  nodeId: string;
+  receiptStoreId: string | null;
+  contextProtocol: 1 | null;
+  channel: 'cli' | 'desktop';
+  installId: string | null;
+  connectionId: string | null;
+  ownerId: string | null;
+  sid: string | null;
+  revision: number | null;
+  loginGeneration: string | null;
+}
+
+/** 仅设备派发通道需要处理的入站帧类型（心跳/心跳快照由设备独立路径处理） */
+const DEVICE_DISPATCH_INBOUND_TYPES = new Set([
+  'code.stream',
+  'code.queue_ack',
+  'code.context.delivery',
+  'code.queue_receipt_result',
+  'code.abort_ack',
+  'code.approval.requested',
+  'code.approval_ack',
+  'code.approval.withdrawn',
+  'code.question.requested',
+  'code.session_ref',
+  'code.session_account',
+]);
+
 const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const MAX_HELLO_REPLAY_FRAMES = 1000;
 const ACTIVE_CODE_STATUSES = new Set(['running', 'waiting_approval', 'waiting_question']);
@@ -683,6 +732,9 @@ export class WorkerHub {
   private readonly rejectedSockets = new WeakSet<WebSocket>();
   private revocationRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly contextInstalls = new WeakMap<WebSocket, string>();
+  /** S6：按节点索引的已登记设备安装与连接上下文 */
+  private readonly deviceInstallByNode = new Map<string, string>();
+  private readonly deviceSocketMeta = new WeakMap<WebSocket, DeviceSocketMeta>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -1337,10 +1389,33 @@ export class WorkerHub {
                 reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_STALE, '连接已被更新的连接取代');
                 return;
               }
+              const deviceSocket = socket as unknown as WebSocket;
+              const socketMeta: DeviceSocketMeta = {
+                installId: ticketRecord.installId,
+                nodeId: nodeResult.nodeId,
+                ownerId: ticketRecord.ownerId,
+                sid: ticketRecord.sid,
+                revision: ticketRecord.revision,
+                connectionId: ticketRecord.connectionId,
+                receiptStoreId:
+                  payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
+                  UUID_PATTERN.test(payload.receiptStoreId)
+                    ? payload.receiptStoreId.toLowerCase()
+                    : null,
+                contextProtocol: payload.contextProtocol === 1 ? 1 : null,
+                loginGeneration: nodeResult.loginGeneration,
+                ready: false,
+              };
+              this.deviceSocketMeta.set(deviceSocket, socketMeta);
               try {
                 socket.send(JSON.stringify({ type: 'worker.registered', payload: registeredPayload }));
               } catch {
+                this.deviceSocketMeta.delete(deviceSocket);
                 this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+                if (this.deviceInstallByNode.get(nodeResult.nodeId) === ticketRecord.installId &&
+                    !registration.replaced) {
+                  this.deviceInstallByNode.delete(nodeResult.nodeId);
+                }
                 if (registration.replaced) {
                   this.deviceConnections.restoreConnection(registration.replaced);
                 }
@@ -1352,6 +1427,8 @@ export class WorkerHub {
                 phase = 'rejected';
                 return;
               }
+              socketMeta.ready = true;
+              this.deviceInstallByNode.set(nodeResult.nodeId, ticketRecord.installId);
               if (
                 registration.replaced &&
                 registration.replaced.socket !== (socket as unknown as WorkerDeviceSocket) &&
@@ -1364,6 +1441,13 @@ export class WorkerHub {
                 }
               }
               phase = 'registered';
+              // 等价于 CLI 上线后的派发就绪通知：设备登记确认后扫描空闲队列（按节点解析连接）。
+              void Promise.resolve(this.hooks.onWorkerDispatchReady?.()).catch((error: unknown) => {
+                this.logger.warn(
+                  { installId: ticketRecord.installId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                  '设备 Worker 上线后队列补派失败'
+                );
+              });
             } catch (error) {
               reservation.release();
               if (error instanceof WorkerDeviceHelloRejection) {
@@ -1387,26 +1471,56 @@ export class WorkerHub {
         );
         return;
       }
-      // 已注册设备连接只刷新自己的心跳；S2 阶段独立设备连接不进入派发通道，其余入站帧忽略。
+      // 已注册设备连接：心跳刷新自己的节点快照；S6 起业务入站帧按连接节点归属校验后进入统一处理。
       if (phase !== 'registered') return;
       const current = this.deviceConnections.getConnectionBySocket(
         socket as unknown as WorkerDeviceSocket
       );
       if (!current) return;
-      if (msg.type === 'worker.heartbeat' && msg.payload && typeof msg.payload === 'object') {
+      if (!msg.payload || typeof msg.payload !== 'object' || Array.isArray(msg.payload)) return;
+      const devicePayload = msg.payload;
+      if (msg.type === 'worker.heartbeat') {
         const touched = this.deviceConnections.touchConnection(
           socket as unknown as WorkerDeviceSocket
         );
         if (!touched) return;
-        this.trackWork(this.handleDeviceWorkerHeartbeat(touched, msg.payload));
+        this.trackWork(this.handleDeviceWorkerHeartbeat(touched, devicePayload));
+        return;
       }
+      if (!msg.type || !DEVICE_DISPATCH_INBOUND_TYPES.has(msg.type)) return;
+      const inboundType = msg.type;
+      const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
+      if (!meta?.ready || meta.installId !== current.installId || meta.connectionId !== current.connectionId) return;
+      const live = this.deviceConnections.getLiveConnection(current.installId);
+      if (!live || live !== current) return;
+      this.trackWork(
+        withCodeNodeAuthorization(this.dbContext, meta.nodeId, () =>
+          this.handleWorkerPayload(socket as unknown as WebSocket, inboundType, devicePayload)
+        ).catch((error: unknown) => {
+          this.logger.warn(
+            {
+              type: msg.type,
+              err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+            },
+            '设备 Worker 帧处理失败'
+          );
+        })
+      );
     });
 
     socket.once('close', () => {
       clearTimeout(authTimer);
       if (phase === 'rejected') return;
       // 只有该 socket 仍是当前连接时才移除，迟到旧 close 不影响新连接或邻机。
-      this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+      const removed = this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+      this.deviceSocketMeta.delete(socket as unknown as WebSocket);
+      if (removed && this.deviceInstallByNode.get(removed.nodeId) === removed.installId) {
+        // 仅当该节点仍指向被移除连接所属安装时才清理索引，避免迟到 close 清掉新连接。
+        const live = this.deviceConnections.getLiveConnection(removed.installId);
+        if (!live || live.connectionId !== removed.connectionId) {
+          this.deviceInstallByNode.delete(removed.nodeId);
+        }
+      }
     });
   }
 
@@ -1414,7 +1528,20 @@ export class WorkerHub {
   private async registerDeviceHello(
     payload: Record<string, unknown>,
     ticket: WorkerDeviceTicketRecord
-  ): Promise<{ nodeId: string }> {
+  ): Promise<{ nodeId: string; loginGeneration: string }> {
+    // 重连/换登录与派发写出共用同一节点授权门 G；首次绑定尚无节点，无并发派发竞争。
+    const [pre] = await this.dbContext.query<{ node_id: string | null }>(
+      'SELECT node_id::text AS node_id FROM worker_device_bindings WHERE install_id = $1::uuid',
+      [ticket.installId]
+    );
+    const run = () => this.registerDeviceHelloTx(payload, ticket);
+    return pre?.node_id ? withCodeNodeAuthorization(this.dbContext, pre.node_id, run) : run();
+  }
+
+  private async registerDeviceHelloTx(
+    payload: Record<string, unknown>,
+    ticket: WorkerDeviceTicketRecord
+  ): Promise<{ nodeId: string; loginGeneration: string }> {
     const installId = ticket.installId;
     const rawNodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
     const nodeKey = rawNodeKey.trim() ? rawNodeKey : 'primary-pc';
@@ -1512,6 +1639,38 @@ export class WorkerHub {
         );
       }
 
+      // S6：登录代与 hello/最终帧绑定；退休代或迟到旧登录不得重新登记。
+      const loginGeneration = await recordLoginGenerationForHelloTx(tx, {
+        binding: {
+          installId: binding.install_id,
+          ownerId: binding.owner_id,
+          nodeId: binding.node_id,
+          revision: Number(binding.revision),
+          phase: binding.phase,
+          hasBoundAt: binding.bound_at != null,
+        },
+        ownerId: ticket.ownerId,
+        sid: ticket.sid,
+        dataEpoch: ticket.dataEpoch,
+        permissionGeneration: ticket.permissionGeneration,
+      });
+      if (!loginGeneration.ok) {
+        const code =
+          loginGeneration.reason === 'login_generation_retired' ||
+          loginGeneration.reason === 'login_generation_mismatch'
+            ? WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_LOGIN_GENERATION_RETIRED
+            : loginGeneration.reason === 'login_generation_stale'
+              ? WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_LOGIN_GENERATION_STALE
+              : WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_SESSION_INVALID;
+        const userMessage =
+          loginGeneration.reason === 'login_generation_stale'
+            ? '该登录会话晚于这台电脑的当前登录代，请重新登录后取票'
+            : loginGeneration.reason === 'binding_changed'
+              ? '设备绑定状态已变化，请重新取票'
+              : '这台电脑的登录代已退休或登录状态已变化，请重新登录后取票';
+        throw new WorkerDeviceHelloRejection(code, userMessage);
+      }
+
       if (binding.node_id === null) {
         // 首次合规 hello：不得认领任何 CLI 已占同号节点或匿名历史节点，只能创建自己的绑定节点。
         const [occupied] = await tx.query<{ id: string }>(
@@ -1560,7 +1719,7 @@ export class WorkerHub {
             '设备绑定状态已变化，请重新取票'
           );
         }
-        return { nodeId: inserted!.id };
+        return { nodeId: inserted!.id, loginGeneration: loginGeneration.generation };
       }
 
       // 绑定后 node_id 固定：只允许该现存节点重连，且其 install_id 必须仍等于绑定 UUID 文本。
@@ -1601,7 +1760,7 @@ export class WorkerHub {
         `UPDATE worker_device_bindings SET hostname = $2 WHERE install_id = $1::uuid`,
         [installId, hostname]
       );
-      return { nodeId: node.id };
+      return { nodeId: node.id, loginGeneration: loginGeneration.generation };
     });
   }
 
@@ -1668,7 +1827,71 @@ export class WorkerHub {
       identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
       installId: contextInstall ?? this.workerInstallId,
       contextProtocol: contextInstall ? 1 : null,
+      channel: 'cli',
     };
+  }
+
+  /**
+   * S6：按目标节点解析当前可派发连接（CLI 单槽或该节点的桌面设备活连接）。
+   * 仅当设备连接已登记确认且仍为当前活连接时返回；不改变旧全局在线方法语义。
+   */
+  public captureCodeDispatchConnectionForNode(nodeId: string): CodeDispatchConnection | null {
+    const cli = this.captureCodeDispatchConnection();
+    if (cli && cli.nodeId === nodeId) return cli;
+    const installId = this.deviceInstallByNode.get(nodeId);
+    if (!installId) return null;
+    const live = this.deviceConnections.getLiveConnection(installId);
+    if (!live || live.nodeId !== nodeId) return null;
+    const socket = live.socket as unknown as WebSocket;
+    const meta = this.deviceSocketMeta.get(socket);
+    if (!meta || !meta.ready || meta.installId !== installId || meta.nodeId !== nodeId ||
+        meta.connectionId !== live.connectionId) return null;
+    return {
+      identity: socket,
+      nodeId,
+      receiptStoreId: meta.receiptStoreId,
+      installId,
+      contextProtocol: meta.contextProtocol,
+      channel: 'desktop',
+      connectionId: live.connectionId,
+      ownerId: live.ownerId,
+      sid: live.sid,
+      revision: live.revision,
+      loginGeneration: meta.loginGeneration,
+    };
+  }
+
+  /** S6：当前可自动派发的节点（CLI 就绪节点 + 已登记就绪的桌面设备节点）。 */
+  public getDispatchableNodeIds(): string[] {
+    if (this.closed) return [];
+    const ids = new Set<string>();
+    if (this.nodeId && this.isQueueDispatchReady()) ids.add(this.nodeId);
+    for (const [nodeId, installId] of this.deviceInstallByNode) {
+      const live = this.deviceConnections.getLiveConnection(installId);
+      if (!live || live.nodeId !== nodeId) continue;
+      const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+      if (meta?.ready && meta.installId === installId && meta.connectionId === live.connectionId) {
+        ids.add(nodeId);
+      }
+    }
+    return [...ids];
+  }
+
+  /** 节点级运行派发就绪：CLI 仍要求完整对账/授权同步，设备要求已登记就绪。 */
+  public isRunDispatchReadyForNode(nodeId: string): boolean {
+    const cli = this.captureCodeDispatchConnection();
+    if (cli && cli.nodeId === nodeId) return this.isRunDispatchReady();
+    return Boolean(this.captureCodeDispatchConnectionForNode(nodeId));
+  }
+
+  /** 开派核实后把持久登记的登录代同步到当前设备连接元数据（同连接才更新）。 */
+  public syncDeviceLoginGeneration(installId: string, connectionId: string, generation: string): void {
+    const live = this.deviceConnections.getLiveConnection(installId);
+    if (!live || live.connectionId !== connectionId) return;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (meta && meta.installId === installId && meta.connectionId === connectionId) {
+      meta.loginGeneration = generation;
+    }
   }
 
   public captureCodeControlConnection(): CodeDispatchConnection | null {
@@ -1679,6 +1902,46 @@ export class WorkerHub {
       identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
       installId: contextInstall ?? this.workerInstallId,
       contextProtocol: contextInstall ? 1 : null,
+      channel: 'cli',
+    };
+  }
+
+  /** 解析任意当前有效 Worker socket 的连接上下文：CLI 单槽或当前设备活连接。 */
+  private resolveSocketContext(socket: WebSocket | null | undefined): WorkerSocketContext | null {
+    if (!socket) return null;
+    if (socket === this.socket && this.nodeId) {
+      const contextInstall = this.contextInstalls.get(socket) ?? null;
+      return {
+        nodeId: this.nodeId,
+        receiptStoreId: this.receiptStoreId,
+        contextProtocol: contextInstall ? 1 : null,
+        channel: 'cli',
+        installId: contextInstall ?? this.workerInstallId,
+        connectionId: null,
+        ownerId: null,
+        sid: null,
+        revision: null,
+        loginGeneration: null,
+      };
+    }
+    const live = this.deviceConnections.getConnectionBySocket(socket as unknown as WorkerDeviceSocket);
+    if (!live) return null;
+    const meta = this.deviceSocketMeta.get(socket);
+    if (!meta || !meta.ready || meta.installId !== live.installId || meta.nodeId !== live.nodeId ||
+        meta.connectionId !== live.connectionId) return null;
+    const current = this.deviceConnections.getLiveConnection(live.installId);
+    if (!current || current !== live) return null;
+    return {
+      nodeId: live.nodeId,
+      receiptStoreId: meta.receiptStoreId,
+      contextProtocol: meta.contextProtocol,
+      channel: 'desktop',
+      installId: live.installId,
+      connectionId: live.connectionId,
+      ownerId: live.ownerId,
+      sid: live.sid,
+      revision: live.revision,
+      loginGeneration: meta.loginGeneration,
     };
   }
 
@@ -1690,14 +1953,30 @@ export class WorkerHub {
   public sendToCapturedWorker(connection: CodeDispatchConnection, frame: CapturedWorkerFrame): boolean {
     const encoded = JSON.stringify({ type: frame.type, payload: frame.payload });
     const isRun = frame.type === 'code.run_turn';
-    const current = isRun ? this.captureCodeDispatchConnection() : this.captureCodeControlConnection();
     const socket = connection.identity as WebSocket;
-    if (!current || !this.isOnline() || !this.socket || this.socket !== socket || socket.readyState !== 1 ||
-        current.identity !== socket || current.nodeId !== connection.nodeId ||
-        (current.installId ?? null) !== (connection.installId ?? null) ||
-        current.receiptStoreId !== connection.receiptStoreId ||
-        (current.contextProtocol ?? null) !== (connection.contextProtocol ?? null) ||
-        (isRun && !this.isRunDispatchReady())) return false;
+    if (!socket || socket.readyState !== 1) return false;
+    const ctx = this.resolveSocketContext(socket);
+    if (!ctx) return false;
+    if (ctx.channel === 'cli' && !this.isOnline()) return false;
+    if (
+      ctx.nodeId !== connection.nodeId ||
+      (ctx.installId ?? null) !== (connection.installId ?? null) ||
+      (ctx.receiptStoreId ?? null) !== (connection.receiptStoreId ?? null) ||
+      (ctx.contextProtocol ?? null) !== (connection.contextProtocol ?? null) ||
+      (connection.channel && ctx.channel !== connection.channel) ||
+      (connection.connectionId && (ctx.connectionId ?? null) !== connection.connectionId) ||
+      (connection.ownerId && (ctx.ownerId ?? null) !== connection.ownerId) ||
+      (connection.sid && (ctx.sid ?? null) !== connection.sid) ||
+      (connection.revision != null && ctx.revision !== connection.revision) ||
+      (connection.loginGeneration &&
+        (ctx.loginGeneration ?? null) !== connection.loginGeneration)
+    ) {
+      return false;
+    }
+    if (isRun) {
+      const ready = ctx.channel === 'cli' ? this.isRunDispatchReady() : ctx.channel === 'desktop';
+      if (!ready) return false;
+    }
     // .send() 抛错无法证明帧未进入传输，交由调用方保持 unknown。
     socket.send(encoded);
     return true;
@@ -1802,6 +2081,7 @@ export class WorkerHub {
     this.socket = null;
     this.pendingReplacementSocket = null;
     this.online = false;
+    this.deviceInstallByNode.clear();
     this.deviceConnections.closeAll();
   }
 
@@ -1812,6 +2092,10 @@ export class WorkerHub {
       if (this.closed) return;
       // 独立设备连接按各自最后心跳超时关闭，只影响超时那条连接，不触碰 CLI 单槽状态。
       for (const stale of this.deviceConnections.pruneStaleConnections(this.heartbeatTimeoutMs)) {
+        this.deviceSocketMeta.delete(stale.socket as unknown as WebSocket);
+        if (this.deviceInstallByNode.get(stale.nodeId) === stale.installId) {
+          this.deviceInstallByNode.delete(stale.nodeId);
+        }
         try {
           if (stale.socket.readyState === 1) stale.socket.close(4008, 'Heartbeat timeout');
         } catch {
@@ -2893,7 +3177,8 @@ export class WorkerHub {
 
   /** E-B06：事件确认回执；重复帧也只补发确认，不重复执行业务副作用 */
   private sendStreamAck(sessionId: string, eventId: string, seq: number, socket = this.socket): void {
-    if (!socket || socket !== this.socket || socket.readyState !== 1) return;
+    if (!socket || socket.readyState !== 1) return;
+    if (socket !== this.socket && !this.resolveSocketContext(socket)) return;
     try {
       socket.send(
         JSON.stringify({
@@ -2916,12 +3201,62 @@ export class WorkerHub {
   }
 
   private async lockDispatchSession(tx: DbTx, sessionId: string, socket: WebSocket | null): Promise<CodeDispatchSlot | undefined> {
-    if (socket !== this.socket || this.closed) return;
+    const ctx = this.resolveSocketContext(socket);
+    if (!ctx || this.closed) return;
+    // 桌面目标保持安装绑定行先于会话行锁；CLI 原通道保持既有仅会话行锁。
+    if (ctx.channel === 'desktop') await lockDeviceBindingByNodeTx(tx, ctx.nodeId);
     const slot = await lockCodeDispatchSlot(tx, sessionId);
-    return socket === this.socket && slot?.worker_node_id === this.nodeId && !slot?.archived_at ? slot : undefined;
+    return slot && slot.worker_node_id === ctx.nodeId && !slot.archived_at ? slot : undefined;
   }
 
-  private matchesActiveFrame(slot: CodeDispatchSlot, frame: CodeDispatchFrame, isTerminal: boolean): boolean {
+  /**
+   * S6：桌面连接的业务入站帧须对应本连接当前登录代/安装的原归属输入。
+   * CLI 原通道不增查也保持既有资格；无归属或归属不一致的迟到成功一律不写状态。
+   */
+  private async desktopInputOwnedBySocketTx(
+    tx: DbTx,
+    ctx: WorkerSocketContext,
+    sessionId: string,
+    clientMsgId: string,
+    input?: Awaited<ReturnType<typeof readCodeDispatchInput>>
+  ): Promise<boolean> {
+    if (ctx.channel !== 'desktop') return true;
+    const current = input ?? await readCodeDispatchInput(tx, sessionId, clientMsgId);
+    if (!current) return false;
+    const state = readOwnershipRow(current as Record<string, unknown>);
+    if (state.kind !== 'owned' || state.ownership.targetChannel !== 'desktop') return false;
+    if (!ctx.ownerId || !ctx.installId || !ctx.sid || !ctx.revision || !ctx.loginGeneration) return false;
+    const binding = await readDeviceBindingByNode(tx, ctx.nodeId);
+    if (!binding) return false;
+    const connection: CodeDispatchConnection = {
+      identity: {},
+      nodeId: ctx.nodeId,
+      receiptStoreId: ctx.receiptStoreId,
+      channel: 'desktop',
+      installId: ctx.installId,
+      contextProtocol: ctx.contextProtocol,
+      connectionId: ctx.connectionId,
+      ownerId: ctx.ownerId,
+      sid: ctx.sid,
+      revision: ctx.revision,
+      loginGeneration: ctx.loginGeneration,
+    };
+    const checked = await validateOwnedDispatchTx(tx, {
+      sessionId,
+      ownership: state.ownership,
+      binding,
+      connection,
+      requireConnection: true,
+    });
+    return checked.ok;
+  }
+
+  private matchesActiveFrame(
+    slot: CodeDispatchSlot,
+    frame: CodeDispatchFrame,
+    isTerminal: boolean,
+    receiptStore: string | null = this.receiptStoreId
+  ): boolean {
     if (!frame.runId || slot.active_run_id !== frame.runId) return false;
     if (stopping(slot)) {
       if (!isTerminal || (slot.dispatch_stop_run_id && slot.dispatch_stop_run_id !== frame.runId)) return false;
@@ -2934,7 +3269,7 @@ export class WorkerHub {
     }
     return (!frame.clientMsgId || frame.clientMsgId === slot.active_dispatch_client_msg_id) &&
       (frame.dispatchSeq ? frame.dispatchSeq === String(slot.active_dispatch_seq) && frame.clientMsgId === slot.active_dispatch_client_msg_id
-        : !this.receiptStoreId);
+        : !receiptStore);
   }
 
   private async lockDispatchQueue(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchQueue | undefined> {
@@ -2956,7 +3291,8 @@ export class WorkerHub {
   }
 
   private async authorizeFirstOrRetiredFrame(
-    tx: DbTx, sessionId: string, slot: CodeDispatchSlot, frame: CodeDispatchFrame, isTerminal: boolean
+    tx: DbTx, sessionId: string, slot: CodeDispatchSlot, frame: CodeDispatchFrame, isTerminal: boolean,
+    receiptStore: string | null
   ): Promise<'active' | 'retired' | 'rejected'> {
     const { clientMsgId, runId, dispatchSeq } = frame;
     if (!runId) return 'rejected';
@@ -2980,9 +3316,9 @@ export class WorkerHub {
 
     if (input?.dispatch_transport_state && input.dispatch_seq != null) {
       const seq = String(input.dispatch_seq);
-      const currentStore = this.receiptStoreId?.toLowerCase() ?? null;
+      const currentStore = receiptStore?.toLowerCase() ?? null;
       if ((input.dispatch_receipt_store_id && input.dispatch_receipt_store_id.toLowerCase() !== currentStore) ||
-          (dispatchSeq ? dispatchSeq !== seq : Boolean(this.receiptStoreId)) ||
+          (dispatchSeq ? dispatchSeq !== seq : Boolean(receiptStore)) ||
           (snapshot?.dispatch_seq != null && String(snapshot.dispatch_seq) !== seq) ||
           !['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state)) return 'rejected';
       const ownsSlot = slot.active_dispatch_client_msg_id === clientMsgId && String(slot.active_dispatch_seq) === seq &&
@@ -3108,7 +3444,9 @@ export class WorkerHub {
     const bufferKey = `${sessionId}:${runId ?? ''}`;
     const hubStreamKey = `${bufferKey}:${kind}:${itemId ?? 'default'}`;
     const priorBuffer = this.sessionBuffers.get(bufferKey);
-    const legacyAbort = !this.receiptStoreId && kind === 'error' && runId &&
+    const transportContext = this.resolveSocketContext(socket);
+    const transportReceipt = transportContext?.receiptStoreId ?? null;
+    const legacyAbort = !transportReceipt && kind === 'error' && runId &&
       (rawKind === 'aborted' || asObject(payload.payload)?.code === 'ABORTED' || eventId === `aborted-${runId}`);
     const persisted = await this.dbContext.withTransaction(async (tx) => {
       const session = await this.lockDispatchSession(tx, sessionId, socket);
@@ -3124,6 +3462,11 @@ export class WorkerHub {
       }
       const stopEvidence = legacyAbort && stopping(session) &&
         (payload.stopEpoch === undefined || readDispatchVersion(payload.stopEpoch) === codeStopEpoch(session));
+      if (transportContext?.channel === 'desktop') {
+        const requiredClientMsgId = clientMsgId ?? session.active_dispatch_client_msg_id ?? null;
+        if (!requiredClientMsgId ||
+            !await this.desktopInputOwnedBySocketTx(tx, transportContext, sessionId, requiredClientMsgId)) return;
+      }
       // 宽限期过后活动槽已经封口。旧协议只能为精确目标确认退出，不能再写正文或归属。
       if (stopEvidence && runId && session.dispatch_stop_run_id === runId && !session.active_run_id &&
           !session.active_dispatch_client_msg_id && session.active_dispatch_seq == null) {
@@ -3135,9 +3478,9 @@ export class WorkerHub {
           return { seq: 0, inserted: false as const, queueItem, confirmed };
         }
       }
-      const access = this.matchesActiveFrame(session, frame, isTerminal)
+      const access = this.matchesActiveFrame(session, frame, isTerminal, transportReceipt)
         ? 'active'
-        : await this.authorizeFirstOrRetiredFrame(tx, sessionId, session, frame, isTerminal);
+        : await this.authorizeFirstOrRetiredFrame(tx, sessionId, session, frame, isTerminal, transportReceipt);
       if (access !== 'active') {
         const queueItem = access === 'retired' && clientMsgId
           ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runId)
@@ -3799,16 +4142,19 @@ export class WorkerHub {
     if (!UUID_PATTERN.test(sessionId)) return;
     const frame = readDispatchFrame(payload);
     if (!frame) return;
+    const ctx = this.resolveSocketContext(socket);
+    if (!ctx) return;
+    const receiptStore = ctx.receiptStoreId;
     return withCodeSessionDispatch(this.dbContext, sessionId, async () => {
       const valid = await this.dbContext.withTransaction(async (tx) => {
         const slot = await this.lockDispatchSession(tx, sessionId, socket);
         if (!slot || !ACTIVE_CODE_STATUSES.has(slot.status) || stopping(slot) ||
             RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '')) return false;
-        if (this.matchesActiveFrame(slot, frame, false)) return true;
+        if (this.matchesActiveFrame(slot, frame, false, receiptStore)) return true;
         // 升级前的元数据帧没有标识，只允许更新已承接或已明确绑定的当前轮。
-        return !this.receiptStoreId && !frame.runId && !frame.dispatchSeq && Boolean(slot.active_run_id);
+        return !receiptStore && !frame.runId && !frame.dispatchSeq && Boolean(slot.active_run_id);
       });
-      if (valid && socket === this.socket) return write();
+      if (valid && this.resolveSocketContext(socket)) return write();
     });
   }
 
@@ -3830,11 +4176,13 @@ export class WorkerHub {
     const dispatchSeq = readDispatchVersion(payload.dispatchSeq);
     const receiptStoreId = typeof payload.receiptStoreId === 'string' ? payload.receiptStoreId.toLowerCase() : '';
     const scopeKey = typeof payload.scopeKey === 'string' ? payload.scopeKey : '';
+    const socketContext = this.resolveSocketContext(socket);
     if (payload.v !== 1 || !UUID_PATTERN.test(sessionId) || !UUID_PATTERN.test(receiptStoreId) ||
         !clientMsgId || clientMsgId.length > 64 || clientMsgId.includes('\0') ||
         !runId || runId.length > 128 || runId.includes('\0') || !dispatchSeq || dispatchSeq === '0' ||
-        !/^[0-9a-f]{64}$/.test(scopeKey) || !socket || !this.socket || !this.contextInstalls.has(socket) ||
-        !this.receiptStoreId || receiptStoreId !== this.receiptStoreId.toLowerCase()) return;
+        !/^[0-9a-f]{64}$/.test(scopeKey) || !socket || !socketContext ||
+        socketContext.contextProtocol !== 1 || !socketContext.receiptStoreId ||
+        receiptStoreId !== socketContext.receiptStoreId.toLowerCase()) return;
     const rawDelivery = payload.delivery;
     if (!rawDelivery || typeof rawDelivery !== 'object' || Array.isArray(rawDelivery)) return;
     if (Object.keys(rawDelivery as Record<string, unknown>).some((key) =>
@@ -4117,13 +4465,15 @@ export class WorkerHub {
   private async handleQueueAck(payload: Record<string, unknown>, socket = this.socket): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
     const frame = readDispatchFrame(payload);
-    if (!UUID_PATTERN.test(sessionId) || !frame?.runId || !frame.clientMsgId) return;
+    const socketContext = this.resolveSocketContext(socket);
+    if (!UUID_PATTERN.test(sessionId) || !frame?.runId || !frame.clientMsgId || !socketContext) return;
     const { clientMsgId, runId, leaseToken, dispatchSeq } = frame;
     const result = await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
       const slot = await this.lockDispatchSession(tx, sessionId, socket);
       if (!slot) return;
       const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
       const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      if (!await this.desktopInputOwnedBySocketTx(tx, socketContext, sessionId, clientMsgId, input)) return;
       if (!queue && leaseToken) return;
       let lateRequeuedAck = false;
       if (queue) {
@@ -4164,7 +4514,7 @@ export class WorkerHub {
       let pendingTarget = false;
       if (modern) {
         const seq = String(input.dispatch_seq);
-        const currentStore = this.receiptStoreId?.toLowerCase() ?? null;
+        const currentStore = socketContext.receiptStoreId?.toLowerCase() ?? null;
         const frameStore = typeof payload.receiptStoreId === 'string' ? payload.receiptStoreId.toLowerCase() : null;
         const inputStore = input.dispatch_receipt_store_id?.toLowerCase() ?? null;
         if (!['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state!) ||
@@ -4258,9 +4608,10 @@ export class WorkerHub {
   private async handleQueueReceiptResult(payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
     const frame = readDispatchFrame(payload);
-    const receiptStore = this.receiptStoreId?.toLowerCase() ?? null;
+    const socketContext = this.resolveSocketContext(socket);
+    const receiptStore = socketContext?.receiptStoreId?.toLowerCase() ?? null;
     if (!UUID_PATTERN.test(sessionId) || !frame?.clientMsgId || payload.found !== false ||
-        !receiptStore || String(payload.receiptStoreId ?? '').toLowerCase() !== receiptStore) return;
+        !socketContext || !receiptStore || String(payload.receiptStoreId ?? '').toLowerCase() !== receiptStore) return;
     const { clientMsgId, leaseToken, dispatchSeq } = frame;
     const reason = '主力电脑没有此任务的接收记录，执行结果未知';
     const result = await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
@@ -4271,6 +4622,7 @@ export class WorkerHub {
           !['call_pending', 'invoked'].includes(queue.lease_transport_state ?? ''))) return;
       if (!queue && leaseToken) return;
       const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      if (!await this.desktopInputOwnedBySocketTx(tx, socketContext, sessionId, clientMsgId, input)) return;
       if (input?.dispatch_seq != null && String(input.dispatch_seq) !== dispatchSeq) return;
       if (input?.dispatch_receipt_store_id &&
           input.dispatch_receipt_store_id.toLowerCase() !== receiptStore) return;
@@ -4351,14 +4703,16 @@ export class WorkerHub {
     const sessionId = String(payload.sessionId ?? '');
     const stopEpoch = readDispatchVersion(payload.stopEpoch);
     const frame = readDispatchFrame(payload);
-    if (!UUID_PATTERN.test(sessionId) || !stopEpoch || !frame || !this.receiptStoreId ||
-        payload.receiptStoreId !== this.receiptStoreId) return;
+    const socketContext = this.resolveSocketContext(socket);
+    if (!UUID_PATTERN.test(sessionId) || !stopEpoch || !frame || !socketContext ||
+        !socketContext.receiptStoreId || payload.receiptStoreId !== socketContext.receiptStoreId) return;
     await withCodeSessionDispatch(this.dbContext, sessionId, async () => {
       const settled = await this.dbContext.withTransaction(async (tx) => {
+        const currentContext = this.resolveSocketContext(socket);
+        if (!currentContext || payload.receiptStoreId !== currentContext.receiptStoreId) return false;
         const slot = await this.lockDispatchSession(tx, sessionId, socket);
-        if (payload.receiptStoreId !== this.receiptStoreId || socket !== this.socket) return false;
         if (!slot) {
-          if (this.nodeId) await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, frame.runId);
+          await confirmRevokedSessionStop(tx, currentContext.nodeId, sessionId, stopEpoch, frame.runId);
           return false;
         }
         return settleCodeStop(tx, sessionId, stopEpoch, frame.runId);

@@ -107,3 +107,98 @@ CREATE TABLE IF NOT EXISTS worker_device_challenges (
 
 CREATE INDEX IF NOT EXISTS idx_worker_device_challenges_install
   ON worker_device_challenges(install_id, purpose, created_at DESC);
+
+-- ===== M2 S6：原输入不可变归属与安装登录代 =====
+-- 每安装登录代：按安装号与登录 sid 持久保存单调递增代际；退休代保留墓碑且不可重新登记。
+-- 同 sid 自然续期/普通断线重连复用当前代；新登录合规则退休旧代并登记新代（Hub 在安装授权门内完成）。
+CREATE TABLE IF NOT EXISTS worker_device_login_generations (
+  install_id UUID NOT NULL REFERENCES worker_device_bindings(install_id) ON DELETE CASCADE,
+  generation BIGINT NOT NULL CHECK (generation > 0),
+  owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sid UUID NOT NULL,
+  data_epoch UUID NOT NULL,
+  permission_generation TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  retired_at TIMESTAMPTZ,
+  retired_reason TEXT,
+  PRIMARY KEY (install_id, generation),
+  CONSTRAINT worker_device_login_generations_install_sid_key UNIQUE (install_id, sid)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_worker_device_login_generations_active
+  ON worker_device_login_generations(install_id)
+  WHERE retired_at IS NULL;
+
+-- 直发预占（code_messages）与发送队列（code_send_queue）共用同一份原输入归属快照。
+-- 0057 遗留行保持全空（旧通道兼容/回退分流由后续迁移口径处理），新输入按目标通道原子写入。
+ALTER TABLE code_messages
+  ADD COLUMN IF NOT EXISTS origin_data_epoch UUID,
+  ADD COLUMN IF NOT EXISTS origin_owner_id UUID,
+  ADD COLUMN IF NOT EXISTS origin_sid UUID,
+  ADD COLUMN IF NOT EXISTS origin_permission_generation TEXT,
+  ADD COLUMN IF NOT EXISTS target_project_id UUID,
+  ADD COLUMN IF NOT EXISTS target_node_id UUID,
+  ADD COLUMN IF NOT EXISTS target_channel TEXT,
+  ADD COLUMN IF NOT EXISTS target_install_id UUID,
+  ADD COLUMN IF NOT EXISTS target_revision INTEGER,
+  ADD COLUMN IF NOT EXISTS target_desktop_sid UUID,
+  ADD COLUMN IF NOT EXISTS target_login_generation BIGINT;
+
+ALTER TABLE code_send_queue
+  ADD COLUMN IF NOT EXISTS origin_data_epoch UUID,
+  ADD COLUMN IF NOT EXISTS origin_owner_id UUID,
+  ADD COLUMN IF NOT EXISTS origin_sid UUID,
+  ADD COLUMN IF NOT EXISTS origin_permission_generation TEXT,
+  ADD COLUMN IF NOT EXISTS target_project_id UUID,
+  ADD COLUMN IF NOT EXISTS target_node_id UUID,
+  ADD COLUMN IF NOT EXISTS target_channel TEXT,
+  ADD COLUMN IF NOT EXISTS target_install_id UUID,
+  ADD COLUMN IF NOT EXISTS target_revision INTEGER,
+  ADD COLUMN IF NOT EXISTS target_desktop_sid UUID,
+  ADD COLUMN IF NOT EXISTS target_login_generation BIGINT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'code_messages_origin_binding_check') THEN
+    ALTER TABLE code_messages ADD CONSTRAINT code_messages_origin_binding_check CHECK (
+      (target_channel IS NULL AND origin_data_epoch IS NULL AND origin_owner_id IS NULL
+        AND origin_sid IS NULL AND origin_permission_generation IS NULL AND target_project_id IS NULL
+        AND target_node_id IS NULL AND target_install_id IS NULL AND target_revision IS NULL
+        AND target_desktop_sid IS NULL AND target_login_generation IS NULL)
+      OR
+      (target_channel = 'cli' AND origin_data_epoch IS NOT NULL AND origin_owner_id IS NOT NULL
+        AND origin_sid IS NOT NULL AND origin_permission_generation IS NOT NULL AND target_project_id IS NOT NULL
+        AND target_node_id IS NOT NULL AND target_install_id IS NULL AND target_revision IS NULL
+        AND target_desktop_sid IS NULL AND target_login_generation IS NULL)
+      OR
+      (target_channel = 'desktop' AND origin_data_epoch IS NOT NULL AND origin_owner_id IS NOT NULL
+        AND origin_sid IS NOT NULL AND origin_permission_generation IS NOT NULL AND target_project_id IS NOT NULL
+        AND target_node_id IS NOT NULL AND target_install_id IS NOT NULL AND target_revision IS NOT NULL
+        AND target_revision > 0 AND target_desktop_sid IS NOT NULL AND target_login_generation IS NOT NULL
+        AND target_login_generation > 0)
+    );
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'code_send_queue_origin_binding_check') THEN
+    ALTER TABLE code_send_queue ADD CONSTRAINT code_send_queue_origin_binding_check CHECK (
+      (target_channel IS NULL AND origin_data_epoch IS NULL AND origin_owner_id IS NULL
+        AND origin_sid IS NULL AND origin_permission_generation IS NULL AND target_project_id IS NULL
+        AND target_node_id IS NULL AND target_install_id IS NULL AND target_revision IS NULL
+        AND target_desktop_sid IS NULL AND target_login_generation IS NULL)
+      OR
+      (target_channel = 'cli' AND origin_data_epoch IS NOT NULL AND origin_owner_id IS NOT NULL
+        AND origin_sid IS NOT NULL AND origin_permission_generation IS NOT NULL AND target_project_id IS NOT NULL
+        AND target_node_id IS NOT NULL AND target_install_id IS NULL AND target_revision IS NULL
+        AND target_desktop_sid IS NULL AND target_login_generation IS NULL)
+      OR
+      (target_channel = 'desktop' AND origin_data_epoch IS NOT NULL AND origin_owner_id IS NOT NULL
+        AND origin_sid IS NOT NULL AND origin_permission_generation IS NOT NULL AND target_project_id IS NOT NULL
+        AND target_node_id IS NOT NULL AND target_install_id IS NOT NULL AND target_revision IS NOT NULL
+        AND target_revision > 0 AND target_desktop_sid IS NOT NULL AND target_login_generation IS NOT NULL
+        AND target_login_generation > 0)
+    );
+  END IF;
+END $$;

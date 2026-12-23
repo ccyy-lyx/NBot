@@ -77,8 +77,22 @@ import {
   hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
   readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, unprovenExpiredDispatchSql,
   withCodeSessionDispatch, withCodeSessionDispatches, withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
-  writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
+  writeCodeDispatchStop, type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
+import {
+  captureNewInputOwnershipTx,
+  cancelUnsentDirectInputTx,
+  dispatchOwnershipError,
+  lockTargetInstallBeforeSessionSlot,
+  ownedInputHandoffState,
+  ownershipInsertValues,
+  readDeviceBindingByNode,
+  readOwnershipFromInput,
+  requireSubmitter,
+  validateOwnedDispatchTx,
+  type DispatchOwnership,
+  type LockedDeviceBinding,
+} from '../services/workerDeviceDispatch.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
 import {
   abandonRecovery,
@@ -744,6 +758,44 @@ function parseCodeTaskInput(value: unknown): CodeSendMessageReq {
   return CodeSendMessageReqSchema.parse(value);
 }
 
+/** 按目标节点捕获当前可派发连接；桌面节点仅返回已登记就绪的设备活连接。 */
+function captureRouteConnection(workerHub: WorkerHub, nodeId: string): CodeDispatchConnection | null {
+  return workerHub.captureCodeDispatchConnectionForNode(nodeId);
+}
+
+function isDesktopConnectionForBinding(
+  connection: CodeDispatchConnection | null,
+  binding: LockedDeviceBinding
+): connection is CodeDispatchConnection {
+  return Boolean(
+    connection &&
+    connection.channel === 'desktop' &&
+    connection.nodeId === binding.nodeId &&
+    connection.installId === binding.installId &&
+    connection.ownerId === binding.ownerId &&
+    connection.revision === binding.revision &&
+    connection.sid &&
+    connection.loginGeneration
+  );
+}
+
+/**
+ * S6：桌面目标节点先过节点授权门 G 再过会话门 S；CLI 原通道保持既有仅 S 门行为，
+ * 避免入队等旧调用在 CLI 授权快照同步期间被阻塞。
+ */
+async function withTargetSessionGates<T>(
+  db: DbContext,
+  nodeId: string,
+  sessionId: string,
+  work: () => Promise<T>,
+  knownBinding?: LockedDeviceBinding | null
+): Promise<T> {
+  const binding = knownBinding === undefined ? await readDeviceBindingByNode(db, nodeId) : knownBinding;
+  if (!binding) return withCodeSessionDispatch(db, sessionId, work);
+  return withCodeNodeAuthorization(db, nodeId, () => withCodeSessionDispatch(db, sessionId, work));
+}
+
+
 async function checkDirectDispatch(tx: DbTx, session: CodeDispatchSlot, isRunDispatchReady = true): Promise<void> {
   if (session.worktree_status === 'creating') {
     throw new AppError({ statusCode: 409, code: ErrorCode.SESSION_BUSY,
@@ -1181,6 +1233,68 @@ export function registerCodeRoutes(
     { preHandler: [guards.requireOwner] },
     async (request, reply) => {
       const body = AuthorizedProjectCreateReqSchema.parse(request.body);
+      const rawBody = request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+        ? (request.body as Record<string, unknown>) : null;
+      const rawInstallId = rawBody?.installId != null ? UuidSchema.parse(rawBody.installId) : null;
+
+      if (rawInstallId) {
+        const ownerId = request.authUser!.id;
+        const [bindingRow] = await dbContext.query<{
+          install_id: string; owner_id: string; node_id: string | null; phase: string; bound_at: Date | string | null;
+        }>(
+          `SELECT install_id::text AS install_id, owner_id::text AS owner_id, node_id::text AS node_id, phase, bound_at
+             FROM worker_device_bindings WHERE install_id = $1::uuid`,
+          [rawInstallId]
+        );
+        if (!bindingRow || bindingRow.owner_id !== ownerId) {
+          throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+            message: 'Worker device binding not found', userMessage: '未找到这台电脑的配对记录' });
+        }
+        if (bindingRow.phase !== 'active' || !bindingRow.bound_at || !bindingRow.node_id) {
+          throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop device is not active', userMessage: '这台电脑尚未完成配对确认，请重新确认上线' });
+        }
+        const nodeId = bindingRow.node_id;
+        const { row, created } = await withCodeNodeAuthorization(dbContext, nodeId, async () => {
+          const result = await dbContext.withTransaction(async (tx) => {
+            const lockedBinding = await readDeviceBindingByNode(tx, nodeId);
+            if (!lockedBinding || lockedBinding.phase !== 'active' || !lockedBinding.hasBoundAt ||
+                lockedBinding.ownerId !== ownerId || lockedBinding.installId !== rawInstallId) {
+              throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+                message: 'Target desktop device binding changed', userMessage: '这台电脑的配对状态已变化，请刷新后重试' });
+            }
+            const [existing] = await tx.query<ProjectRow & Record<string, unknown>>(
+              `SELECT id, worker_node_id, name, abs_path, created_at FROM authorized_projects WHERE abs_path = $1`,
+              [body.absPath]
+            );
+            if (existing) {
+              if (existing.worker_node_id !== nodeId) {
+                throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
+                  message: 'Project directory already authorized on another node',
+                  userMessage: '该目录已授权给另一台电脑，不能移到这台电脑' });
+              }
+              return { row: existing, created: false };
+            }
+            const [inserted] = await tx.query<ProjectRow & Record<string, unknown>>(
+              `INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, $2, $3)
+               RETURNING id, worker_node_id, name, abs_path, created_at`,
+              [nodeId, body.name, body.absPath]
+            );
+            return { row: inserted, created: true };
+          });
+          await workerHub.grantProjectDirectory(nodeId, result.row.abs_path);
+          return result;
+        });
+        const dto: AuthorizedProjectDto = {
+          id: row.id,
+          workerNodeId: row.worker_node_id,
+          name: row.name,
+          absPath: row.abs_path,
+          activeSessionCount: 0,
+          createdAt: toIso(row.created_at),
+        };
+        return reply.status(created ? 201 : 200).send(createSuccess(dto));
+      }
 
       const nodeId = await withCodeSessionDispatch(dbContext, 'worker-project-registration', async () => {
         const activeNodeId = workerHub.getActiveNodeId();
@@ -2634,15 +2748,6 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const body = CodeSessionCreateReqSchema.parse(request.body);
 
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Cannot create code session while worker is offline',
-          userMessage: '主力电脑离线，请先开机连接',
-        });
-      }
-
       const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
         `SELECT id, worker_node_id, name, abs_path, created_at
          FROM authorized_projects WHERE id = $1`,
@@ -2659,7 +2764,32 @@ export function registerCodeRoutes(
       }
 
       const activeNodeId = proj.worker_node_id;
-      assertActiveInstallOwns(activeNodeId, '工作区');
+      const deviceBinding = await readDeviceBindingByNode(dbContext, activeNodeId);
+      if (deviceBinding) {
+        const deviceConnection = captureRouteConnection(workerHub, activeNodeId);
+        if (
+          deviceBinding.phase !== 'active' || !deviceBinding.hasBoundAt ||
+          deviceBinding.ownerId !== request.authUser!.id ||
+          !isDesktopConnectionForBinding(deviceConnection, deviceBinding)
+        ) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop worker is offline',
+            userMessage: '这台电脑当前离线，请先在这台电脑上线',
+          });
+        }
+      } else {
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Cannot create code session while worker is offline',
+            userMessage: '主力电脑离线，请先开机连接',
+          });
+        }
+        assertActiveInstallOwns(activeNodeId, '工作区');
+      }
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -2746,7 +2876,7 @@ export function registerCodeRoutes(
 
       const title =
         body.title?.trim() || `${proj.name} · ${targetAgent.name}`;
-      const inserted = await withCodeSessionDispatch(dbContext, `project:${proj.id}`, async () => {
+      const insertSession = () => withCodeSessionDispatch(dbContext, `project:${proj.id}`, async () => {
         const [project] = await dbContext.query('SELECT id FROM authorized_projects WHERE id = $1', [proj.id]);
         if (!project) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
           message: 'Project authorization removed before session creation', userMessage: '所选项目目录未在授权清单中' });
@@ -2772,6 +2902,9 @@ export function registerCodeRoutes(
           ]
         );
       });
+      const inserted = deviceBinding
+        ? await withCodeNodeAuthorization(dbContext, activeNodeId, insertSession)
+        : await insertSession();
 
       // B2-3：显式勾选隔离时创建 worktree；失败回退主目录，不阻塞会话创建
       if (body.worktree === true) {
@@ -3814,53 +3947,127 @@ export function registerCodeRoutes(
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
       const body = parseCodeTaskInput(request.body);
-      const result = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
-        const session = await lockCodeDispatchSlot(tx, id);
-        if (!session || session.archived_at) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
-          message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
-        const question = await findActivePendingQuestion(tx, id);
-        if (question) throw new AppError({ statusCode: 409, code: ErrorCode.PENDING_QUESTION,
-          message: `Session ${id} has pending question`, userMessage: `请先回答助手提问「${question.title ?? '待回答'}」后再排队` });
-        const [existing] = await tx.query<QueuedSendRow>(
-          'SELECT * FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE', [id, body.clientMsgId]
+      const [pre] = await dbContext.query<{ node_id: string }>(
+        `SELECT p.worker_node_id::text AS node_id
+           FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+          WHERE s.id = $1::uuid`, [id]
+      );
+      if (!pre) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+        message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
+      const submitter = requireSubmitter(request.authUser);
+      const result = await withTargetSessionGates(dbContext, pre.node_id, id, () =>
+        dbContext.withTransaction(async (tx) => {
+          const target = await lockTargetInstallBeforeSessionSlot(tx, id);
+          const session = await lockCodeDispatchSlot(tx, id);
+          if (!session || session.archived_at) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+            message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
+          const question = await findActivePendingQuestion(tx, id);
+          if (question) throw new AppError({ statusCode: 409, code: ErrorCode.PENDING_QUESTION,
+            message: `Session ${id} has pending question`, userMessage: `请先回答助手提问「${question.title ?? '待回答'}」后再排队` });
+          const [existing] = await tx.query<QueuedSendRow>(
+            'SELECT * FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE', [id, body.clientMsgId]
+          );
+          if (existing) return { row: existing, created: false as const, syncGeneration: null };
+          if (body.contextExclusion) await assertNoForeignProjectOccupancy(tx, workerHub, id);
+          const input = await readCodeDispatchInput(tx, id, body.clientMsgId);
+          if (input && (input.dispatch_transport_state !== 'unstarted' || input.dispatch_seq !== null || input.dispatch_close_reason)) {
+            throw directDispatchBusy(id);
+          }
+          const connection = captureRouteConnection(workerHub, session.worker_node_id);
+          const inputOwnership = readOwnershipFromInput(input);
+          let ownership: DispatchOwnership;
+          if (inputOwnership.kind === 'owned') {
+            const check = await validateOwnedDispatchTx(tx, {
+              sessionId: id, ownership: inputOwnership.ownership, binding: target.binding,
+              connection, requireConnection: false,
+            });
+            if (!check.ok) {
+              if (ownedInputHandoffState(input) === 'not_handed_off') {
+                await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+              }
+              return { ownershipCanceled: true as const };
+            }
+            ownership = inputOwnership.ownership;
+          } else if (inputOwnership.kind === 'malformed' || (input && target.binding)) {
+            if (input && ownedInputHandoffState(input) === 'not_handed_off') {
+              await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+            }
+            return { ownershipCanceled: true as const };
+          } else {
+            ownership = await captureNewInputOwnershipTx(tx, {
+              sessionId: id, submitter, binding: target.binding, connection, requireOnlineConnection: false,
+            });
+            if (input) {
+              // 遗留未归属直发预占转队列时补冻一次当前归属；既有归属绝不改写。
+              await tx.query(
+                `UPDATE code_messages SET origin_data_epoch = $3::uuid, origin_owner_id = $4::uuid,
+                        origin_sid = $5::uuid, origin_permission_generation = $6::text,
+                        target_project_id = $7::uuid, target_node_id = $8::uuid, target_channel = $9::text,
+                        target_install_id = $10::uuid, target_revision = $11::integer,
+                        target_desktop_sid = $12::uuid, target_login_generation = $13::bigint
+                  WHERE code_session_id = $1::uuid AND client_msg_id = $2
+                    AND origin_data_epoch IS NULL AND origin_owner_id IS NULL AND origin_sid IS NULL
+                    AND origin_permission_generation IS NULL AND target_project_id IS NULL AND target_node_id IS NULL
+                    AND target_channel IS NULL AND target_install_id IS NULL AND target_revision IS NULL
+                    AND target_desktop_sid IS NULL AND target_login_generation IS NULL`,
+                [id, body.clientMsgId, ...ownershipInsertValues(ownership)]
+              );
+            }
+          }
+          const skill = body.workflowSkill ?? 'auto';
+          // 直发撤回预占后可转队列重试，原消息的快照（包括 NULL）仍是唯一依据。
+          const frozen = input ? null : await freezeContextExclusions(tx, session, workerHub.getExpectedToken(), skill, body.contextExclusion);
+          const snapshot = input ? input.context_exclusion_snapshot : frozen;
+          let scopeChanged = false;
+          let supported = true;
+          const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
+          if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
+            const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
+            scopeChanged = current.scopeKey !== parsedSnapshot.data.scopeKey;
+            // 离线或旧 Worker 都没有可确认的送达能力，先稳定显示阻断；能力恢复后由派发器改回待发。
+            supported = target.binding
+              ? isDesktopConnectionForBinding(connection, target.binding) &&
+                connection.contextProtocol === 1 && Boolean(connection.receiptStoreId)
+              : workerHub.isOnline() && workerHub.getActiveNodeId() === session.worker_node_id &&
+                workerHub.supportsContextProtocol();
+          }
+          const delivery = initialContextDelivery(body.clientMsgId, parsedSnapshot?.success ? parsedSnapshot.data : null,
+            { supported, scopeChanged });
+          const [row] = await tx.query<QueuedSendRow>(
+            `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, attachments, position,
+                      context_exclusion_snapshot, context_delivery,
+                      origin_data_epoch, origin_owner_id, origin_sid, origin_permission_generation, target_project_id,
+                      target_node_id, target_channel, target_install_id, target_revision, target_desktop_sid,
+                      target_login_generation)
+             SELECT $1::uuid, $2::varchar,
+                     COALESCE((SELECT content FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $3::text),
+                     COALESCE((SELECT workflow_skill FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $4::varchar),
+                     COALESCE((SELECT attachments FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $5::jsonb),
+                     COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1,
+                     $6::jsonb, COALESCE((SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2), $7::jsonb),
+                     $8::uuid, $9::uuid, $10::uuid, $11::text, $12::uuid, $13::uuid, $14::text,
+                     $15::uuid, $16::integer, $17::uuid, $18::bigint
+             RETURNING *`,
+            [id, body.clientMsgId, body.content, skill, JSON.stringify(body.attachments ?? []),
+              snapshot == null ? null : JSON.stringify(snapshot), delivery ? JSON.stringify(delivery) : null,
+              ...ownershipInsertValues(ownership)]
+          );
+          const syncGeneration = target.binding && connection &&
+            isDesktopConnectionForBinding(connection, target.binding) &&
+            ownership.targetInstallId && ownership.targetLoginGeneration && connection.connectionId
+            ? { installId: ownership.targetInstallId, connectionId: connection.connectionId,
+                generation: ownership.targetLoginGeneration }
+            : null;
+          return { row, created: true as const, syncGeneration };
+        }));
+      if ('ownershipCanceled' in result) {
+        throw dispatchOwnershipError('原提交身份或目标电脑登录已失效，旧请求已保留并停止派发，请刷新后使用新消息重新提交');
+      }
+      if (result.syncGeneration) {
+        workerHub.syncDeviceLoginGeneration(
+          result.syncGeneration.installId, result.syncGeneration.connectionId, result.syncGeneration.generation
         );
-        if (existing) return { row: existing, created: false };
-        if (body.contextExclusion) await assertNoForeignProjectOccupancy(tx, workerHub, id);
-        const input = await readCodeDispatchInput(tx, id, body.clientMsgId);
-        if (input && (input.dispatch_transport_state !== 'unstarted' || input.dispatch_seq !== null || input.dispatch_close_reason)) {
-          throw directDispatchBusy(id);
-        }
-        const skill = body.workflowSkill ?? 'auto';
-        // 直发撤回预占后可转队列重试，原消息的快照（包括 NULL）仍是唯一依据。
-        const frozen = input ? null : await freezeContextExclusions(tx, session, workerHub.getExpectedToken(), skill, body.contextExclusion);
-        const snapshot = input ? input.context_exclusion_snapshot : frozen;
-        let scopeChanged = false;
-        let supported = true;
-        const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
-        if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
-          const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
-          scopeChanged = current.scopeKey !== parsedSnapshot.data.scopeKey;
-          // 离线或旧 Worker 都没有可确认的送达能力，先稳定显示阻断；能力恢复后由派发器改回待发。
-          supported = workerHub.isOnline() && workerHub.getActiveNodeId() === session.worker_node_id &&
-            workerHub.supportsContextProtocol();
-        }
-        const delivery = initialContextDelivery(body.clientMsgId, parsedSnapshot?.success ? parsedSnapshot.data : null,
-          { supported, scopeChanged });
-        const [row] = await tx.query<QueuedSendRow>(
-          `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, attachments, position,
-                    context_exclusion_snapshot, context_delivery)
-           SELECT $1::uuid, $2::varchar,
-                   COALESCE((SELECT content FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $3::text),
-                   COALESCE((SELECT workflow_skill FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $4::varchar),
-                   COALESCE((SELECT attachments FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $5::jsonb),
-                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1,
-                   $6::jsonb, COALESCE((SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2), $7::jsonb)
-           RETURNING *`,
-          [id, body.clientMsgId, body.content, skill, JSON.stringify(body.attachments ?? []),
-            snapshot == null ? null : JSON.stringify(snapshot), delivery ? JSON.stringify(delivery) : null]
-        );
-        return { row, created: true };
-      }));
+      }
       await options.dispatcher?.dispatchNext(id).catch(() => undefined);
       return reply.status(result.created ? 201 : 200).send(createSuccess(toQueuedSendDto(result.row)));
     }
@@ -4020,7 +4227,9 @@ export function registerCodeRoutes(
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
 
-      const txResult = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
+      const txResult = await withTargetSessionGates(dbContext, session.worker_node_id, id, () =>
+        dbContext.withTransaction(async (tx) => {
+        const target = await lockTargetInstallBeforeSessionSlot(tx, id);
         const locked = await lockCodeDispatchSlot(tx, id);
         if (!locked) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
           message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
@@ -4039,10 +4248,25 @@ export function registerCodeRoutes(
           return { deduplicated: true as const, row };
         }
         if (body.contextExclusion) await assertNoForeignProjectOccupancy(tx, workerHub, id);
-        if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
-        if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-          message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
-        await checkDirectDispatch(tx, locked, options.isRunDispatchReady?.() ?? true);
+        const binding = target.binding;
+        const connection = captureRouteConnection(workerHub, locked.worker_node_id);
+        let isRunReady: boolean;
+        if (binding) {
+          if (binding.nodeId !== locked.worker_node_id || binding.ownerId !== request.authUser?.id) {
+            throw dispatchOwnershipError('目标电脑的配对状态已变化，请等待这台电脑重新确认上线');
+          }
+          if (!isDesktopConnectionForBinding(connection, binding)) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+              message: 'Target desktop worker is offline', userMessage: '这台电脑当前离线，请先在这台电脑上线' });
+          }
+          isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
+        } else {
+          if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
+          if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
+          isRunReady = options.isRunDispatchReady?.() ?? true;
+        }
+        await checkDirectDispatch(tx, locked, isRunReady);
         const selectedSkill = body.workflowSkill ?? locked.active_workflow_skill as WorkflowSkillId;
         const snapshot = existing ? existing.context_exclusion_snapshot :
           await freezeContextExclusions(tx, locked, workerHub.getExpectedToken(), selectedSkill, body.contextExclusion);
@@ -4053,12 +4277,36 @@ export function registerCodeRoutes(
         if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
           const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
           if (current.scopeKey !== parsedSnapshot.data.scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
-          const connection = captureCodeDispatchConnection(workerHub);
           if (!connection || connection.nodeId !== locked.worker_node_id || connection.contextProtocol !== 1 ||
               !connection.receiptStoreId) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
           reservationSettingsKey = current.settingsKey;
           initialDelivery = initialContextDelivery(body.clientMsgId, parsedSnapshot.data,
             { supported: true, scopeChanged: false });
+        }
+        const existingOwnership = readOwnershipFromInput(existing);
+        let ownership: DispatchOwnership;
+        if (existingOwnership.kind === 'owned') {
+          const check = await validateOwnedDispatchTx(tx, {
+            sessionId: id, ownership: existingOwnership.ownership, binding, connection,
+            requireConnection: Boolean(binding),
+          });
+          if (!check.ok) {
+            if (existing && ownedInputHandoffState(existing) === 'not_handed_off') {
+              await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+            }
+            return { ownershipCanceled: true as const };
+          }
+          ownership = existingOwnership.ownership;
+        } else if (existingOwnership.kind === 'malformed' || (existing && binding)) {
+          if (existing && ownedInputHandoffState(existing) === 'not_handed_off') {
+            await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+          }
+          return { ownershipCanceled: true as const };
+        } else {
+          const submitter = requireSubmitter(request.authUser);
+          ownership = await captureNewInputOwnershipTx(tx, {
+            sessionId: id, submitter, binding, connection, requireOnlineConnection: Boolean(binding),
+          });
         }
         const [preparing] = await tx.query<{ id: string }>(
           `SELECT id FROM code_messages WHERE code_session_id = $1 AND dispatch_transport_state = 'reserved'
@@ -4069,22 +4317,41 @@ export function registerCodeRoutes(
         const [row] = await tx.query<CodeMessageRow & Record<string, unknown> & { dispatch_reservation_id: string }>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
                     client_msg_id, dispatch_reservation_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at,
-                    context_exclusion_snapshot, context_delivery)
-           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW(), $8::jsonb, $9::jsonb)
+                    context_exclusion_snapshot, context_delivery,
+                    origin_data_epoch, origin_owner_id, origin_sid, origin_permission_generation, target_project_id,
+                    target_node_id, target_channel, target_install_id, target_revision, target_desktop_sid,
+                    target_login_generation)
+           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW(), $8::jsonb, $9::jsonb,
+                   $10::uuid, $11::uuid, $12::uuid, $13::text, $14::uuid, $15::uuid, $16::text, $17::uuid, $18::integer, $19::uuid, $20::bigint)
            ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
               SET dispatch_reservation_id = EXCLUDED.dispatch_reservation_id, dispatch_stop_epoch = EXCLUDED.dispatch_stop_epoch,
                   dispatch_transport_state = 'reserved', dispatch_changed_at = NOW(),
-                  context_delivery = COALESCE(code_messages.context_delivery, EXCLUDED.context_delivery)
+                  context_delivery = COALESCE(code_messages.context_delivery, EXCLUDED.context_delivery),
+                  origin_data_epoch = COALESCE(code_messages.origin_data_epoch, EXCLUDED.origin_data_epoch),
+                  origin_owner_id = COALESCE(code_messages.origin_owner_id, EXCLUDED.origin_owner_id),
+                  origin_sid = COALESCE(code_messages.origin_sid, EXCLUDED.origin_sid),
+                  origin_permission_generation = COALESCE(code_messages.origin_permission_generation, EXCLUDED.origin_permission_generation),
+                  target_project_id = COALESCE(code_messages.target_project_id, EXCLUDED.target_project_id),
+                  target_node_id = COALESCE(code_messages.target_node_id, EXCLUDED.target_node_id),
+                  target_channel = COALESCE(code_messages.target_channel, EXCLUDED.target_channel),
+                  target_install_id = COALESCE(code_messages.target_install_id, EXCLUDED.target_install_id),
+                  target_revision = COALESCE(code_messages.target_revision, EXCLUDED.target_revision),
+                  target_desktop_sid = COALESCE(code_messages.target_desktop_sid, EXCLUDED.target_desktop_sid),
+                  target_login_generation = COALESCE(code_messages.target_login_generation, EXCLUDED.target_login_generation)
             WHERE code_messages.dispatch_transport_state = 'unstarted' AND code_messages.dispatch_seq IS NULL
               AND code_messages.dispatch_close_reason IS NULL
            RETURNING *`,
           [id, selectedSkill, locked.workflow_mode ?? 'nbot', trimmed, JSON.stringify(attachments), body.clientMsgId, stopEpoch,
             snapshot == null ? null : JSON.stringify(snapshot),
-            initialDelivery ? JSON.stringify(initialDelivery) : null]
+            initialDelivery ? JSON.stringify(initialDelivery) : null, ...ownershipInsertValues(ownership)]
         );
         if (!row) throw directDispatchBusy(id);
         return { deduplicated: false as const, row, stopEpoch, reservationSettingsKey };
       }));
+
+      if ('ownershipCanceled' in txResult) {
+        throw dispatchOwnershipError('原提交身份或目标电脑登录已失效，旧请求已停止派发，请刷新后重新提交');
+      }
 
       const countRunning = async () => {
         const [count] = await dbContext.query<{ cnt: string | number }>(
@@ -4155,21 +4422,48 @@ export function registerCodeRoutes(
           contextExclusion: contextExclusion.success ? contextExclusion.data : null,
         });
         JSON.stringify(payload);
-        await withCodeSessionDispatch(dbContext, id, async () => {
-          const connection = captureCodeDispatchConnection(workerHub);
+        await withTargetSessionGates(dbContext, session.worker_node_id, id, async () => {
+          const connection = captureRouteConnection(workerHub, session.worker_node_id);
           if (!connection) throw directDispatchBusy(id);
           const published = await dbContext.withTransaction(async (tx) => {
+            const target = await lockTargetInstallBeforeSessionSlot(tx, id);
             const locked = await lockCodeDispatchSlot(tx, id);
-            if (!locked || codeStopEpoch(locked) !== stopEpoch || connection.nodeId !== locked.worker_node_id) {
+            if (!locked || codeStopEpoch(locked) !== stopEpoch || connection.nodeId !== locked.worker_node_id ||
+                locked.worker_node_id !== session.worker_node_id) {
               throw directDispatchBusy(id);
             }
-            await checkDirectDispatch(tx, locked, options.isRunDispatchReady?.() ?? true);
+            let isRunReady = options.isRunDispatchReady?.() ?? true;
+            if (target.binding) {
+              if (!isDesktopConnectionForBinding(connection, target.binding)) throw directDispatchBusy(id);
+              isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
+            }
+            await checkDirectDispatch(tx, locked, isRunReady);
             const input = await readCodeDispatchInput(tx, id, body.clientMsgId);
             if (input?.dispatch_reservation_id !== row.dispatch_reservation_id || input.dispatch_transport_state !== 'reserved') {
               throw directDispatchBusy(id);
             }
             if ((input.context_exclusion_snapshot == null) !== (row.context_exclusion_snapshot == null)) {
               throw directDispatchBusy(id);
+            }
+            const inputOwnership = readOwnershipFromInput(input);
+            if (inputOwnership.kind === 'owned') {
+              const check = await validateOwnedDispatchTx(tx, {
+                sessionId: id, ownership: inputOwnership.ownership, binding: target.binding, connection,
+                requireConnection: Boolean(target.binding),
+              });
+              if (!check.ok) {
+                if (ownedInputHandoffState(input) === 'not_handed_off') {
+                  await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+                }
+                return { ownershipCanceled: true as const };
+              }
+            } else if (inputOwnership.kind === 'malformed') {
+              throw directDispatchBusy(id);
+            } else if (target.binding) {
+              if (ownedInputHandoffState(input) === 'not_handed_off') {
+                await cancelUnsentDirectInputTx(tx, { sessionId: id, clientMsgId: body.clientMsgId });
+              }
+              return { ownershipCanceled: true as const };
             }
             const current = await loadCodeTurnSession(tx, id);
             if (!current || !sameCodeTurnSettings(prepared, current) ||
@@ -4183,10 +4477,14 @@ export function registerCodeRoutes(
             await tx.query('UPDATE code_sessions SET active_workflow_skill = $2 WHERE id = $1', [id, workflowSkill]);
             return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch), replaced: locked };
           });
+          if ('ownershipCanceled' in published) {
+            throw dispatchOwnershipError('原提交身份或目标电脑登录已失效，旧请求已停止派发，请刷新后重新提交');
+          }
           workerHub.clearCodeSessionBuffers(id);
           const sent = sendToCapturedWorker(workerHub, connection, { type: 'code.run_turn', payload: published.frame });
           if (!sent) {
             const attention = await dbContext.withTransaction(async (tx) => {
+              await lockTargetInstallBeforeSessionSlot(tx, id);
               await lockCodeDispatchSlot(tx, id);
               return markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false, published.replaced);
             });
@@ -4199,7 +4497,9 @@ export function registerCodeRoutes(
         });
       } catch (error) {
         // 提交结果未知时，只有仍持有原预占的输入可回退。
-        await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
+        await withTargetSessionGates(dbContext, session.worker_node_id, id, () =>
+          dbContext.withTransaction(async (tx) => {
+          await lockTargetInstallBeforeSessionSlot(tx, id);
           await lockCodeDispatchSlot(tx, id);
           await tx.query(
             `UPDATE code_messages SET dispatch_transport_state = 'unstarted', dispatch_reservation_id = NULL,

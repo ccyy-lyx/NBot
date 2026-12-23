@@ -5,6 +5,11 @@ import {
   CodeSendDispatcher,
   type CodeSendDispatcherDeps,
 } from '../src/services/codeSendDispatcher.js';
+import { computePermissionGeneration } from '../src/services/codeAttentionProtocol.js';
+import {
+  OWNERSHIP_INVALID_CANCEL_REASON,
+  OWNERSHIP_POSSIBLY_SENT_REASON,
+} from '../src/services/workerDeviceDispatch.js';
 
 interface Fixture {
   bundle: Awaited<ReturnType<typeof createApp>>;
@@ -872,6 +877,161 @@ describe('B2-5 Hub 队列自动派活', () => {
       } finally {
         await fixture.bundle.close();
       }
+    }
+  });
+});
+
+describe('S6 队列原归属与退出旧代', () => {
+  async function seedOwnedCli(fixture: Fixture, permission: { base: string; epoch: string }) {
+    const db = fixture.bundle.dbContext;
+    const ownerId = randomUUID();
+    const sid = randomUUID();
+    await db.query(
+      `INSERT INTO users (id, username, display_name, role, status, token_version)
+       VALUES ($1, $2, 'Owner', 'owner', 'active', 1)`,
+      [ownerId, `s6_${ownerId.slice(0, 8)}`]
+    );
+    await db.query(
+      `INSERT INTO user_sessions (id, user_id, device_type, device_label, refresh_hash, data_epoch)
+       VALUES ($1, $2, 'web', '', 's6-refresh', $3::uuid)`,
+      [sid, ownerId, permission.epoch]
+    );
+    return {
+      ownerId, sid, permissionGeneration: computePermissionGeneration(permission.base, 1),
+    };
+  }
+
+  async function readPermission(db: Fixture['bundle']['dbContext']) {
+    const [row] = await db.query<{ epoch: string; base: string }>(
+      `SELECT (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS epoch,
+              (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS base`
+    );
+    expect(row?.epoch).toBeTruthy();
+    expect(row?.base).toBeTruthy();
+    return row!;
+  }
+
+  function ownershipValues(
+    fixture: Fixture,
+    permission: { epoch: string },
+    submitter: { ownerId: string; sid: string; permissionGeneration: string }
+  ): unknown[] {
+    return [
+      permission.epoch, submitter.ownerId, submitter.sid, submitter.permissionGeneration,
+      fixture.projectId, fixture.nodeId, 'cli', null, null, null, null,
+    ];
+  }
+
+  const OWNERSHIP_COLUMNS = `origin_data_epoch, origin_owner_id, origin_sid, origin_permission_generation,
+    target_project_id, target_node_id, target_channel, target_install_id, target_revision,
+    target_desktop_sid, target_login_generation`;
+  const OWNERSHIP_CASTS = '$2::uuid, $3::uuid, $4::uuid, $5::text, $6::uuid, $7::uuid, $8::text, ' +
+    '$9::uuid, $10::integer, $11::uuid, $12::bigint';
+
+  it('有效原归属的 CLI 队列项照常领取并派发运行帧', async () => {
+    const fixture = await createFixture();
+    try {
+      const db = fixture.bundle.dbContext;
+      const permission = await readPermission(db);
+      const submitter = await seedOwnedCli(fixture, permission);
+      const values = ownershipValues(fixture, permission, submitter);
+      await db.query(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, ${OWNERSHIP_COLUMNS})
+         VALUES ($1, 'owned-cli-ok', '合法归属任务', 'auto', 1, ${OWNERSHIP_CASTS})`,
+        [fixture.sessionId, ...values]
+      );
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      expect(fixture.runCalls).toEqual(['owned-cli-ok']);
+      expect((await queueRow(fixture, 'owned-cli-ok')).status).toBe('sending');
+      const [owned] = await db.query<Record<string, unknown>>(
+        `SELECT origin_sid::text AS origin_sid, target_channel FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id = 'owned-cli-ok'`,
+        [fixture.sessionId]
+      );
+      expect(owned).toMatchObject({ origin_sid: submitter.sid, target_channel: 'cli' });
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('旧权限代使未交接队列项条件取消一次，保留正文原键且零运行帧', async () => {
+    const fixture = await createFixture();
+    try {
+      const db = fixture.bundle.dbContext;
+      const permission = await readPermission(db);
+      const submitter = await seedOwnedCli(fixture, permission);
+      const values = ownershipValues(fixture, permission, submitter);
+      await db.query(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, ${OWNERSHIP_COLUMNS})
+         VALUES ($1, 'owned-cli-old-perm', '旧权限代正文', 'auto', 1, ${OWNERSHIP_CASTS})`,
+        [fixture.sessionId, ...values]
+      );
+      await db.query('UPDATE code_attention_permission_state SET generation = generation + 1 WHERE singleton');
+      const outcome = await fixture.dispatcher.dispatchNext(fixture.sessionId);
+      expect(outcome).not.toBe('dispatched');
+      expect(fixture.runCalls).toEqual([]);
+      const row = await db.query<Record<string, unknown>>(
+        `SELECT status, error, content, client_msg_id, origin_permission_generation
+           FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = 'owned-cli-old-perm'`,
+        [fixture.sessionId]
+      );
+      expect(row[0]).toMatchObject({
+        status: 'canceled', error: OWNERSHIP_INVALID_CANCEL_REASON,
+        content: '旧权限代正文', client_msg_id: 'owned-cli-old-perm',
+        origin_permission_generation: submitter.permissionGeneration,
+      });
+      expect(fixture.broadcasts.some(({ type, payload }) =>
+        type === 'code.queue.updated' && payload.status === 'canceled')).toBe(true);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('可能已发的失效归属禁止重派，保留正文、原键与 dispatchSeq/call_pending 证据', async () => {
+    const fixture = await createFixture();
+    try {
+      const db = fixture.bundle.dbContext;
+      const permission = await readPermission(db);
+      const submitter = await seedOwnedCli(fixture, permission);
+      const values = ownershipValues(fixture, permission, submitter);
+      await db.query(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status,
+                attempts, lease_token, lease_version, lease_mode, lease_transport_state, last_attempt_at, ${OWNERSHIP_COLUMNS})
+         VALUES ($1, 'owned-cli-possible', '可能已发旧任务', 'auto', 1, 'sending', 1, 'lease-s6', 1, 'run',
+                'call_pending', NOW() - INTERVAL '600 seconds', ${OWNERSHIP_CASTS})`,
+        [fixture.sessionId, ...values]
+      );
+      await db.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
+                client_msg_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at, dispatch_seq, ${OWNERSHIP_COLUMNS})
+         VALUES ($1, 'owner', 'auto', 'nbot', '可能已发旧任务', '[]'::jsonb, 'owned-cli-possible', '0',
+                'call_pending', NOW() - INTERVAL '600 seconds', 1, ${OWNERSHIP_CASTS})`,
+        [fixture.sessionId, ...values]
+      );
+      await db.query('UPDATE code_attention_permission_state SET generation = generation + 1 WHERE singleton');
+      const result = await fixture.dispatcher.reconcileSweep(Date.now() + 120_000);
+      expect(result.canceled).toBe(1);
+      expect(fixture.runCalls).toEqual([]);
+      const [queue] = await db.query<Record<string, unknown>>(
+        `SELECT status, error, content, client_msg_id FROM code_send_queue
+          WHERE code_session_id = $1 AND client_msg_id = 'owned-cli-possible'`,
+        [fixture.sessionId]
+      );
+      expect(queue).toMatchObject({
+        status: 'canceled', error: OWNERSHIP_POSSIBLY_SENT_REASON,
+        content: '可能已发旧任务', client_msg_id: 'owned-cli-possible',
+      });
+      const [message] = await db.query<Record<string, unknown>>(
+        `SELECT dispatch_transport_state, dispatch_seq::text AS dispatch_seq, content, client_msg_id
+           FROM code_messages WHERE code_session_id = $1 AND client_msg_id = 'owned-cli-possible'`,
+        [fixture.sessionId]
+      );
+      expect(message).toMatchObject({
+        dispatch_transport_state: 'call_pending', dispatch_seq: '1',
+        content: '可能已发旧任务', client_msg_id: 'owned-cli-possible',
+      });
+    } finally {
+      await fixture.bundle.close();
     }
   });
 });

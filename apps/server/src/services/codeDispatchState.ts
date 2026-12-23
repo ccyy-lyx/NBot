@@ -44,6 +44,13 @@ export interface CodeDispatchConnection {
   /** 与当前 socket 同快照的安装标识、排除能力；旧 Worker 为 null。 */
   installId?: string | null;
   contextProtocol?: 1 | null;
+  /** S6：桌面设备连接的原安装、登录与版本快照；CLI 连接可缺省。 */
+  channel?: 'cli' | 'desktop';
+  connectionId?: string | null;
+  ownerId?: string | null;
+  sid?: string | null;
+  revision?: number | null;
+  loginGeneration?: string | null;
 }
 
 export interface CodeDispatchFrame {
@@ -75,6 +82,13 @@ export function sendToCapturedWorker(
       (current.installId ?? null) !== (connection.installId ?? null) ||
       current.receiptStoreId !== connection.receiptStoreId ||
       (current.contextProtocol ?? null) !== (connection.contextProtocol ?? null) ||
+      (connection.channel && (current.channel ?? null) !== connection.channel) ||
+      (connection.connectionId && (current.connectionId ?? null) !== connection.connectionId) ||
+      (connection.ownerId && (current.ownerId ?? null) !== connection.ownerId) ||
+      (connection.sid && (current.sid ?? null) !== connection.sid) ||
+      (connection.revision != null && current.revision !== connection.revision) ||
+      (connection.loginGeneration &&
+        (current.loginGeneration ?? null) !== connection.loginGeneration) ||
       (isRun && worker.isRunDispatchReady && !worker.isRunDispatchReady())) return false;
   worker.sendToWorker(frame.type, frame.payload);
   return true;
@@ -100,6 +114,7 @@ export function captureCodeDispatchConnection(worker: CodeDispatchTransport): Co
 
 export interface CodeDispatchSlot extends Record<string, unknown> {
   id: string;
+  project_id?: string;
   worker_node_id: string;
   status: string;
   archived_at: Date | string | null;
@@ -308,12 +323,29 @@ export interface CodeDispatchInput extends Record<string, unknown> {
   dispatch_changed_at: Date | string | null;
   context_exclusion_snapshot?: unknown;
   context_delivery?: unknown;
+  /** S6：原输入不可变归属（遗留行为空） */
+  origin_data_epoch?: string | null;
+  origin_owner_id?: string | null;
+  origin_sid?: string | null;
+  origin_permission_generation?: string | null;
+  target_project_id?: string | null;
+  target_node_id?: string | null;
+  target_channel?: string | null;
+  target_install_id?: string | null;
+  target_revision?: number | string | null;
+  target_desktop_sid?: string | null;
+  target_login_generation?: string | number | null;
 }
 
 export async function readCodeDispatchInput(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchInput | undefined> {
   const [input] = await tx.query<CodeDispatchInput>(
     `SELECT dispatch_seq, dispatch_stop_epoch, dispatch_reservation_id, dispatch_run_id, dispatch_transport_state,
-            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at, context_exclusion_snapshot, context_delivery
+            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at, context_exclusion_snapshot, context_delivery,
+            origin_data_epoch::text AS origin_data_epoch, origin_owner_id::text AS origin_owner_id,
+            origin_sid::text AS origin_sid, origin_permission_generation,
+            target_project_id::text AS target_project_id, target_node_id::text AS target_node_id, target_channel,
+            target_install_id::text AS target_install_id, target_revision,
+            target_desktop_sid::text AS target_desktop_sid, target_login_generation::text AS target_login_generation
        FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [sessionId, clientMsgId]
   );
   return input;

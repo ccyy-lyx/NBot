@@ -18,7 +18,8 @@ import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal,
   hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
-  recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
+  recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, withCodeNodeAuthorization,
+  withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
   type CodeDispatchConnection, type CodeDispatchFrame, type CodeDispatchInput, type CodeDispatchSlot,
 } from './codeDispatchState.js';
 import {
@@ -36,6 +37,22 @@ import {
   assertFrozenContextDispatch, blockedContextDelivery, contextExclusionIds, initialContextDelivery, loadContextScope,
   readContextDelivery, storedBlockedContextProof, unknownContextDelivery,
 } from './codeSessionContext.js';
+import {
+  OWNERSHIP_INVALID_CANCEL_REASON,
+  OWNERSHIP_POSSIBLY_SENT_REASON,
+  cancelPossiblySentQueueDispatchTx,
+  cancelUnsentDirectInputTx,
+  cancelUnsentQueueDispatchTx,
+  lockTargetInstallBeforeSessionSlot,
+  ownedInputHandoffState,
+  readOwnershipFromInput,
+  readOwnershipRow,
+  readDeviceBindingByNode,
+  sameOwnership,
+  validateOwnedDispatchTx,
+  type DispatchOwnership,
+  type OwnershipRowState,
+} from './workerDeviceDispatch.js';
 
 export type DispatchOutcome =
   | 'dispatched'
@@ -63,6 +80,18 @@ interface QueuedSendRow extends Record<string, unknown> {
   last_receipt_probe_at: Date | string | null;
   context_exclusion_snapshot?: unknown;
   context_delivery?: unknown;
+  /** S6：原输入不可变归属（遗留行为空） */
+  origin_data_epoch?: string | null;
+  origin_owner_id?: string | null;
+  origin_sid?: string | null;
+  origin_permission_generation?: string | null;
+  target_project_id?: string | null;
+  target_node_id?: string | null;
+  target_channel?: string | null;
+  target_install_id?: string | null;
+  target_revision?: number | string | null;
+  target_desktop_sid?: string | null;
+  target_login_generation?: string | number | null;
 }
 
 interface StaleSendingRow extends QueuedSendRow {
@@ -94,6 +123,10 @@ export interface CodeSendDispatcherDeps {
     getActiveNodeId(): string | null;
     getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
+    /** S6：按目标节点解析连接（CLI 单槽或该节点桌面设备活连接） */
+    captureCodeDispatchConnectionForNode?(nodeId: string): CodeDispatchConnection | null;
+    getDispatchableNodeIds?(): string[];
+    isRunDispatchReadyForNode?(nodeId: string): boolean;
     supportsContextProtocol?(): boolean;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
     sendToCapturedWorker?(connection: CodeDispatchConnection, frame: CodeDispatchFrame): boolean;
@@ -136,6 +169,12 @@ type DeliveryChange = { clientMsgId: string; scopeKey: string };
 type ClaimResult =
   | { outcome: 'empty' | 'busy' | 'offline' | 'blocked'; deliveryChange?: DeliveryChange }
   | {
+      outcome: 'ownership_canceled';
+      queueId: string;
+      clientMsgId: string;
+      reason: string;
+    }
+  | {
       outcome: 'claimed';
       session: CodeTurnSessionRow;
       item: QueuedSendRow;
@@ -145,9 +184,27 @@ type ClaimResult =
       deliveryChange?: DeliveryChange;
       originalReceiptStoreId: string | null;
       legacyReceiptInput: boolean;
+      ownership: DispatchOwnership | null;
+      connection: CodeDispatchConnection;
     };
 
 const QUEUE_CANCEL_NOTICE = '排队任务派发超时，已取消，请重发';
+
+/** 合并队列行与原消息行的原归属：损坏或两者不一致一律视为不可信，任一为空时沿用另一方。 */
+function combineQueueInputOwnership(
+  queueState: OwnershipRowState,
+  inputState: OwnershipRowState
+): { ok: true; ownership: DispatchOwnership | null } | { ok: false } {
+  if (queueState.kind === 'malformed' || inputState.kind === 'malformed') return { ok: false };
+  if (queueState.kind === 'owned' && inputState.kind === 'owned') {
+    return sameOwnership(queueState.ownership, inputState.ownership)
+      ? { ok: true, ownership: queueState.ownership }
+      : { ok: false };
+  }
+  if (queueState.kind === 'owned') return { ok: true, ownership: queueState.ownership };
+  if (inputState.kind === 'owned') return { ok: true, ownership: inputState.ownership };
+  return { ok: true, ownership: null };
+}
 
 /** S-B05：即时派发失败与租约超时共用的重试上限 */
 export const CODE_SEND_MAX_ATTEMPTS = 3;
@@ -278,7 +335,17 @@ export class CodeSendDispatcher {
 
   /** Hub 启动 / Worker 上线后补派所有空闲会话的队首 */
   async dispatchAllIdle(limit = 20): Promise<number> {
-    if (this.isPaused() || !this.isWorkerReady()) return 0;
+    if (this.isPaused()) return 0;
+    let nodeIds: string[];
+    if (this.workerHub.getDispatchableNodeIds) {
+      nodeIds = this.workerHub.getDispatchableNodeIds();
+      if (!nodeIds.length) return 0;
+    } else {
+      if (!this.isWorkerReady()) return 0;
+      const active = this.workerHub.getActiveNodeId();
+      nodeIds = active ? [active] : [];
+      if (!nodeIds.length) return 0;
+    }
     // E-M02：候选 SQL 内先排除真实活动待批/待答、恢复门禁、非当前安装的会话；
     // 仅由旧 pending 遗留的 waiting_approval 不再挡住后续可派发任务。
     const rows = await this.db.query<{ id: string }>(
@@ -286,7 +353,7 @@ export class CodeSendDispatcher {
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
         WHERE s.archived_at IS NULL
-          AND p.worker_node_id = $2
+          AND p.worker_node_id = ANY($2::uuid[])
           AND COALESCE(s.dispatch_stop_epoch, 0) = COALESCE(s.dispatch_stop_ack_epoch, 0)
           AND s.status NOT IN ('waiting_subagent', 'interrupted_offline')
           AND NOT EXISTS (
@@ -311,7 +378,7 @@ export class CodeSendDispatcher {
         LIMIT $1`,
       [
         Math.max(1, Math.min(100, Math.floor(limit))),
-        this.workerHub.getActiveNodeId(),
+        nodeIds,
       ]
     );
     let dispatched = 0;
@@ -333,7 +400,9 @@ export class CodeSendDispatcher {
     if (this.reconciling || this.isPaused()) return result;
     if (this.workerHub.isOnline() && this.canDispatch?.() === false) {
       this.retryWorkerReconcile?.();
-      return result;
+      const deviceNodes = (this.workerHub.getDispatchableNodeIds?.() ?? [])
+        .filter((id) => id !== this.workerHub.getActiveNodeId());
+      if (!deviceNodes.length) return result;
     }
     this.reconciling = true;
     const run = this.runReconcileSweep(nowMs).finally(() => {
@@ -359,7 +428,12 @@ export class CodeSendDispatcher {
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill,
                 attachments, position, attempts, run_id, last_attempt_at, lease_token,
                 lease_version, lease_transport_state, lease_mode, last_receipt_probe_at,
-                context_exclusion_snapshot, context_delivery
+                context_exclusion_snapshot, context_delivery,
+                origin_data_epoch::text AS origin_data_epoch, origin_owner_id::text AS origin_owner_id,
+                origin_sid::text AS origin_sid, origin_permission_generation,
+                target_project_id::text AS target_project_id, target_node_id::text AS target_node_id,
+                target_channel, target_install_id::text AS target_install_id, target_revision,
+                target_desktop_sid::text AS target_desktop_sid, target_login_generation::text AS target_login_generation
            FROM code_send_queue
           WHERE status = 'sending'
             AND last_attempt_at IS NOT NULL
@@ -488,16 +562,77 @@ export class CodeSendDispatcher {
       (this.canDispatch?.() ?? true);
   }
 
+  /** 读取会话所属项目节点；会话不存在时返回 null。 */
+  private async sessionNodeId(sessionId: string): Promise<string | null> {
+    const [row] = await this.db.query<{ node_id: string | null }>(
+      `SELECT p.worker_node_id::text AS node_id
+         FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1::uuid`,
+      [sessionId]
+    );
+    return row?.node_id ?? null;
+  }
+
+  /** 按目标节点捕获当前可派发连接：优先节点级解析，旧测试夹具回退全局单槽。 */
+  private captureConnectionForNode(nodeId: string): CodeDispatchConnection | null {
+    if (this.workerHub.captureCodeDispatchConnectionForNode) {
+      return this.workerHub.captureCodeDispatchConnectionForNode(nodeId);
+    }
+    const legacy = captureCodeDispatchConnection(this.workerHub);
+    return legacy && legacy.nodeId === nodeId ? legacy : null;
+  }
+
+  /** 节点级派发就绪：CLI 保持原全局资格门，桌面按该节点登记就绪连接判断。 */
+  private nodeDispatchReady(nodeId: string, connection: CodeDispatchConnection): boolean {
+    if (this.isPaused()) return false;
+    if (this.workerHub.captureCodeDispatchConnectionForNode) {
+      const resolved = this.workerHub.captureCodeDispatchConnectionForNode(nodeId);
+      if (!resolved || resolved.identity !== connection.identity) return false;
+      if (resolved.channel === 'cli') {
+        return this.workerHub.getActiveNodeId() === nodeId && this.isWorkerReady() &&
+          (this.workerHub.isRunDispatchReadyForNode?.(nodeId) ?? true);
+      }
+      return this.workerHub.isRunDispatchReadyForNode
+        ? this.workerHub.isRunDispatchReadyForNode(nodeId)
+        : true;
+    }
+    return this.isWorkerReady() && this.workerHub.getActiveNodeId() === nodeId;
+  }
+
+  /**
+   * 派发门顺序：桌面目标节点先节点授权门 G 再会话门 S；
+   * CLI 原通道保持既有仅 S 门行为（不阻塞既有入站/授权同步路径）。
+   */
+  private async withNodeAndSessionGates<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    const nodeId = await this.sessionNodeId(sessionId);
+    if (!nodeId) return withCodeSessionDispatch(this.db, sessionId, work);
+    const binding = await readDeviceBindingByNode(this.db, nodeId);
+    if (!binding) return withCodeSessionDispatch(this.db, sessionId, work);
+    return withCodeNodeAuthorization(this.db, nodeId, () => withCodeSessionDispatch(this.db, sessionId, work));
+  }
+
   private async dispatchOnce(sessionId: string): Promise<DispatchOutcome> {
-    if (!this.isWorkerReady()) return 'offline';
-    const claimed = await this.inSession(sessionId, (tx) => this.claimHead(tx, sessionId));
+    if (this.isPaused()) return 'offline';
+    const sessionNodeId = await this.sessionNodeId(sessionId);
+    if (!sessionNodeId) return 'empty';
+    const previewConnection = this.captureConnectionForNode(sessionNodeId);
+    if (!previewConnection || !this.nodeDispatchReady(sessionNodeId, previewConnection)) return 'offline';
+    const claimed = await this.withNodeAndSessionGates(sessionId, () =>
+      this.db.withTransaction((tx) => this.claimHead(tx, sessionId, sessionNodeId)));
+    if (claimed.outcome === 'ownership_canceled') {
+      this.broadcast({
+        id: claimed.queueId, code_session_id: sessionId, client_msg_id: claimed.clientMsgId,
+      }, 'canceled', claimed.reason);
+      this.onQueueChanged?.(sessionId);
+      return this.dispatchOnce(sessionId);
+    }
     if (claimed.outcome !== 'claimed') {
       if (claimed.deliveryChange) this.broadcastDeliveryChange(sessionId, claimed.deliveryChange);
       return claimed.outcome;
     }
     if (claimed.deliveryChange) this.broadcastDeliveryChange(sessionId, claimed.deliveryChange);
 
-    const { item, session, stopEpoch, mode, settingsKey, originalReceiptStoreId, legacyReceiptInput } = claimed;
+    const { item, session, stopEpoch, mode, settingsKey, originalReceiptStoreId, legacyReceiptInput, ownership } = claimed;
     const contextExclusion = ContextExclusionSnapshotSchema.safeParse(item.context_exclusion_snapshot);
     let published = false;
     try {
@@ -511,10 +646,11 @@ export class CodeSendDispatcher {
       });
       // 预先验证可编码性。发帧阶段只携带这些值和已知的字符串身份。
       JSON.stringify(payload);
-      const outcome = await withCodeSessionDispatch(this.db, sessionId, async () => {
-        const connection = captureCodeDispatchConnection(this.workerHub);
-        if (!connection || !this.isWorkerReady()) return 'offline';
+      const outcome = await this.withNodeAndSessionGates(sessionId, async () => {
+        const connection = this.captureConnectionForNode(sessionNodeId);
+        if (!connection || connection.nodeId !== sessionNodeId || !this.nodeDispatchReady(sessionNodeId, connection)) return 'offline';
         const result = await this.db.withTransaction(async (tx) => {
+          const target = await lockTargetInstallBeforeSessionSlot(tx, sessionId);
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           const current = await this.lockLease(tx, item);
           if (!slot || !current) return 'empty';
@@ -524,6 +660,31 @@ export class CodeSendDispatcher {
           if (delivered) return { delivered };
           if (codeStopEpoch(slot) !== stopEpoch || connection.nodeId !== slot.worker_node_id ||
               await this.blocked(tx, slot) || this.classifyClaimMode(input, current, slot, true) !== mode) return 'blocked';
+          // S6：最终发布事务内核验原归属、目标安装/登录代与当前连接，失效绝不发帧。
+          const inputOwnership = readOwnershipFromInput(input);
+          let ownershipValid = true;
+          if (ownership === null) {
+            ownershipValid = inputOwnership.kind === 'none' && target.binding === null;
+          } else if (inputOwnership.kind !== 'owned' || !sameOwnership(inputOwnership.ownership, ownership)) {
+            ownershipValid = false;
+          } else {
+            const check = await validateOwnedDispatchTx(tx, {
+              sessionId, ownership, binding: target.binding, connection, requireConnection: true,
+            });
+            ownershipValid = check.ok;
+          }
+          if (!ownershipValid) {
+            const reason = ownedInputHandoffState(input, current) === 'not_handed_off' &&
+              await cancelUnsentQueueDispatchTx(tx, { queueId: item.id, sessionId, clientMsgId: item.client_msg_id })
+              ? OWNERSHIP_INVALID_CANCEL_REASON : OWNERSHIP_POSSIBLY_SENT_REASON;
+            if (reason === OWNERSHIP_POSSIBLY_SENT_REASON) {
+              await cancelPossiblySentQueueDispatchTx(tx, {
+                queueId: item.id, sessionId, clientMsgId: item.client_msg_id, reason,
+              });
+            }
+            await this.writeCancelNotice(tx, current, reason);
+            return { ownershipCanceled: reason };
+          }
           const authoritativeSnapshot = input.context_exclusion_snapshot ?? current.context_exclusion_snapshot;
           const parsedAuthoritative = authoritativeSnapshot == null
             ? null : ContextExclusionSnapshotSchema.safeParse(authoritativeSnapshot);
@@ -584,11 +745,18 @@ export class CodeSendDispatcher {
           );
           return { seq, firstCall };
         });
+        if (result && typeof result === 'object' && 'ownershipCanceled' in result) {
+          const reason = typeof result.ownershipCanceled === 'string'
+            ? result.ownershipCanceled : OWNERSHIP_INVALID_CANCEL_REASON;
+          this.broadcast(item, 'canceled', reason);
+          this.onQueueChanged?.(sessionId);
+          return 'ownership_canceled';
+        }
         if (typeof result === 'string' || 'delivered' in result) return result;
         published = true;
         // 发帧前通过捕获时的同一 socket 做同步终检；运行门失败只返还尚未调用的租约。
         if (mode === 'run' && result.seq !== null) {
-          const sent = this.isWorkerReady() && sendToCapturedWorker(this.workerHub, connection, {
+          const sent = this.nodeDispatchReady(sessionNodeId, connection) && sendToCapturedWorker(this.workerHub, connection, {
             type: 'code.run_turn', payload: codeRunFrame(payload, connection, result.seq, stopEpoch),
           });
           if (!sent) {
@@ -624,6 +792,7 @@ export class CodeSendDispatcher {
           return 'refunded';
         }
         await this.db.withTransaction(async (tx) => {
+          await lockTargetInstallBeforeSessionSlot(tx, sessionId);
           await lockCodeDispatchSlot(tx, sessionId);
           if (!await this.lockLease(tx, item)) return;
           await tx.query("UPDATE code_send_queue SET lease_transport_state = 'invoked' WHERE id = $1", [item.id]);
@@ -631,6 +800,7 @@ export class CodeSendDispatcher {
         }).catch((error: unknown) => this.logger.warn({ sessionId, err: error }, '队列发帧已调用，等待送达确认'));
         return 'dispatched';
       });
+      if (outcome === 'ownership_canceled') return this.dispatchOnce(sessionId);
       if (typeof outcome === 'object') {
         this.broadcast({ ...item, run_id: outcome.delivered }, 'sent', null);
         return this.dispatchOnce(sessionId);
@@ -746,11 +916,15 @@ export class CodeSendDispatcher {
     return changed && snapshot ? { clientMsgId: head.client_msg_id, scopeKey: snapshot.scopeKey } : undefined;
   }
 
-  private async claimHead(tx: DbTx, sessionId: string): Promise<ClaimResult> {
+  private async claimHead(tx: DbTx, sessionId: string, sessionNodeId?: string): Promise<ClaimResult> {
+    // 安装锁先于会话行锁；S6 设备目标与 CLI 原通道共用同一领取路径。
+    const target = await lockTargetInstallBeforeSessionSlot(tx, sessionId);
     const slot = await lockCodeDispatchSlot(tx, sessionId);
     if (!slot) return { outcome: 'empty' };
-    const connection = captureCodeDispatchConnection(this.workerHub);
-    if (!connection || slot.worker_node_id !== connection.nodeId) return { outcome: 'offline' };
+    const connection = this.captureConnectionForNode(slot.worker_node_id);
+    if (!connection || slot.worker_node_id !== connection.nodeId ||
+        (sessionNodeId && slot.worker_node_id !== sessionNodeId)) return { outcome: 'offline' };
+    if (!this.nodeDispatchReady(slot.worker_node_id, connection)) return { outcome: 'offline' };
     if (await this.blocked(tx, slot)) return { outcome: 'blocked' };
     const [head] = await tx.query<QueuedSendRow>(
       `SELECT * FROM code_send_queue WHERE code_session_id = $1 AND status = 'queued'
@@ -759,6 +933,35 @@ export class CodeSendDispatcher {
     );
     if (!head) return { outcome: 'empty' };
     const input = await readCodeDispatchInput(tx, sessionId, head.client_msg_id);
+    const ownershipShape = combineQueueInputOwnership(
+      readOwnershipRow(head as unknown as Record<string, unknown>),
+      readOwnershipFromInput(input)
+    );
+    let effectiveOwnership: DispatchOwnership | null = null;
+    let ownershipValid = ownershipShape.ok;
+    if (ownershipShape.ok) {
+      effectiveOwnership = ownershipShape.ownership;
+      if (effectiveOwnership === null) {
+        ownershipValid = target.binding === null;
+      } else {
+        const check = await validateOwnedDispatchTx(tx, {
+          sessionId, ownership: effectiveOwnership, binding: target.binding, connection, requireConnection: true,
+        });
+        ownershipValid = check.ok;
+      }
+    }
+    if (!ownershipValid) {
+      const reason = ownedInputHandoffState(input, head) === 'not_handed_off' &&
+        await cancelUnsentQueueDispatchTx(tx, { queueId: head.id, sessionId, clientMsgId: head.client_msg_id })
+        ? OWNERSHIP_INVALID_CANCEL_REASON : OWNERSHIP_POSSIBLY_SENT_REASON;
+      if (reason === OWNERSHIP_POSSIBLY_SENT_REASON) {
+        await cancelPossiblySentQueueDispatchTx(tx, {
+          queueId: head.id, sessionId, clientMsgId: head.client_msg_id, reason,
+        });
+      }
+      await this.writeCancelNotice(tx, head, reason);
+      return { outcome: 'ownership_canceled', queueId: head.id, clientMsgId: head.client_msg_id, reason };
+    }
     const snapshot = input?.context_exclusion_snapshot ?? head.context_exclusion_snapshot;
     const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
     if (parsedSnapshot && !parsedSnapshot.success) {
@@ -841,12 +1044,35 @@ export class CodeSendDispatcher {
     const messageDelivery = mode === 'run'
       ? initialContextDelivery(head.client_msg_id, frozenSnapshot, { supported: true, scopeChanged: false })
       : unknownContextDelivery(head.client_msg_id, frozenSnapshot);
+    const ownershipValues = effectiveOwnership
+      ? [
+          effectiveOwnership.originDataEpoch, effectiveOwnership.originOwnerId, effectiveOwnership.originSid,
+          effectiveOwnership.originPermissionGeneration, effectiveOwnership.targetProjectId,
+          effectiveOwnership.targetNodeId, effectiveOwnership.targetChannel, effectiveOwnership.targetInstallId,
+          effectiveOwnership.targetRevision, effectiveOwnership.targetDesktopSid, effectiveOwnership.targetLoginGeneration,
+        ]
+      : [null, null, null, null, null, null, null, null, null, null, null];
     await tx.query(
       `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
-                                 client_msg_id, dispatch_transport_state, dispatch_changed_at, context_exclusion_snapshot, context_delivery)
-       VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, $7, NOW(), $8::jsonb, $9::jsonb)
+                                 client_msg_id, dispatch_transport_state, dispatch_changed_at, context_exclusion_snapshot, context_delivery,
+                                 origin_data_epoch, origin_owner_id, origin_sid, origin_permission_generation, target_project_id,
+                                 target_node_id, target_channel, target_install_id, target_revision, target_desktop_sid,
+                                 target_login_generation)
+       VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, $7, NOW(), $8::jsonb, $9::jsonb,
+               $10::uuid, $11::uuid, $12::uuid, $13::text, $14::uuid, $15::uuid, $16::text, $17::uuid, $18::integer, $19::uuid, $20::bigint)
        ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
-         SET context_exclusion_snapshot = COALESCE(code_messages.context_exclusion_snapshot, EXCLUDED.context_exclusion_snapshot),
+         SET origin_data_epoch = COALESCE(code_messages.origin_data_epoch, EXCLUDED.origin_data_epoch),
+             origin_owner_id = COALESCE(code_messages.origin_owner_id, EXCLUDED.origin_owner_id),
+             origin_sid = COALESCE(code_messages.origin_sid, EXCLUDED.origin_sid),
+             origin_permission_generation = COALESCE(code_messages.origin_permission_generation, EXCLUDED.origin_permission_generation),
+             target_project_id = COALESCE(code_messages.target_project_id, EXCLUDED.target_project_id),
+             target_node_id = COALESCE(code_messages.target_node_id, EXCLUDED.target_node_id),
+             target_channel = COALESCE(code_messages.target_channel, EXCLUDED.target_channel),
+             target_install_id = COALESCE(code_messages.target_install_id, EXCLUDED.target_install_id),
+             target_revision = COALESCE(code_messages.target_revision, EXCLUDED.target_revision),
+             target_desktop_sid = COALESCE(code_messages.target_desktop_sid, EXCLUDED.target_desktop_sid),
+             target_login_generation = COALESCE(code_messages.target_login_generation, EXCLUDED.target_login_generation),
+             context_exclusion_snapshot = COALESCE(code_messages.context_exclusion_snapshot, EXCLUDED.context_exclusion_snapshot),
              context_delivery = CASE
                WHEN code_messages.context_delivery IS NULL THEN EXCLUDED.context_delivery
                WHEN code_messages.context_delivery->>'state' IN ('delivered','cancelled')
@@ -857,7 +1083,7 @@ export class CodeSendDispatcher {
       [sessionId, head.workflow_skill, session.workflow_mode ?? 'nbot', head.content,
         JSON.stringify(head.attachments ?? []), head.client_msg_id, mode === 'run' ? 'unstarted' : null,
         snapshot == null ? null : JSON.stringify(snapshot),
-        messageDelivery ? JSON.stringify(messageDelivery) : null]
+        messageDelivery ? JSON.stringify(messageDelivery) : null, ...ownershipValues]
     );
     const [item] = await tx.query<QueuedSendRow>(
       `UPDATE code_send_queue SET status = 'sending', attempts = attempts + 1,
@@ -869,7 +1095,8 @@ export class CodeSendDispatcher {
     return { outcome: 'claimed', session, item: { ...item, context_exclusion_snapshot: snapshot }, stopEpoch, mode, settingsKey,
       ...(deliveryChange ? { deliveryChange } : {}),
       originalReceiptStoreId: input?.dispatch_receipt_store_id?.toLowerCase() ?? null,
-      legacyReceiptInput: !input || input.dispatch_transport_state == null };
+      legacyReceiptInput: !input || input.dispatch_transport_state == null,
+      ownership: effectiveOwnership, connection };
   }
 
   private async lockLease(tx: DbTx, item: QueuedSendRow): Promise<QueuedSendRow | undefined> {
@@ -882,12 +1109,13 @@ export class CodeSendDispatcher {
   }
 
   private async refund(item: QueuedSendRow, reason: string): Promise<void> {
-    const changed = await withCodeSessionDispatch(this.db, item.code_session_id, () => this.refundLocked(item, reason));
+    const changed = await this.withNodeAndSessionGates(item.code_session_id, () => this.refundLocked(item, reason));
     if (changed) this.broadcast(item, 'queued', reason);
   }
 
   private async refundLocked(item: QueuedSendRow, reason: string, seq?: string | null, stopEpoch?: string): Promise<boolean> {
     return this.db.withTransaction(async (tx) => {
+      await lockTargetInstallBeforeSessionSlot(tx, item.code_session_id);
       await lockCodeDispatchSlot(tx, item.code_session_id);
       const current = await this.lockLease(tx, item);
       if (!current || (current.lease_transport_state !== 'reserved' &&
@@ -934,8 +1162,9 @@ export class CodeSendDispatcher {
   }
 
   private async reconcileSendingItem(item: StaleSendingRow, cutoff: Date) {
-    return withCodeSessionDispatch(this.db, item.code_session_id, async () => {
+    return this.withNodeAndSessionGates(item.code_session_id, async () => {
       const batched = await this.db.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
+        const target = await lockTargetInstallBeforeSessionSlot(tx, item.code_session_id);
         const slot = await lockCodeDispatchSlot(tx, item.code_session_id);
         const current = await this.lockLease(tx, item);
         if (!slot || !current) return null;
@@ -944,6 +1173,40 @@ export class CodeSendDispatcher {
         const input = await readCodeDispatchInput(tx, item.code_session_id, item.client_msg_id);
         const runId = await this.findDelivery(tx, item, input, slot);
         if (runId) return { status: 'sent' as const, runId };
+        const connection = this.captureConnectionForNode(slot.worker_node_id);
+        const ownershipShape = combineQueueInputOwnership(
+          readOwnershipRow(current as unknown as Record<string, unknown>),
+          readOwnershipFromInput(input)
+        );
+        let ownershipValid = ownershipShape.ok;
+        if (ownershipShape.ok) {
+          if (ownershipShape.ownership === null) {
+            ownershipValid = target.binding === null;
+          } else {
+            const check = await validateOwnedDispatchTx(tx, {
+              sessionId: item.code_session_id,
+              ownership: ownershipShape.ownership,
+              binding: target.binding,
+              connection,
+              requireConnection: false,
+            });
+            ownershipValid = check.ok;
+          }
+        }
+        if (!ownershipValid) {
+          const notHanded = ownedInputHandoffState(input, current) === 'not_handed_off';
+          const reason = notHanded && await cancelUnsentQueueDispatchTx(tx, {
+            queueId: item.id, sessionId: item.code_session_id, clientMsgId: item.client_msg_id,
+          }) ? OWNERSHIP_INVALID_CANCEL_REASON : OWNERSHIP_POSSIBLY_SENT_REASON;
+          if (reason === OWNERSHIP_POSSIBLY_SENT_REASON) {
+            const quarantined = await cancelPossiblySentQueueDispatchTx(tx, {
+              queueId: item.id, sessionId: item.code_session_id, clientMsgId: item.client_msg_id, reason,
+            });
+            if (!quarantined) return null;
+          }
+          await this.writeCancelNotice(tx, current, reason);
+          return { status: 'canceled' as const, reason, stop: null, deliveryChange: null };
+        }
         const uncalled = current.lease_transport_state === 'reserved';
         const legacy = current.lease_transport_state === null;
         if ((!uncalled && current.lease_mode === 'receipt') || legacy ||
@@ -1008,13 +1271,32 @@ export class CodeSendDispatcher {
     );
     for (const item of pending) {
       const sessionId = item.code_session_id;
-      await withCodeSessionDispatch(this.db, sessionId, async () => {
-        const connection = captureCodeDispatchConnection(this.workerHub);
+      await this.withNodeAndSessionGates(sessionId, async () => {
         const query = await this.db.withTransaction(async (tx) => {
+          const target = await lockTargetInstallBeforeSessionSlot(tx, sessionId);
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           const input = await readCodeDispatchInput(tx, sessionId, item.client_msg_id);
           if (!slot || !input || codeStopPending(slot) || input.dispatch_close_reason || !input.dispatch_changed_at ||
               new Date(input.dispatch_changed_at) >= cutoff) return null;
+          const connection = this.captureConnectionForNode(slot.worker_node_id);
+          const ownership = readOwnershipFromInput(input);
+          let ownershipValid = ownership.kind !== 'malformed';
+          if (ownership.kind === 'owned') {
+            const check = await validateOwnedDispatchTx(tx, {
+              sessionId, ownership: ownership.ownership, binding: target.binding, connection, requireConnection: false,
+            });
+            ownershipValid = check.ok;
+          } else if (ownership.kind === 'none') {
+            ownershipValid = target.binding === null;
+          }
+          if (!ownershipValid) {
+            // 原归属失效：从未交接过（仍 reserved 且无序号）才条件取消一次；可能已发保持原样等待补证。
+            if (input.dispatch_transport_state === 'reserved' && input.dispatch_seq === null &&
+                ownedInputHandoffState(input) === 'not_handed_off') {
+              await cancelUnsentDirectInputTx(tx, { sessionId, clientMsgId: item.client_msg_id });
+            }
+            return null;
+          }
           if (input.dispatch_transport_state === 'reserved' && input.dispatch_seq === null) {
             await tx.query(`UPDATE code_messages SET dispatch_transport_state = 'unstarted', dispatch_reservation_id = NULL,
               dispatch_changed_at = NOW() WHERE code_session_id = $1 AND client_msg_id = $2`, [sessionId, item.client_msg_id]);
@@ -1058,15 +1340,18 @@ export class CodeSendDispatcher {
             return { interrupted: true, attention: batched.change, deliveryChange } as const;
           }
           if (connection?.receiptStoreId && connection.nodeId === slot.worker_node_id &&
-              connection.receiptStoreId === input.dispatch_receipt_store_id) return { seq: String(input.dispatch_seq) };
+              connection.receiptStoreId === input.dispatch_receipt_store_id) {
+            return { seq: String(input.dispatch_seq), connection };
+          }
           return null;
         });
-        if (query && 'seq' in query && connection) {
+        if (query && 'seq' in query && query.connection) {
           try {
-            sendToCapturedWorker(this.workerHub, connection, {
+            sendToCapturedWorker(this.workerHub, query.connection, {
               type: 'code.queue_receipt_probe',
               payload: {
-                sessionId, clientMsgId: item.client_msg_id, receiptStoreId: connection.receiptStoreId, dispatchSeq: query.seq,
+                sessionId, clientMsgId: item.client_msg_id, receiptStoreId: query.connection.receiptStoreId,
+                dispatchSeq: query.seq,
               },
             });
           } catch (error) {

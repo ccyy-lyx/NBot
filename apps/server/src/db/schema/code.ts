@@ -464,6 +464,18 @@ export const codeMessages = pgTable('code_messages', {
   dispatchReceiptStoreId: uuid('dispatch_receipt_store_id'),
   dispatchChangedAt: timestamp('dispatch_changed_at', { withTimezone: true }),
   dispatchCloseReason: varchar('dispatch_close_reason', { length: 16 }),
+  /** S6：原输入不可变归属（随预占/领取原子写入，之后不被重试、扫描或新连接改写） */
+  originDataEpoch: uuid('origin_data_epoch'),
+  originOwnerId: uuid('origin_owner_id'),
+  originSid: uuid('origin_sid'),
+  originPermissionGeneration: text('origin_permission_generation'),
+  targetProjectId: uuid('target_project_id'),
+  targetNodeId: uuid('target_node_id'),
+  targetChannel: varchar('target_channel', { length: 16 }),
+  targetInstallId: uuid('target_install_id'),
+  targetRevision: integer('target_revision'),
+  targetDesktopSid: uuid('target_desktop_sid'),
+  targetLoginGeneration: bigint('target_login_generation', { mode: 'number' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   uniqueIndex('uq_code_message_dispatch_generation').on(table.codeSessionId, table.dispatchSeq)
@@ -658,6 +670,18 @@ export const codeSendQueue = pgTable('code_send_queue', {
   leaseTransportState: varchar('lease_transport_state', { length: 16 }),
   leaseMode: varchar('lease_mode', { length: 16 }),
   lastReceiptProbeAt: timestamp('last_receipt_probe_at', { withTimezone: true }),
+  /** S6：原输入不可变归属（与直发预占共用同一快照；遗留行为空） */
+  originDataEpoch: uuid('origin_data_epoch'),
+  originOwnerId: uuid('origin_owner_id'),
+  originSid: uuid('origin_sid'),
+  originPermissionGeneration: text('origin_permission_generation'),
+  targetProjectId: uuid('target_project_id'),
+  targetNodeId: uuid('target_node_id'),
+  targetChannel: varchar('target_channel', { length: 16 }),
+  targetInstallId: uuid('target_install_id'),
+  targetRevision: integer('target_revision'),
+  targetDesktopSid: uuid('target_desktop_sid'),
+  targetLoginGeneration: bigint('target_login_generation', { mode: 'number' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
@@ -812,4 +836,24 @@ export const workerDeviceChallenges = pgTable('worker_device_challenges', {
     table.purpose,
     table.createdAt
   ),
+]);
+
+/** 安装登录代（0058/S6）：同 sid 续期与普通重连沿用当前代；新登录合规则退休旧代并登记新代，退休代不可重新登记。 */
+export const workerDeviceLoginGenerations = pgTable('worker_device_login_generations', {
+  installId: uuid('install_id')
+    .notNull()
+    .references(() => workerDeviceBindings.installId, { onDelete: 'cascade' }),
+  generation: bigint('generation', { mode: 'number' }).notNull(),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sid: uuid('sid').notNull(),
+  dataEpoch: uuid('data_epoch').notNull(),
+  permissionGeneration: text('permission_generation').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  retiredAt: timestamp('retired_at', { withTimezone: true }),
+  retiredReason: text('retired_reason'),
+}, (table) => [
+  primaryKey({ columns: [table.installId, table.generation] }),
+  unique('worker_device_login_generations_install_sid_key').on(table.installId, table.sid),
+  uniqueIndex('uq_worker_device_login_generations_active').on(table.installId)
+    .where(sql`${table.retiredAt} IS NULL`),
 ]);

@@ -10,6 +10,8 @@ import { createWorktree } from '../../../packages/worker/src/runtime/worktreeMan
 import { createApp } from '../src/app.js';
 import type { DbContext, DbTx } from '../src/db/index.js';
 import { CodeSendDispatcher, type ReconcileResult } from '../src/services/codeSendDispatcher.js';
+import { computePermissionGeneration } from '../src/services/codeAttentionProtocol.js';
+import { OWNERSHIP_INVALID_CANCEL_REASON } from '../src/services/workerDeviceDispatch.js';
 import { listProjectRevocations, recordProjectRevocation } from '../src/services/codeProjectRevocations.js';
 import { createSessionWorktree } from '../src/services/codeWorktree.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
@@ -2194,6 +2196,69 @@ describe('R8 批 C e1032 成套升级、目录解耦、游标轮转与快照关�
       expect(h.workerHub.getActiveAuthorizedDirs()).toContain(testHome);
     } finally {
       releaseRemove.resolve();
+      await h.close();
+    }
+  });
+});
+
+describe('S6 CLI 原通道冻结提交身份与旧权限代', () => {
+  it('直发冻结服务端提交身份/CLI 目标节点；旧权限代取消排队项保留正文原键且零新运行帧', async () => {
+    const h = await fixture();
+    try {
+      const sessionId = await h.session();
+      const direct = await h.post(`sessions/${sessionId}/messages`, {
+        content: 'CLI冻结直发', clientMsgId: 's6-cli-direct-1',
+      });
+      expect(direct.statusCode).toBe(201);
+      await vi.waitFor(() => expect(h.frames.filter((f) =>
+        f.type === 'code.run_turn' && f.payload?.clientMsgId === 's6-cli-direct-1')).toHaveLength(1));
+      const me = await h.bundle.app.inject({ method: 'GET', url: '/api/v1/auth/me', headers: h.headers });
+      const ownerSid = me.json().data.sid as string;
+      const [permission] = await h.db.query<{ epoch: string; base: string }>(
+        `SELECT (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS epoch,
+                (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS base`
+      );
+      const [owned] = await h.db.query<Record<string, unknown>>(
+        `SELECT origin_data_epoch::text AS origin_data_epoch, origin_owner_id::text AS origin_owner_id,
+                origin_sid::text AS origin_sid, origin_permission_generation, target_project_id::text AS target_project_id,
+                target_node_id::text AS target_node_id, target_channel, target_install_id::text AS target_install_id,
+                target_revision, target_desktop_sid::text AS target_desktop_sid, target_login_generation::text AS target_login_generation
+           FROM code_messages WHERE code_session_id = $1 AND client_msg_id = 's6-cli-direct-1'`, [sessionId]
+      );
+      expect(owned).toMatchObject({
+        origin_data_epoch: permission!.epoch,
+        origin_sid: ownerSid,
+        origin_permission_generation: computePermissionGeneration(permission!.base, 1),
+        target_project_id: h.projectId,
+        target_node_id: h.nodeId,
+        target_channel: 'cli',
+        target_install_id: null,
+        target_revision: null,
+        target_desktop_sid: null,
+        target_login_generation: null,
+      });
+      expect(owned!.origin_owner_id).toBeTruthy();
+      // 活动轮占用时第二条排队冻结当前权限代；推进权限代后领取必须拒绝并保留正文/原键
+      const queued = await h.post(`sessions/${sessionId}/send-queue`, {
+        content: 'CLI旧权限排队正文', clientMsgId: 's6-cli-old-perm',
+      });
+      expect(queued.statusCode).toBe(201);
+      await h.db.query('UPDATE code_attention_permission_state SET generation = generation + 1 WHERE singleton');
+      await h.bundle.codeSendDispatcher.dispatchNext(sessionId);
+      await vi.waitFor(async () => {
+        const [row] = await h.db.query<Record<string, unknown>>(
+          `SELECT status, error, content, client_msg_id, origin_permission_generation
+             FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = 's6-cli-old-perm'`, [sessionId]
+        );
+        expect(row?.status).toBe('canceled');
+        expect(row?.error).toBe(OWNERSHIP_INVALID_CANCEL_REASON);
+        expect(row?.content).toBe('CLI旧权限排队正文');
+        expect(row?.client_msg_id).toBe('s6-cli-old-perm');
+        expect(row?.origin_permission_generation).toBe(computePermissionGeneration(permission!.base, 1));
+      });
+      expect(h.frames.filter((f) => f.type === 'code.run_turn' &&
+        f.payload?.clientMsgId === 's6-cli-old-perm')).toHaveLength(0);
+    } finally {
       await h.close();
     }
   });
