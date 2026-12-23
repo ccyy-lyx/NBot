@@ -108,8 +108,8 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 模块 | 仓库 | 起始提交 | 起始工作区 | 开始时间 | 结束时间 | 审查索引与轮次 | 结论与指纹 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | `desktop-bundled-worker`（`feat/desktop-bundled-worker`，clean） | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
-| M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | `desktop-bundled-worker`（`feat/desktop-bundled-worker`，clean） | 2026-12-22T15:03-08:00 | 2026-12-23T02:44-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（待第 1 轮审查，代码终点 `fb2f7e94`） | 待 M2 双轴 `standard` 独立审查回填 |
+| M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | 干净 | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
+| M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T02:44-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（待第 1 轮审查，代码终点 `fb2f7e94`） | 待 M2 双轴 `standard` 独立审查回填 |
 
 ### 2.4 质量和耗时记录
 
