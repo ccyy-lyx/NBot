@@ -18,7 +18,9 @@ import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   WORKER_DEVICE_ERROR_CODES,
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
   WORKER_DEVICE_TICKET_HEADER,
+  WORKER_PERMIT_FRAMES,
   WorkerDeviceChallengeGrantSchema,
   WorkerDeviceIssueRespSchema,
   WorkerDeviceRegisteredSchema,
@@ -197,13 +199,56 @@ async function createDispatchFixture(): Promise<DispatchFixture> {
       const closed = new Promise<{ code: number; reason: string }>((resolve) => { resolveClosed = resolve; });
       ws.on('message', (raw) => {
         try {
-          const parsed = JSON.parse(String(raw)) as { type?: string; payload?: Record<string, unknown> };
+          const parsed = JSON.parse(String(raw)) as {
+            type?: string;
+            payload?: Record<string, unknown>;
+            method?: string;
+            reqId?: string;
+            params?: Record<string, unknown>;
+          };
           frames.push(parsed);
+          // 设备票连接声明执行许可后完成真实挑战/授予/确认，才进入可派发状态。
+          if (parsed.type === WORKER_PERMIT_FRAMES.challenge && parsed.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.request,
+              payload: {
+                connectionId: parsed.payload.connectionId,
+                sequence: parsed.payload.sequence,
+                challengeId: parsed.payload.challengeId,
+              },
+            }));
+          } else if (parsed.type === WORKER_PERMIT_FRAMES.granted && parsed.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.confirm,
+              payload: {
+                connectionId: parsed.payload.connectionId,
+                sequence: parsed.payload.sequence,
+                challengeId: parsed.payload.challengeId,
+              },
+            }));
+          }
           if (parsed.type === 'worker.registered' && parsed.payload) {
             const pending = pendingAuthPayloads.get(ws);
             if (pending) {
               // 注册确认发出后，连接元数据 ready 置真，与 Hub 实际发送顺序一致。
             }
+          }
+          // 目录授予 RPC 是真实 Worker 必答项：自动确认以便重连/换登录时许可对账可继续。
+          if (
+            parsed.type === 'rpc.request' &&
+            parsed.method === 'projects.add_dir' &&
+            typeof (parsed as { reqId?: string }).reqId === 'string' &&
+            ws.readyState === WebSocket.OPEN
+          ) {
+            const reqId = (parsed as { reqId: string }).reqId;
+            const params = (parsed as { params?: Record<string, unknown> }).params ?? {};
+            const absPath = typeof params.absPath === 'string' ? params.absPath : '';
+            ws.send(JSON.stringify({
+              type: 'rpc.response',
+              reqId,
+              ok: true,
+              data: { authorizedDirs: absPath ? [absPath] : [] },
+            }));
           }
         } catch {
           // 忽略非 JSON
@@ -238,6 +283,7 @@ async function createDispatchFixture(): Promise<DispatchFixture> {
       dispatchProtocol: 1,
       receiptStoreId,
       contextProtocol: 1,
+      executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
     });
 
     const waitFrame: DispatchFixture['waitFrame'] = async (socket, type, predicate, timeoutMs = 5000) => {

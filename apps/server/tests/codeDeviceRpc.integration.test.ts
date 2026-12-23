@@ -11,7 +11,9 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
   WORKER_DEVICE_TICKET_HEADER,
+  WORKER_PERMIT_FRAMES,
   WorkerDeviceChallengeGrantSchema,
   WorkerDeviceIssueRespSchema,
   WorkerDeviceRegisteredSchema,
@@ -40,6 +42,11 @@ interface DeviceSocket {
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+/** 执行许可协议帧（挑战/授予/请求/确认）属于连接门，不属于业务/控制帧。 */
+function isDevicePermitProtocolFrame(frame: WireFrame): boolean {
+  return typeof frame.type === 'string' && frame.type.startsWith('worker.permit_');
+}
+
 function createDeviceKey(): DeviceKey {
   const pair = generateKeyPairSync('ed25519');
   const spki = pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
@@ -59,7 +66,7 @@ interface RpcFixture {
   desktopToken: string;
   pairDevice(hostname?: string): Promise<PairedDevice>;
   issueTicket(device: PairedDevice): Promise<string>;
-  connectDevice(device: PairedDevice, ticket: string, receiptStoreId?: string): Promise<{ socket: DeviceSocket; nodeId: string }>;
+  connectDevice(device: PairedDevice, ticket: string, receiptStoreId?: string, options?: { autoAddDir?: boolean }): Promise<{ socket: DeviceSocket; nodeId: string }>;
   request(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: unknown, token?: string): Promise<any>;
   createProject(device: PairedDevice, socket: DeviceSocket, nodeId: string, name: string): Promise<{ id: string; absPath: string }>;
   createSession(projectId: string): Promise<string>;
@@ -125,11 +132,49 @@ async function createRpcFixture(): Promise<RpcFixture> {
     };
 
     const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
-    const connectDevice: RpcFixture['connectDevice'] = async (device, ticket, receiptStoreId = randomUUID()) => {
+    const connectDevice: RpcFixture['connectDevice'] = async (device, ticket, receiptStoreId = randomUUID(), options = {}) => {
       const ws = new WebSocket(`${address.replace(/^http/, 'ws')}/ws/worker`, { headers: { [WORKER_DEVICE_TICKET_HEADER]: ticket } });
       const frames: WireFrame[] = [];
       ws.on('message', (raw) => {
-        try { frames.push(JSON.parse(String(raw)) as WireFrame); } catch { /* 忽略非 JSON */ }
+        try {
+          const parsed = JSON.parse(String(raw)) as WireFrame;
+          frames.push(parsed);
+          // 设备票连接声明执行许可后完成真实挑战/授予/确认，才进入可派发/可执行 RPC 状态。
+          if (parsed.type === WORKER_PERMIT_FRAMES.challenge && parsed.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.request,
+              payload: {
+                connectionId: parsed.payload.connectionId,
+                sequence: parsed.payload.sequence,
+                challengeId: parsed.payload.challengeId,
+              },
+            }));
+          } else if (parsed.type === WORKER_PERMIT_FRAMES.granted && parsed.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.confirm,
+              payload: {
+                connectionId: parsed.payload.connectionId,
+                sequence: parsed.payload.sequence,
+                challengeId: parsed.payload.challengeId,
+              },
+            }));
+          }
+          if (
+            options.autoAddDir &&
+            parsed.type === 'rpc.request' &&
+            parsed.method === 'projects.add_dir' &&
+            typeof parsed.reqId === 'string' &&
+            ws.readyState === WebSocket.OPEN
+          ) {
+            const absPath = typeof parsed.params?.absPath === 'string' ? parsed.params.absPath : '';
+            ws.send(JSON.stringify({
+              type: 'rpc.response',
+              reqId: parsed.reqId,
+              ok: true,
+              data: { authorizedDirs: absPath ? [absPath] : [] },
+            }));
+          }
+        } catch { /* 忽略非 JSON */ }
       });
       ws.on('error', () => undefined);
       await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
@@ -164,11 +209,15 @@ async function createRpcFixture(): Promise<RpcFixture> {
         installId: device.installId, nodeKey: `device-${device.installId.slice(0, 8)}`, hostname: device.hostname,
         platform: 'win32', agents: { codex: { ready: true, version: 'mock-s7' } }, authorizedDirs: [],
         authorizationSync: 3, dispatchProtocol: 1, receiptStoreId, contextProtocol: 1,
+        executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
       });
       const registered = WorkerDeviceRegisteredSchema.parse((await waitFrame('worker.registered')).payload);
       const nodeId = String((registered as { workerNodeId?: string }).workerNodeId ?? '');
       await vi.waitFor(() => {
-        expect(workerHub.captureCodeDispatchConnectionForNode(nodeId)).not.toBeNull();
+        expect(
+          workerHub.captureCodeDispatchConnectionForNode(nodeId),
+          `设备连接未就绪 frames=${JSON.stringify(frames.map((frame) => frame.type ?? frame.method))}`
+        ).not.toBeNull();
       }, { timeout: 5000, interval: 20 });
       return { socket, nodeId };
     };
@@ -446,7 +495,7 @@ describe('M2/S7 审批、停止和恢复都指向同一电脑', () => {
     const offlinePref = await f.request('PATCH', `/api/v1/code/sessions/${sessionA}/settings`, { permissionMode: 'readonly' }, f.ownerToken);
     expect(offlinePref.statusCode).toBe(200);
     expect(offlinePref.json().data.permissionMode).toBe('readonly');
-    expect(bSocket.frames.slice(bBefore)).toHaveLength(0);
+    expect(bSocket.frames.slice(bBefore).filter((frame) => !isDevicePermitProtocolFrame(frame))).toHaveLength(0);
 
     // 外来在线安装 B 对项目 A 有真实占用记录：拒绝修改，不写库。
     await f.db.query(
@@ -461,14 +510,14 @@ describe('M2/S7 审批、停止和恢复都指向同一电脑', () => {
       'SELECT permission_mode FROM code_sessions WHERE id = $1::uuid', [sessionA]
     );
     expect(stillReadonly?.permission_mode).toBe('readonly');
-    expect(bSocket.frames.slice(bBefore)).toHaveLength(0);
+    expect(bSocket.frames.slice(bBefore).filter((frame) => !isDevicePermitProtocolFrame(frame))).toHaveLength(0);
 
     // 清除真实占用后可再次保存离线偏好。
     await f.db.query('UPDATE code_permission_rules SET revoked_at = NOW() WHERE project_id = $1::uuid', [projectA.id]);
     const prefAgain = await f.request('PATCH', `/api/v1/code/sessions/${sessionA}/settings`, { permissionMode: 'full' }, f.ownerToken);
     expect(prefAgain.statusCode).toBe(200);
     expect(prefAgain.json().data.permissionMode).toBe('full');
-    expect(bSocket.frames.slice(bBefore)).toHaveLength(0);
+    expect(bSocket.frames.slice(bBefore).filter((frame) => !isDevicePermitProtocolFrame(frame))).toHaveLength(0);
 
     // A 重新上线后对新目录发起授权：旧连接到达 RPC 前换线，待办在新连接重放并推进授权代。
     const connA1 = await f.connectDevice(a, await f.issueTicket(a), rA);
@@ -479,7 +528,9 @@ describe('M2/S7 审批、停止和恢复都指向同一电脑', () => {
     const oldRpcId = oldRpc.reqId!;
 
     const rA2 = randomUUID();
-    const connA2 = await f.connectDevice(a, await f.issueTicket(a), rA2);
+    // 新连接登记后重放未确认的目录授权；B 仍零 projects.add_dir。
+    // 新连接自动确认目录授予以完成许可对账（旧连接仍保留未答，验证换线重放与旧回包忽略）。
+    const connA2 = await f.connectDevice(a, await f.issueTicket(a), rA2, { autoAddDir: true });
     expect(connA2.nodeId).toBe(nodeA);
     // 新连接登记后重放未确认的目录授权；B 仍零 projects.add_dir。
     const replayed = await connA2.socket.waitRpc('projects.add_dir', (params) => params.absPath === latePath);

@@ -132,6 +132,14 @@ interface FrozenDeviceSessionsResult {
   changes: AttentionChange[];
   sessions: FrozenDeviceSessionSnapshot[];
 }
+/**
+ * S9：冻结匹配条件。提交者失权按 origin_sid 匹配；目标桌面失权按 target_desktop_sid + 原登录代匹配，
+ * 两者互不代替，且只冻结对应身份的原任务，保留其他有效登录代。
+ */
+interface FreezeDeviceSessionsSelector {
+  submitterSid?: string | null;
+  targetDesktop?: { sid: string; loginGeneration: string } | null;
+}
 /** 设备连接在当前进程内的派发/登录上下文（仅登记后有效，不影响 CLI 单槽在线语义） */
 interface DevicePermitPending {
   challengeId: string;
@@ -1644,30 +1652,22 @@ export class WorkerHub {
                 // S9：先完成撤权/停止/目录对账再发出首份执行许可挑战；派发与可执行 RPC 在确认前保持关闭。
                 this.trackWork(this.reconcileAndStartDevicePermit(socketMeta));
               } else {
-                // S7：旧设备连接登记后对该节点重放待确认目录授权、撤权与停止（无待办时零 RPC 帧）。
+                // S9：旧版桌面端未声明执行许可协议，仅保留连接/查询兼容并提示升级；不触发恢复或队列补派。
+                this.logger.warn(
+                  { installId: ticketRecord.installId, nodeId: nodeResult.nodeId },
+                  '旧版桌面端未声明执行许可协议，仅允许连接与查询，请升级桌面端后重新连接'
+                );
+                // 安全对账仍保留：待确认撤权与停止经白名单帧/只读 RPC 重放（无待办时零帧）。
                 void this.retryProjectRevocations().catch((error: unknown) => {
                   this.logger.warn(
                     { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                    '设备 Worker 登记后待办重放失败'
+                    '旧版设备连接登记后待办重放失败'
                   );
                 });
                 void this.retryNodeDispatchStops([nodeResult.nodeId]).catch((error: unknown) => {
                   this.logger.warn(
                     { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                    '设备 Worker 登记后停止重放失败'
-                  );
-                });
-                void Promise.resolve(this.hooks.onWorkerNodeOnline?.(nodeResult.nodeId)).catch((error: unknown) => {
-                  this.logger.warn(
-                    { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                    '设备 Worker 上线恢复对账失败'
-                  );
-                });
-                // 等价于 CLI 上线后的派发就绪通知：旧设备连接登记确认后扫描空闲队列（按节点解析连接）。
-                void Promise.resolve(this.hooks.onWorkerDispatchReady?.()).catch((error: unknown) => {
-                  this.logger.warn(
-                    { installId: ticketRecord.installId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                    '设备 Worker 上线后队列补派失败'
+                    '旧版设备连接登记后停止重放失败'
                   );
                 });
               }
@@ -1786,10 +1786,17 @@ export class WorkerHub {
       const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
       if (!meta?.ready || meta.installId !== current.installId || meta.connectionId !== current.connectionId) return;
       if (meta.revoking || meta.permitDead) return;
-      if (meta.permitCapable) {
-        this.evaluateDevicePermit(meta);
-        if (meta.permitDead || meta.revoking) return;
+      if (!meta.permitCapable) {
+        // S9：旧版桌面端仅允许连接/查询，业务入站帧（流、收据、审批/提问等）一律忽略。
+        this.logger.warn(
+          { installId: meta.installId, type: inboundType },
+          '旧版桌面端未声明执行许可协议，忽略业务入站帧'
+        );
+        return;
       }
+      this.evaluateDevicePermit(meta);
+      if (meta.permitDead || meta.revoking) return;
+      if (!this.isPermitGateOpen(meta, current)) return;
       const live = this.deviceConnections.getLiveConnection(current.installId);
       if (!live || live !== current) return;
       this.trackWork(
@@ -2163,9 +2170,15 @@ export class WorkerHub {
   private async freezeDeviceNodeSessionsLocked(
     nodeId: string,
     reason: string,
-    options?: { sid?: string | null }
+    options?: FreezeDeviceSessionsSelector & {
+      /** 调用方持有的已提交快照聚合；逐笔事务提交后立即写入，后续失败也不丢弃。 */
+      committed?: FrozenDeviceSessionsResult;
+    }
   ): Promise<FrozenDeviceSessionsResult> {
-    const sid = options?.sid ?? null;
+    const submitterSid = options?.submitterSid ?? null;
+    const targetDesktop = options?.targetDesktop ?? null;
+    const hasSelector = Boolean(submitterSid || targetDesktop);
+    const result = options?.committed ?? { frozen: 0, changes: [], sessions: [] };
     const candidates = await this.dbContext.query<{ id: string }>(
       `SELECT DISTINCT s.id::text AS id
          FROM code_sessions s
@@ -2178,126 +2191,151 @@ export class WorkerHub {
         ORDER BY s.id::text`,
       [nodeId]
     );
-    const changes: AttentionChange[] = [];
-    const sessions: FrozenDeviceSessionSnapshot[] = [];
+    let firstError: unknown = null;
     for (const { id } of candidates) {
-      const frozen = await withCodeSessionDispatch(this.dbContext, id, () =>
-        this.dbContext.withTransaction(async (tx) => {
-          const slot = await lockCodeDispatchSlot(tx, id);
-          if (!slot || slot.worker_node_id !== nodeId || slot.archived_at) return null;
-          await reconcileStaleWaitingStateTx(tx, slot);
-          const stillActive =
-            slot.status === 'running' ||
-            slot.status === 'waiting_approval' ||
-            slot.status === 'waiting_question' ||
-            slot.status === 'waiting_subagent' ||
-            slot.active_dispatch_seq !== null ||
-            slot.active_run_id !== null ||
-            slot.active_dispatch_client_msg_id !== null;
-          if (!stillActive) return null;
-          let activeInput: Awaited<ReturnType<typeof readCodeDispatchInput>> | undefined;
-          if (slot.active_dispatch_client_msg_id) {
-            activeInput = await readCodeDispatchInput(
-              tx,
-              id,
-              slot.active_dispatch_client_msg_id
-            );
-          }
-          if (sid && activeInput?.origin_sid !== sid) return null;
-          const stopEpoch = stopping(slot)
-            ? codeStopEpoch(slot)
-            : String(BigInt(codeStopEpoch(slot)) + 1n);
-          const stopRunId =
-            slot.dispatch_stop_run_id ??
-            slot.active_run_id ??
-            activeInput?.dispatch_run_id ??
-            null;
-          if (slot.active_dispatch_client_msg_id && stopRunId) {
+      try {
+        const frozen = await withCodeSessionDispatch(this.dbContext, id, () =>
+          this.dbContext.withTransaction(async (tx) => {
+            const slot = await lockCodeDispatchSlot(tx, id);
+            if (!slot || slot.worker_node_id !== nodeId || slot.archived_at) return null;
+            await reconcileStaleWaitingStateTx(tx, slot);
+            const stillActive =
+              slot.status === 'running' ||
+              slot.status === 'waiting_approval' ||
+              slot.status === 'waiting_question' ||
+              slot.status === 'waiting_subagent' ||
+              slot.active_dispatch_seq !== null ||
+              slot.active_run_id !== null ||
+              slot.active_dispatch_client_msg_id !== null;
+            if (!stillActive) return null;
+            let activeInput: Awaited<ReturnType<typeof readCodeDispatchInput>> | undefined;
+            if (slot.active_dispatch_client_msg_id) {
+              activeInput = await readCodeDispatchInput(
+                tx,
+                id,
+                slot.active_dispatch_client_msg_id
+              );
+            }
+            if (hasSelector) {
+              const submitterMatched = Boolean(
+                submitterSid && activeInput && activeInput.origin_sid === submitterSid
+              );
+              const targetMatched = Boolean(
+                targetDesktop &&
+                  activeInput &&
+                  activeInput.target_channel === 'desktop' &&
+                  activeInput.target_desktop_sid === targetDesktop.sid &&
+                  activeInput.target_login_generation === targetDesktop.loginGeneration
+              );
+              if (!submitterMatched && !targetMatched) return null;
+            }
+            const stopEpoch = stopping(slot)
+              ? codeStopEpoch(slot)
+              : String(BigInt(codeStopEpoch(slot)) + 1n);
+            const stopRunId =
+              slot.dispatch_stop_run_id ??
+              slot.active_run_id ??
+              activeInput?.dispatch_run_id ??
+              null;
+            if (slot.active_dispatch_client_msg_id && stopRunId) {
+              await tx.query(
+                `UPDATE code_messages
+                    SET dispatch_run_id = COALESCE(dispatch_run_id, $3)
+                  WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+                [id, slot.active_dispatch_client_msg_id, stopRunId]
+              );
+            }
+            await closeActiveCodeDispatch(tx, id, 'interrupted');
             await tx.query(
-              `UPDATE code_messages
-                  SET dispatch_run_id = COALESCE(dispatch_run_id, $3)
-                WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
-              [id, slot.active_dispatch_client_msg_id, stopRunId]
+              `UPDATE code_sessions
+                  SET status = 'interrupted_offline',
+                      dispatch_stop_epoch = $2::bigint,
+                      dispatch_stop_run_id = $3,
+                      legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+                      recovery_status = CASE
+                        WHEN external_session_ref IS NOT NULL AND recovery_status = 'none'
+                          THEN 'pending' ELSE recovery_status END,
+                      recovery_batch = recovery_batch + 1,
+                      updated_at = NOW()
+                WHERE id = $1::uuid`,
+              [id, stopEpoch, stopRunId]
             );
-          }
-          await closeActiveCodeDispatch(tx, id, 'interrupted');
-          await tx.query(
-            `UPDATE code_sessions
-                SET status = 'interrupted_offline',
-                    dispatch_stop_epoch = $2::bigint,
-                    dispatch_stop_run_id = $3,
-                    legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
-                    recovery_status = CASE
-                      WHEN external_session_ref IS NOT NULL AND recovery_status = 'none'
-                        THEN 'pending' ELSE recovery_status END,
-                    recovery_batch = recovery_batch + 1,
-                    updated_at = NOW()
-              WHERE id = $1::uuid`,
-            [id, stopEpoch, stopRunId]
-          );
-          const approvals = await tx.query<{ id: string }>(
-            `UPDATE code_approvals a
-                SET status = 'interrupted_offline', decided_at = NOW()
-               FROM code_sessions s
-              WHERE a.code_session_id = $1::uuid AND s.id = a.code_session_id
-                AND a.status = 'pending'
-                AND (s.attention_archived_through_at IS NULL
-                     OR a.created_at > s.attention_archived_through_at)
-              RETURNING a.id`,
-            [id]
-          );
-          const questions = await tx.query<{ id: string }>(
-            `UPDATE code_questions q
-                SET status = 'closed', closed_reason = $2, answered_at = NOW()
-               FROM code_sessions s
-              WHERE q.code_session_id = $1::uuid AND s.id = q.code_session_id
-                AND q.status = 'pending'
-                AND (s.attention_archived_through_at IS NULL
-                     OR q.created_at > s.attention_archived_through_at)
-              RETURNING q.id`,
-            [id, FROZEN_DEVICE_QUESTION_CLOSED_REASON]
-          );
-          const batched = await withAttentionWriteBatch(tx, async () => {
-            await settlePendingAttention(
-              tx,
-              id,
-              {
+            const approvals = await tx.query<{ id: string }>(
+              `UPDATE code_approvals a
+                  SET status = 'interrupted_offline', decided_at = NOW()
+                 FROM code_sessions s
+                WHERE a.code_session_id = $1::uuid AND s.id = a.code_session_id
+                  AND a.status = 'pending'
+                  AND (s.attention_archived_through_at IS NULL
+                       OR a.created_at > s.attention_archived_through_at)
+                RETURNING a.id`,
+              [id]
+            );
+            const questions = await tx.query<{ id: string }>(
+              `UPDATE code_questions q
+                  SET status = 'closed', closed_reason = $2, answered_at = NOW()
+                 FROM code_sessions s
+                WHERE q.code_session_id = $1::uuid AND s.id = q.code_session_id
+                  AND q.status = 'pending'
+                  AND (s.attention_archived_through_at IS NULL
+                       OR q.created_at > s.attention_archived_through_at)
+                RETURNING q.id`,
+              [id, FROZEN_DEVICE_QUESTION_CLOSED_REASON]
+            );
+            const batched = await withAttentionWriteBatch(tx, async () => {
+              await settlePendingAttention(
+                tx,
+                id,
+                {
+                  approvalIds: approvals.map(({ id: approvalId }) => approvalId),
+                  questionIds: questions.map(({ id: questionId }) => questionId),
+                },
+                'source_invalid'
+              );
+              await recordRunAttention(tx, id, 'disconnected', {
+                dispatchSeq: slot.active_dispatch_seq,
+                runId: slot.active_run_id,
+              });
+            });
+            let ownerId = batched.change?.ownerId ?? null;
+            if (!ownerId) {
+              const [owner] = await tx.query<{ id: string }>(
+                `SELECT id::text AS id FROM users
+                  WHERE role = 'owner' AND status = 'active'
+                  ORDER BY id LIMIT 1`
+              );
+              ownerId = owner?.id ?? null;
+            }
+            return {
+              change: batched.change,
+              session: {
+                sessionId: id,
+                ownerId,
                 approvalIds: approvals.map(({ id: approvalId }) => approvalId),
                 questionIds: questions.map(({ id: questionId }) => questionId),
               },
-              'source_invalid'
-            );
-            await recordRunAttention(tx, id, 'disconnected', {
-              dispatchSeq: slot.active_dispatch_seq,
-              runId: slot.active_run_id,
-            });
-          });
-          let ownerId = batched.change?.ownerId ?? null;
-          if (!ownerId) {
-            const [owner] = await tx.query<{ id: string }>(
-              `SELECT id::text AS id FROM users
-                WHERE role = 'owner' AND status = 'active'
-                ORDER BY id LIMIT 1`
-            );
-            ownerId = owner?.id ?? null;
-          }
-          return {
-            change: batched.change,
-            session: {
-              sessionId: id,
-              ownerId,
-              approvalIds: approvals.map(({ id: approvalId }) => approvalId),
-              questionIds: questions.map(({ id: questionId }) => questionId),
-            },
-          };
-        })
-      );
-      if (!frozen) continue;
-      if (frozen.change) changes.push(frozen.change);
-      sessions.push(frozen.session);
+            };
+          })
+        );
+        if (!frozen) continue;
+        if (frozen.change) result.changes.push(frozen.change);
+        result.sessions.push(frozen.session);
+        result.frozen += 1;
+      } catch (error) {
+        if (firstError === null) firstError = error;
+        this.logger.warn(
+          {
+            nodeId,
+            sessionId: id,
+            err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+          },
+          '冻结设备会话事务失败，保留其余已提交快照'
+        );
+      }
     }
     void reason;
-    return { frozen: sessions.length, changes, sessions };
+    if (firstError !== null) throw firstError;
+    return result;
   }
 
   /**
@@ -2396,8 +2434,13 @@ export class WorkerHub {
     }
     const nodeId = input.nodeId ?? live?.nodeId ?? null;
     if (nodeId) {
-      const frozen = await this.freezeDeviceNodeSessionsLocked(nodeId, input.reason);
-      this.publishFrozenDeviceSessions(frozen);
+      const accumulated: FrozenDeviceSessionsResult = { frozen: 0, changes: [], sessions: [] };
+      try {
+        await this.freezeDeviceNodeSessionsLocked(nodeId, input.reason, { committed: accumulated });
+      } finally {
+        // 即使后续会话事务失败，也发布此前已提交的冻结快照。
+        this.publishFrozenDeviceSessions(accumulated);
+      }
     }
   }
 
@@ -2412,10 +2455,24 @@ export class WorkerHub {
   }): Promise<{ closedConnections: number; interruptedSessions: number }> {
     if (this.closed) return { closedConnections: 0, interruptedSessions: 0 };
     const sid = input.sid ?? null;
-    const targets = new Map<string, { installId: string; nodeId: string | null }>();
+    // 每个目标同时携带该安装与失效 sid 对应的登录代：目标桌面失权只匹配原 SID + 原登录代，保留其他有效代。
+    const targets = new Map<
+      string,
+      { installId: string; nodeId: string | null; loginGeneration: string | null }
+    >();
     try {
-      const rows = await this.dbContext.query<{ install_id: string; node_id: string | null }>(
-        `SELECT b.install_id::text AS install_id, b.node_id::text AS node_id
+      const rows = await this.dbContext.query<{
+        install_id: string;
+        node_id: string | null;
+        login_generation: string | null;
+      }>(
+        `SELECT b.install_id::text AS install_id, b.node_id::text AS node_id,
+                (
+                  SELECT g.generation::text
+                    FROM worker_device_login_generations g
+                   WHERE g.install_id = b.install_id AND g.sid = $2::uuid
+                   LIMIT 1
+                ) AS login_generation
            FROM worker_device_bindings b
           WHERE b.owner_id = $1::uuid
             AND ($2::uuid IS NULL OR EXISTS (
@@ -2425,7 +2482,11 @@ export class WorkerHub {
         [input.ownerId, sid]
       );
       for (const row of rows) {
-        targets.set(row.install_id, { installId: row.install_id, nodeId: row.node_id });
+        targets.set(row.install_id, {
+          installId: row.install_id,
+          nodeId: row.node_id,
+          loginGeneration: row.login_generation,
+        });
       }
     } catch (error) {
       this.logger.warn(
@@ -2436,62 +2497,82 @@ export class WorkerHub {
     for (const [nodeId, installId] of this.deviceInstallByNode) {
       const live = this.deviceConnections.getLiveConnection(installId);
       if (live && live.ownerId === input.ownerId && (!sid || live.sid === sid)) {
-        targets.set(installId, { installId, nodeId: live.nodeId ?? nodeId });
+        const existing = targets.get(installId);
+        const liveMeta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+        targets.set(installId, {
+          installId,
+          nodeId: live.nodeId ?? nodeId,
+          loginGeneration: liveMeta?.loginGeneration ?? existing?.loginGeneration ?? null,
+        });
       }
     }
     let closedConnections = 0;
-    let interruptedSessions = 0;
-    const frozenResults: FrozenDeviceSessionsResult[] = [];
+    const frozenResult: FrozenDeviceSessionsResult = { frozen: 0, changes: [], sessions: [] };
+    let firstError: unknown = null;
     try {
       for (const target of targets.values()) {
         if (!target.nodeId) continue;
         const nodeId = target.nodeId;
-        const frozen = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
-          const live = this.deviceConnections.getLiveConnection(target.installId);
-          if (
-            live &&
-            live.nodeId === nodeId &&
-            live.ownerId === input.ownerId &&
-            (!sid || live.sid === sid)
-          ) {
-            const socket = live.socket as unknown as WebSocket;
-            const meta = this.deviceSocketMeta.get(socket);
-            if (meta && meta.installId === target.installId) {
-              meta.revoking = true;
-              meta.ready = false;
-              this.clearDevicePermitState(meta);
-              this.deviceSocketMeta.delete(socket);
+        try {
+          await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+            const live = this.deviceConnections.getLiveConnection(target.installId);
+            let targetDesktop: { sid: string; loginGeneration: string } | null =
+              sid && target.loginGeneration
+                ? { sid, loginGeneration: target.loginGeneration }
+                : null;
+            if (
+              live &&
+              live.nodeId === nodeId &&
+              live.ownerId === input.ownerId &&
+              (!sid || live.sid === sid)
+            ) {
+              const socket = live.socket as unknown as WebSocket;
+              const meta = this.deviceSocketMeta.get(socket);
+              if (sid && meta && meta.installId === target.installId && meta.loginGeneration) {
+                targetDesktop = { sid, loginGeneration: meta.loginGeneration };
+              }
+              if (meta && meta.installId === target.installId) {
+                meta.revoking = true;
+                meta.ready = false;
+                this.clearDevicePermitState(meta);
+                this.deviceSocketMeta.delete(socket);
+              }
+              this.rejectPendingRpcsForSocket(socket, input.reason);
+              this.deviceConnections.removeSocket(live.socket);
+              if (this.deviceInstallByNode.get(nodeId) === target.installId) {
+                this.deviceInstallByNode.delete(nodeId);
+              }
+              try {
+                socket.close(4001, 'AUTH_REVOKED');
+              } catch {
+                // 忽略
+              }
+              closedConnections += 1;
             }
-            this.rejectPendingRpcsForSocket(socket, input.reason);
-            this.deviceConnections.removeSocket(live.socket);
-            if (this.deviceInstallByNode.get(nodeId) === target.installId) {
-              this.deviceInstallByNode.delete(nodeId);
-            }
-            try {
-              socket.close(4001, 'AUTH_REVOKED');
-            } catch {
-              // 忽略
-            }
-            closedConnections += 1;
-          }
-          return this.freezeDeviceNodeSessionsLocked(
-            nodeId,
-            input.reason,
-            sid ? { sid } : undefined
+            await this.freezeDeviceNodeSessionsLocked(nodeId, input.reason, {
+              submitterSid: sid,
+              targetDesktop,
+              committed: frozenResult,
+            });
+          });
+        } catch (error) {
+          if (firstError === null) firstError = error;
+          this.logger.warn(
+            {
+              nodeId,
+              installId: target.installId,
+              err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+            },
+            '设备授权失效冻结节点失败，保留其余节点已提交结果'
           );
-        });
-        interruptedSessions += frozen.frozen;
-        frozenResults.push(frozen);
+        }
       }
     } finally {
-      // 所有已提交的冻结快照在节点授权门释放后统一发布；失败路径也不遗漏已提交的旧卡失效通知。
-      this.publishFrozenDeviceSessions({
-        frozen: interruptedSessions,
-        changes: frozenResults.flatMap((result) => result.changes),
-        sessions: frozenResults.flatMap((result) => result.sessions),
-      });
+      // 所有已提交的冻结快照在退出路径统一发布；部分节点/会话失败也不遗漏已提交的旧卡失效通知。
+      this.publishFrozenDeviceSessions(frozenResult);
     }
-    return { closedConnections, interruptedSessions };
+    if (firstError !== null) throw firstError;
+    return { closedConnections, interruptedSessions: frozenResult.frozen };
   }
 
   /** S9：设备连接当前是否仍登记为同一活连接。 */
@@ -2518,6 +2599,16 @@ export class WorkerHub {
     ].includes(type);
   }
 
+  /** S9：旧版桌面端仅保留安全停止/撤权与只读查询，禁止目录授予和任何派发/可执行帧。 */
+  private legacyControlFrameAllowed(type: string): boolean {
+    return [
+      'code.abort_session',
+      'projects.revoke',
+      'projects.sync_dirs',
+      'code.rules.sync',
+    ].includes(type);
+  }
+
   /** S9：需要执行许可的可执行 RPC 白名单外一律等待本代许可确认；控制/对账类 RPC 始终允许。 */
   private rpcMethodRequiresExecutionPermit(method: string): boolean {
     const controlMethods = new Set([
@@ -2530,6 +2621,18 @@ export class WorkerHub {
       'worktree.status',
     ]);
     return !controlMethods.has(method);
+  }
+
+  /** S9：旧版桌面端只允许只读查询与撤权/停止类 RPC，目录授予与可执行 RPC 一律拒绝。 */
+  private legacyRpcMethodAllowed(method: string): boolean {
+    return [
+      'projects.revoke',
+      'projects.sync_dirs',
+      'workflow.state',
+      'code.capabilities',
+      'code.claude_manifest_refresh',
+      'worktree.status',
+    ].includes(method);
   }
 
   private clearDevicePermitTimers(meta: DeviceSocketMeta): void {
@@ -2619,20 +2722,31 @@ export class WorkerHub {
     if (!meta.permit.cleanupScheduled) {
       meta.permit.cleanupScheduled = true;
       const nodeId = meta.nodeId;
+      // 使用原目标连接与登录身份匹配网页/手机提交给该桌面登录代的任务，保留其他有效代。
       const sid = meta.sid;
+      const loginGeneration = meta.loginGeneration;
       setImmediate(() => {
-        this.trackWork(this.freezeAfterPermitLoss(nodeId, sid, reason));
+        this.trackWork(this.freezeAfterPermitLoss(nodeId, sid, loginGeneration, reason));
       });
     }
   }
 
-  private async freezeAfterPermitLoss(nodeId: string, sid: string, reason: string): Promise<void> {
+  private async freezeAfterPermitLoss(
+    nodeId: string,
+    sid: string,
+    loginGeneration: string | null,
+    reason: string
+  ): Promise<void> {
     if (this.closed) return;
+    const frozenResult: FrozenDeviceSessionsResult = { frozen: 0, changes: [], sessions: [] };
     try {
-      const frozen = await withCodeNodeAuthorization(this.dbContext, nodeId, () =>
-        this.freezeDeviceNodeSessionsLocked(nodeId, `permit_${reason}`, { sid })
+      await withCodeNodeAuthorization(this.dbContext, nodeId, () =>
+        this.freezeDeviceNodeSessionsLocked(nodeId, `permit_${reason}`, {
+          submitterSid: sid,
+          targetDesktop: loginGeneration ? { sid, loginGeneration } : null,
+          committed: frozenResult,
+        })
       );
-      if (!this.closed) this.publishFrozenDeviceSessions(frozen);
     } catch (error) {
       this.logger.warn(
         {
@@ -2641,12 +2755,15 @@ export class WorkerHub {
         },
         '执行许可失效后冻结设备会话失败'
       );
+    } finally {
+      // 即便后续会话事务失败，也在退出路径发布此前已提交的快照。
+      this.publishFrozenDeviceSessions(frozenResult);
     }
   }
 
-  /** S9：同步判断声明许可协议的连接是否持有本连接代已确认且未过期的执行许可。 */
+  /** S9：同步判断桌面连接是否持有本连接代已确认且未过期的执行许可；未声明协议的旧桌面连接永不放行。 */
   private isPermitGateOpen(meta: DeviceSocketMeta, live?: WorkerDeviceLiveConnection): boolean {
-    if (!meta.permitCapable) return true;
+    if (!meta.permitCapable) return false;
     if (this.closed || !meta.ready || meta.revoking || meta.permitDead || !meta.reconciled) {
       return false;
     }
@@ -2701,8 +2818,7 @@ export class WorkerHub {
     if (!this.isDeviceConnectionUsable(installId, live)) return false;
     const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
     if (!meta) return false;
-    if (!meta.permitCapable) return true;
-    this.evaluateDevicePermit(meta);
+    if (meta.permitCapable) this.evaluateDevicePermit(meta);
     return this.isPermitGateOpen(meta, live);
   }
 
@@ -3032,8 +3148,8 @@ export class WorkerHub {
     if (meta.permitCapable) {
       this.evaluateDevicePermit(meta);
       if (meta.permitDead || meta.revoking) return null;
-      if (options?.requirePermit && !this.isPermitGateOpen(meta, live)) return null;
     }
+    if (options?.requirePermit && !this.isPermitGateOpen(meta, live)) return null;
     const current = this.deviceConnections.getLiveConnection(installId);
     if (!current || current.connectionId !== live.connectionId) return null;
     return {
@@ -3195,16 +3311,17 @@ export class WorkerHub {
     if (ctx.channel === 'desktop') {
       const meta = this.deviceSocketMeta.get(socket);
       if (!meta?.ready || meta.revoking || meta.permitDead) return false;
-      if (
-        meta.permitCapable &&
-        !this.controlFrameAllowedWithoutPermit(frame.type) &&
-        !this.isPermitGateOpen(meta)
-      ) {
+      const allowedWithoutPermit = meta.permitCapable
+        ? this.controlFrameAllowedWithoutPermit(frame.type)
+        : this.legacyControlFrameAllowed(frame.type);
+      if (!allowedWithoutPermit && !this.isPermitGateOpen(meta)) {
         return false;
       }
     }
     if (isRun) {
-      const ready = ctx.channel === 'cli' ? this.isRunDispatchReady() : ctx.channel === 'desktop';
+      const ready = ctx.channel === 'cli'
+        ? this.isRunDispatchReady()
+        : this.isRunDispatchReadyForNode(ctx.nodeId);
       if (!ready) return false;
     }
     // .send() 抛错无法证明帧未进入传输，交由调用方保持 unknown。
@@ -3292,11 +3409,10 @@ export class WorkerHub {
       ) {
         return false;
       }
-      if (
-        meta.permitCapable &&
-        !this.controlFrameAllowedWithoutPermit(type) &&
-        !this.isPermitGateOpen(meta)
-      ) {
+      const allowedWithoutPermit = meta.permitCapable
+        ? this.controlFrameAllowedWithoutPermit(type)
+        : this.legacyControlFrameAllowed(type);
+      if (!allowedWithoutPermit && !this.isPermitGateOpen(meta)) {
         return false;
       }
     }
@@ -3462,11 +3578,10 @@ export class WorkerHub {
         : this.callWorkerRpc<T>(method, params, timeoutMs);
     }
     const meta = this.deviceSocketMeta.get(connection.identity as WebSocket);
-    if (
-      meta?.permitCapable &&
-      this.rpcMethodRequiresExecutionPermit(method) &&
-      !this.isPermitGateOpen(meta)
-    ) {
+    const requiresPermit = meta?.permitCapable
+      ? this.rpcMethodRequiresExecutionPermit(method)
+      : !this.legacyRpcMethodAllowed(method);
+    if (requiresPermit && (!meta || !this.isPermitGateOpen(meta))) {
       return Promise.reject(
         new AppError({
           statusCode: 409,

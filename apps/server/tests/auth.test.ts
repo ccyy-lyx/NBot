@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import {
   ErrorCode,
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
+  WORKER_PERMIT_FRAMES,
   WorkerDeviceChallengeGrantSchema,
   WorkerDeviceIssueRespSchema,
   WorkerDeviceRegisteredSchema,
@@ -541,6 +543,26 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
               reqId?: string;
             };
             frames.push(parsed);
+            // 设备票连接完成真实执行许可确认后才允许直发与任务执行。
+            if (parsed.type === WORKER_PERMIT_FRAMES.challenge && parsed.payload && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: WORKER_PERMIT_FRAMES.request,
+                payload: {
+                  connectionId: parsed.payload.connectionId,
+                  sequence: parsed.payload.sequence,
+                  challengeId: parsed.payload.challengeId,
+                },
+              }));
+            } else if (parsed.type === WORKER_PERMIT_FRAMES.granted && parsed.payload && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({
+                type: WORKER_PERMIT_FRAMES.confirm,
+                payload: {
+                  connectionId: parsed.payload.connectionId,
+                  sequence: parsed.payload.sequence,
+                  challengeId: parsed.payload.challengeId,
+                },
+              }));
+            }
             if (parsed.type === 'rpc.request' && parsed.method && typeof parsed.reqId === 'string') {
               ws.send(
                 JSON.stringify({
@@ -580,6 +602,7 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
               dispatchProtocol: 1,
               receiptStoreId,
               contextProtocol: 1,
+              executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
             },
           })
         );
@@ -592,6 +615,12 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
           { timeout: 5000, interval: 20 }
         );
         const registered = WorkerDeviceRegisteredSchema.parse(registeredFrame.payload);
+        await vi.waitFor(
+          () => {
+            expect(bundle.workerHub.captureCodeDispatchConnectionForNode(registered.workerNodeId)).not.toBeNull();
+          },
+          { timeout: 5000, interval: 20 }
+        );
         return {
           installId: issued.installId,
           receiptStoreId,

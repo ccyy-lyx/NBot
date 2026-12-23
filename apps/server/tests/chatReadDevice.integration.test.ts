@@ -16,7 +16,9 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
   WORKER_DEVICE_TICKET_HEADER,
+  WORKER_PERMIT_FRAMES,
   WorkerDeviceChallengeGrantSchema,
   WorkerDeviceIssueRespSchema,
   WorkerDeviceRegisteredSchema,
@@ -328,7 +330,28 @@ async function createChatReadFixture(): Promise<ChatReadFixture> {
       const frames: WireFrame[] = [];
       ws.on('message', (raw) => {
         try {
-          frames.push(JSON.parse(String(raw)) as WireFrame);
+          const frame = JSON.parse(String(raw)) as WireFrame;
+          frames.push(frame);
+          // 设备票连接完成真实执行许可确认后才可执行 chat.read_file 等可执行 RPC。
+          if (frame.type === WORKER_PERMIT_FRAMES.challenge && frame.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.request,
+              payload: {
+                connectionId: frame.payload.connectionId,
+                sequence: frame.payload.sequence,
+                challengeId: frame.payload.challengeId,
+              },
+            }));
+          } else if (frame.type === WORKER_PERMIT_FRAMES.granted && frame.payload && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: WORKER_PERMIT_FRAMES.confirm,
+              payload: {
+                connectionId: frame.payload.connectionId,
+                sequence: frame.payload.sequence,
+                challengeId: frame.payload.challengeId,
+              },
+            }));
+          }
         } catch {
           /* 忽略非 JSON */
         }
@@ -406,6 +429,7 @@ async function createChatReadFixture(): Promise<ChatReadFixture> {
         dispatchProtocol: 1,
         receiptStoreId,
         contextProtocol: 1,
+        executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
       });
       const registered = WorkerDeviceRegisteredSchema.parse(
         (await waitFrame('worker.registered')).payload
@@ -414,6 +438,7 @@ async function createChatReadFixture(): Promise<ChatReadFixture> {
       await vi.waitFor(
         () => {
           expect(workerHub.captureCodeControlConnectionForNode(nodeId)).not.toBeNull();
+          expect(workerHub.captureCodeDispatchConnectionForNode(nodeId)).not.toBeNull();
         },
         { timeout: 5000, interval: 20 }
       );

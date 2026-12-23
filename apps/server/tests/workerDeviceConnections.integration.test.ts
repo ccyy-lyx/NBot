@@ -24,7 +24,9 @@ import {
   encodeWorkerDeviceSigningBytes,
   WORKER_DEVICE_TICKET_TTL_SECONDS,
   WORKER_DEVICE_ERROR_CODES,
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
   WORKER_DEVICE_TICKET_HEADER,
+  WORKER_PERMIT_FRAMES,
   WorkerDeviceChallengeGrantSchema,
   WorkerDeviceIssueRespSchema,
   WorkerDeviceRegisteredSchema,
@@ -315,6 +317,26 @@ async function createDeviceFixture(options: {
           return;
         }
         frames.push(msg);
+        // 仅当连接声明执行许可协议时 Hub 才发送挑战；自动完成真实请求/确认以便可派发断言。
+        if (msg.type === WORKER_PERMIT_FRAMES.challenge && msg.payload && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: WORKER_PERMIT_FRAMES.request,
+            payload: {
+              connectionId: msg.payload.connectionId,
+              sequence: msg.payload.sequence,
+              challengeId: msg.payload.challengeId,
+            },
+          }));
+        } else if (msg.type === WORKER_PERMIT_FRAMES.granted && msg.payload && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: WORKER_PERMIT_FRAMES.confirm,
+            payload: {
+              connectionId: msg.payload.connectionId,
+              sequence: msg.payload.sequence,
+              challengeId: msg.payload.challengeId,
+            },
+          }));
+        }
         if (msg.method && msg.reqId && rpcHandler) rpcHandler(msg, ws);
       });
       ws.on('close', (code, reason) => resolveClosed({ code, reason: reason.toString() }));
@@ -1681,6 +1703,11 @@ describe.each(MODES)('M1/S2 确认本机连接（$label）', (mode) => {
       nodeId: registered.workerNodeId,
       hostname: device.hostname,
     });
+    // 未声明执行许可协议的旧设备连接只允许连接/查询：在线但不可派发、无许可序号。
+    expect(
+      WorkerDeviceStatusSchema.parse((await fixture.getDevice(device.installId)).json().data)
+    ).toMatchObject({ online: true, canDispatch: false, permitSequence: null });
+    expect(deviceSocket.frames.some((frame) => frame.type === 'worker.permit_challenge')).toBe(false);
     const globalStatus = await fixture.codeStatus();
     expect(globalStatus.json().data).toMatchObject({ online: true, nodeId: cliNodeId });
     evidence('channel-isolation', {
@@ -1759,16 +1786,34 @@ describe.each(MODES)('M1/S2 确认本机连接（$label）', (mode) => {
     const deviceB = await fixture.pairDevice();
     const ticketA = await fixture.issueTicketOk(deviceA);
     const ticketB = await fixture.issueTicketOk(deviceB);
-    const { socket: socketA } = await fixture.connectDevice(deviceA, ticketA.ticket);
-    const { socket: socketB } = await fixture.connectDevice(deviceB, ticketB.ticket);
-    const activeA = WorkerDeviceStatusSchema.parse(
-      (await fixture.getDevice(deviceA.installId)).json().data
-    );
-    expect(activeA).toMatchObject({ phase: 'active', online: true, canDispatch: true });
-    expect(activeA.permitSequence).toBeNull();
-    expect(
-      WorkerDeviceStatusSchema.parse((await fixture.getDevice(deviceB.installId)).json().data)
-    ).toMatchObject({ phase: 'active', online: true, canDispatch: true });
+    const { socket: socketA } = await fixture.connectDevice(deviceA, ticketA.ticket, {
+      executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
+    });
+    const { socket: socketB } = await fixture.connectDevice(deviceB, ticketB.ticket, {
+      executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
+    });
+    // 声明许可协议的设备经真实挑战/请求/确认后取得有效执行许可才可派发。
+    await vi.waitFor(async () => {
+      const activeA = WorkerDeviceStatusSchema.parse(
+        (await fixture.getDevice(deviceA.installId)).json().data
+      );
+      expect(activeA).toMatchObject({
+        phase: 'active',
+        online: true,
+        canDispatch: true,
+      });
+      expect(activeA.permitSequence).toBeGreaterThanOrEqual(1);
+    });
+    await vi.waitFor(async () => {
+      expect(
+        WorkerDeviceStatusSchema.parse((await fixture.getDevice(deviceB.installId)).json().data)
+      ).toMatchObject({
+        phase: 'active',
+        online: true,
+        canDispatch: true,
+        permitSequence: expect.any(Number),
+      });
+    });
 
     const revoke = await fixture.request(
       'POST',

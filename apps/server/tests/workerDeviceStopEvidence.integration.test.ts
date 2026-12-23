@@ -724,6 +724,94 @@ async function prepareRunningInput(
   return { project, sessionId, clientMsgId, runId, dispatchSeq, content };
 }
 
+async function requestApprovalCard(
+  f: S9Fixture,
+  socket: DeviceSocket,
+  work: Awaited<ReturnType<typeof prepareRunningInput>>,
+  receiptStoreId: string,
+  workerReqId: string
+): Promise<{ id: string }> {
+  socket.send('code.approval.requested', {
+    sessionId: work.sessionId,
+    clientMsgId: work.clientMsgId,
+    runId: work.runId,
+    dispatchSeq: work.dispatchSeq,
+    receiptStoreId,
+    workerReqId,
+    actionType: 'terminal_exec',
+    commandText: `cmd /c ${workerReqId}`,
+    targetPath: `C:/S9_TEST/${workerReqId}`,
+    scope: 'inside',
+  });
+  let approvalId = '';
+  await vi.waitFor(
+    async () => {
+      const [row] = await f.db.query<{ id: string; status: string }>(
+        `SELECT id::text AS id, status FROM code_approvals
+          WHERE code_session_id = $1::uuid AND worker_req_id = $2`,
+        [work.sessionId, workerReqId]
+      );
+      expect(row?.status).toBe('pending');
+      approvalId = row!.id;
+    },
+    { timeout: 6000, interval: 25 }
+  );
+  return { id: approvalId };
+}
+
+async function requestQuestionCard(
+  f: S9Fixture,
+  socket: DeviceSocket,
+  work: Awaited<ReturnType<typeof prepareRunningInput>>,
+  receiptStoreId: string,
+  reqId: string
+): Promise<{ id: string }> {
+  socket.send('code.question.requested', {
+    sessionId: work.sessionId,
+    clientMsgId: work.clientMsgId,
+    runId: work.runId,
+    dispatchSeq: work.dispatchSeq,
+    receiptStoreId,
+    reqId,
+    title: `S9_${reqId}`,
+    questions: [{ id: 'q1', title: '选择', options: [] }],
+  });
+  let questionId = '';
+  await vi.waitFor(
+    async () => {
+      const [row] = await f.db.query<{ id: string; status: string }>(
+        `SELECT id::text AS id, status FROM code_questions
+          WHERE code_session_id = $1::uuid AND req_id = $2`,
+        [work.sessionId, reqId]
+      );
+      expect(row?.status).toBe('pending');
+      questionId = row!.id;
+    },
+    { timeout: 6000, interval: 25 }
+  );
+  return { id: questionId };
+}
+
+async function cardStatuses(
+  f: S9Fixture,
+  approvalId: string,
+  questionId: string
+): Promise<{ approvalStatus: string | null; questionStatus: string | null; questionClosedReason: string | null }> {
+  const [approval] = await f.db.query<{ status: string }>(
+    'SELECT status FROM code_approvals WHERE id = $1::uuid',
+    [approvalId]
+  );
+  const [question] = await f.db.query<{ status: string; closed_reason: string | null }>(
+    'SELECT status, closed_reason FROM code_questions WHERE id = $1::uuid',
+    [questionId]
+  );
+  return {
+    approvalStatus: approval?.status ?? null,
+    questionStatus: question?.status ?? null,
+    questionClosedReason: question?.closed_reason ?? null,
+  };
+}
+
 async function logoutDesktop(f: S9Fixture, refreshToken: string): Promise<void> {
   const res = await f.request('POST', '/api/v1/auth/logout', { refreshToken });
   expect(res.statusCode).toBe(200);
@@ -1081,11 +1169,18 @@ describe('M2/S9 单机撤销、执行许可与停工证据', () => {
   it('停工证据两步：新 sid + 原安装凭证/签名，错设备/账号/轮次/水位/结果/缺证不改正文和门，正确提交只解本轮', async () => {
     const f = await makeFixture();
     const deviceA = await f.pairDevice();
-    const deviceB = await f.pairDevice();
+    // B 使用独立桌面登录 sid（与 A 退出无关），保持既有 SID 隔离正对照。
+    const loginB = await f.loginDesktop();
+    expect(loginB.sid).not.toBe(f.desktopSid);
+    const deviceB = await f.pairDevice('客厅独立B', loginB.token);
     const receiptA = randomUUID();
     const receiptB = randomUUID();
     const connA = await f.connectDevice(deviceA, (await f.issueTicket(deviceA)).ticket, receiptA);
-    const connB = await f.connectDevice(deviceB, (await f.issueTicket(deviceB)).ticket, receiptB);
+    const connB = await f.connectDevice(
+      deviceB,
+      (await f.issueTicket(deviceB, loginB.token)).ticket,
+      receiptB
+    );
 
     const workA = await prepareRunningInput(f, deviceA, connA.socket, receiptA, {
       submitToken: f.desktopToken,
@@ -1495,4 +1590,315 @@ describe('M2/S9 单机撤销、执行许可与停工证据', () => {
     });
     void before;
   });
+
+  it('网页提交给 A 后 A 退出登录：A 原卡终止且原键可进入停工补证，独立 B 连续工作不受影响', async () => {
+    const f = await makeFixture();
+    const deviceA = await f.pairDevice('书房网页提交A');
+    const receiptA = randomUUID();
+    const connA = await f.connectDevice(deviceA, (await f.issueTicket(deviceA)).ticket, receiptA);
+    const workA = await prepareRunningInput(f, deviceA, connA.socket, receiptA, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-web-logout-a',
+      runId: 'run-s9-web-logout-a',
+    });
+    const approvalA = await requestApprovalCard(
+      f,
+      connA.socket,
+      workA,
+      receiptA,
+      `s9-web-logout-apv-${randomUUID()}`
+    );
+    const questionA = await requestQuestionCard(
+      f,
+      connA.socket,
+      workA,
+      receiptA,
+      `s9-web-logout-q-${randomUUID()}`
+    );
+
+    // 独立 B 桌面登录（sid 不同），网页提交给 B 的工作与 A 的退出互相隔离。
+    const loginB = await f.loginDesktop();
+    expect(loginB.sid).not.toBe(f.desktopSid);
+    const deviceB = await f.pairDevice('客厅独立B', loginB.token);
+    const receiptB = randomUUID();
+    const connB = await f.connectDevice(
+      deviceB,
+      (await f.issueTicket(deviceB, loginB.token)).ticket,
+      receiptB
+    );
+    const workB = await prepareRunningInput(f, deviceB, connB.socket, receiptB, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-web-logout-b',
+      runId: 'run-s9-web-logout-b',
+    });
+    const beforeB = await snapshotState(f, workB.sessionId, workB.clientMsgId);
+    const framesB = connB.socket.frames.length;
+
+    await logoutDesktop(f, f.desktopRefresh);
+    await expect(connA.socket.closed).resolves.toMatchObject({ code: 4001 });
+    await vi.waitFor(async () => {
+      const snapA = await snapshotState(f, workA.sessionId, workA.clientMsgId);
+      expect(snapA.session).toMatchObject({
+        status: 'interrupted_offline',
+        dispatch_stop_epoch: '1',
+        dispatch_stop_ack_epoch: '0',
+        dispatch_stop_run_id: workA.runId,
+      });
+      expect(snapA.message?.dispatch_close_reason).toBe('interrupted');
+    });
+    // 网页提交到 A 的原卡按目标桌面失权终止（此前仅按 origin_sid 匹配无法命中）。
+    await vi.waitFor(async () => {
+      expect(await cardStatuses(f, approvalA.id, questionA.id)).toEqual({
+        approvalStatus: 'interrupted_offline',
+        questionStatus: 'closed',
+        questionClosedReason: '设备授权已失效，提问失效',
+      });
+    });
+
+    // B 独立桌面登录仍有效可派，可连续完成新的网页提交任务。
+    const statusB = WorkerDeviceStatusSchema.parse(
+      (await f.getDevice(deviceB.installId)).json().data
+    );
+    expect(statusB).toMatchObject({ phase: 'active', online: true, canDispatch: true });
+    expect(statusB.permitSequence).toBeGreaterThanOrEqual(1);
+    const workB2 = await prepareRunningInput(f, deviceB, connB.socket, receiptB, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-web-logout-b2',
+      runId: 'run-s9-web-logout-b2',
+    });
+    expect(await snapshotState(f, workB.sessionId, workB.clientMsgId)).toEqual(beforeB);
+    const bFramesAfterLogout = connB.socket.frames
+      .slice(framesB)
+      .filter((frame) => !String(frame.type ?? '').startsWith('worker.permit_'));
+    expect(
+      bFramesAfterLogout.filter((frame) =>
+        ['code.approval.resolved', 'code.question.closed', 'code.session.status'].includes(
+          String(frame.type ?? '')
+        )
+      )
+    ).toEqual([]);
+    expect(
+      bFramesAfterLogout.some(
+        (frame) => frame.type === 'code.run_turn' && frame.payload?.clientMsgId === 's9-web-logout-b2'
+      )
+    ).toBe(true);
+
+    // A 原安装以新桌面登录 sid 领取挑战并以原键提交停工证据，只解本轮并保留正文。
+    const desktop2 = await f.loginDesktop();
+    expect(desktop2.sid).not.toBe(f.desktopSid);
+    const targetA = {
+      receiptStoreId: receiptA,
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      dispatchSeq: workA.dispatchSeq,
+      runId: workA.runId,
+    };
+    const challengeRes = await createStopChallenge(f, desktop2.token, deviceA, targetA);
+    expect(challengeRes.statusCode, challengeRes.body).toBe(200);
+    const challenge = WorkerDeviceStopEvidenceChallengeRespSchema.parse(
+      challengeRes.json().data
+    );
+    expect(challenge).toMatchObject({
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      dispatchSeq: workA.dispatchSeq,
+      runId: workA.runId,
+      stopEpoch: '1',
+      stopWatermark: '1',
+    });
+    const submitted = await f.request(
+      'POST',
+      `/api/v1/code/worker-devices/${deviceA.installId}/stop-evidence`,
+      buildSubmitBody(deviceA, challenge, { outcome: 'interrupted', stopWatermark: '1' }),
+      desktop2.token
+    );
+    expect(submitted.statusCode, submitted.body).toBe(200);
+    expect(submitted.json().data).toMatchObject({
+      applied: true,
+      outcome: 'interrupted',
+      installId: deviceA.installId,
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      runId: workA.runId,
+      stopEpoch: '1',
+      stopWatermark: '1',
+    });
+    const afterSuccess = await snapshotState(f, workA.sessionId, workA.clientMsgId);
+    expect(afterSuccess.session).toMatchObject({
+      status: 'idle',
+      dispatch_stop_epoch: '1',
+      dispatch_stop_ack_epoch: '1',
+      active_dispatch_client_msg_id: null,
+      active_run_id: null,
+    });
+    expect(afterSuccess.message).toMatchObject({
+      content: workA.content,
+      client_msg_id: workA.clientMsgId,
+      dispatch_close_reason: 'interrupted',
+    });
+    // B 的既有与后续工作不受 A 退出或补证影响。
+    expect(await snapshotState(f, workB.sessionId, workB.clientMsgId)).toEqual(beforeB);
+    expect(await snapshotState(f, workB2.sessionId, workB2.clientMsgId)).toMatchObject({
+      session: { status: 'running', active_run_id: workB2.runId },
+    });
+  }, 90_000);
+
+  it('网页提交给 A 后 A 执行许可到期：A 原卡终止且原键可进入停工补证，独立 B 连续工作不受影响', async () => {
+    const STAGGER_MS = 4000;
+    let now = Date.now();
+    const f = await makeFixture({ clock: () => now });
+    const deviceA = await f.pairDevice('书房网页许可A');
+    const receiptA = randomUUID();
+    const connA = await f.connectDevice(deviceA, (await f.issueTicket(deviceA)).ticket, receiptA);
+    const workA = await prepareRunningInput(f, deviceA, connA.socket, receiptA, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-permit-web-a',
+      runId: 'run-s9-permit-web-a',
+    });
+    const approvalA = await requestApprovalCard(
+      f,
+      connA.socket,
+      workA,
+      receiptA,
+      `s9-permit-web-apv-${randomUUID()}`
+    );
+    const questionA = await requestQuestionCard(
+      f,
+      connA.socket,
+      workA,
+      receiptA,
+      `s9-permit-web-q-${randomUUID()}`
+    );
+
+    // B 在 A 之后 4 秒（短于 5 秒续期窗口，避免推进时钟时 A 被提前续期）以独立桌面登录完成本代许可确认，使 A 到期时 B 仍有效。
+    now += STAGGER_MS;
+    const loginB = await f.loginDesktop();
+    expect(loginB.sid).not.toBe(f.desktopSid);
+    const deviceB = await f.pairDevice('客厅许可独立B', loginB.token);
+    const receiptB = randomUUID();
+    const connB = await f.connectDevice(
+      deviceB,
+      (await f.issueTicket(deviceB, loginB.token)).ticket,
+      receiptB
+    );
+    const workB = await prepareRunningInput(f, deviceB, connB.socket, receiptB, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-permit-web-b',
+      runId: 'run-s9-permit-web-b',
+    });
+    const beforeB = await snapshotState(f, workB.sessionId, workB.clientMsgId);
+    const framesB = connB.socket.frames.length;
+
+    // 仅推进到 A 许可到期之后；触发 A 评估即废弃本代并冻结原会话。
+    now += WORKER_EXECUTION_PERMIT_TTL_MS + 1 - STAGGER_MS;
+    const statusA = WorkerDeviceStatusSchema.parse(
+      (await f.getDevice(deviceA.installId)).json().data
+    );
+    expect(statusA).toMatchObject({ online: false, canDispatch: false, permitSequence: null });
+    await expect(connA.socket.closed).resolves.toMatchObject({ code: 4001 });
+    const statusB = WorkerDeviceStatusSchema.parse(
+      (await f.getDevice(deviceB.installId)).json().data
+    );
+    expect(statusB).toMatchObject({ online: true, canDispatch: true });
+    expect(statusB.permitSequence).toBeGreaterThanOrEqual(1);
+
+    await vi.waitFor(async () => {
+      const snapA = await snapshotState(f, workA.sessionId, workA.clientMsgId);
+      expect(snapA.session).toMatchObject({
+        status: 'interrupted_offline',
+        dispatch_stop_epoch: '1',
+        dispatch_stop_ack_epoch: '0',
+        dispatch_stop_run_id: workA.runId,
+      });
+      expect(snapA.message?.dispatch_close_reason).toBe('interrupted');
+    });
+    await vi.waitFor(async () => {
+      expect(await cardStatuses(f, approvalA.id, questionA.id)).toEqual({
+        approvalStatus: 'interrupted_offline',
+        questionStatus: 'closed',
+        questionClosedReason: '设备授权已失效，提问失效',
+      });
+    });
+
+    // B 仍可连续接活：网页提交的新任务正常派发，B 旧任务保持原样，无 A 的业务帧串入。
+    const workB2 = await prepareRunningInput(f, deviceB, connB.socket, receiptB, {
+      submitToken: f.ownerToken,
+      clientMsgId: 's9-permit-web-b2',
+      runId: 'run-s9-permit-web-b2',
+    });
+    expect(await snapshotState(f, workB.sessionId, workB.clientMsgId)).toEqual(beforeB);
+    const bBusinessFrames = connB.socket.frames
+      .slice(framesB)
+      .filter((frame) => !String(frame.type ?? '').startsWith('worker.permit_'));
+    expect(
+      bBusinessFrames.filter((frame) =>
+        ['code.approval.resolved', 'code.question.closed', 'code.session.status'].includes(
+          String(frame.type ?? '')
+        )
+      )
+    ).toEqual([]);
+    expect(
+      bBusinessFrames.some(
+        (frame) => frame.type === 'code.run_turn' && frame.payload?.clientMsgId === 's9-permit-web-b2'
+      )
+    ).toBe(true);
+
+    // A 原安装以新桌面登录 sid 领取挑战并以原键提交停工证据，只解本轮并保留正文。
+    const desktop2 = await f.loginDesktop();
+    expect(desktop2.sid).not.toBe(f.desktopSid);
+    const targetA = {
+      receiptStoreId: receiptA,
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      dispatchSeq: workA.dispatchSeq,
+      runId: workA.runId,
+    };
+    const challengeRes = await createStopChallenge(f, desktop2.token, deviceA, targetA);
+    expect(challengeRes.statusCode, challengeRes.body).toBe(200);
+    const challenge = WorkerDeviceStopEvidenceChallengeRespSchema.parse(
+      challengeRes.json().data
+    );
+    expect(challenge).toMatchObject({
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      dispatchSeq: workA.dispatchSeq,
+      runId: workA.runId,
+      stopEpoch: '1',
+      stopWatermark: '1',
+    });
+    const submitted = await f.request(
+      'POST',
+      `/api/v1/code/worker-devices/${deviceA.installId}/stop-evidence`,
+      buildSubmitBody(deviceA, challenge, { outcome: 'interrupted', stopWatermark: '1' }),
+      desktop2.token
+    );
+    expect(submitted.statusCode, submitted.body).toBe(200);
+    expect(submitted.json().data).toMatchObject({
+      applied: true,
+      outcome: 'interrupted',
+      installId: deviceA.installId,
+      sessionId: workA.sessionId,
+      clientMsgId: workA.clientMsgId,
+      runId: workA.runId,
+      stopEpoch: '1',
+      stopWatermark: '1',
+    });
+    const afterSuccess = await snapshotState(f, workA.sessionId, workA.clientMsgId);
+    expect(afterSuccess.session).toMatchObject({
+      status: 'idle',
+      dispatch_stop_epoch: '1',
+      dispatch_stop_ack_epoch: '1',
+      active_dispatch_client_msg_id: null,
+      active_run_id: null,
+    });
+    expect(afterSuccess.message).toMatchObject({
+      content: workA.content,
+      client_msg_id: workA.clientMsgId,
+      dispatch_close_reason: 'interrupted',
+    });
+    expect(await snapshotState(f, workB.sessionId, workB.clientMsgId)).toEqual(beforeB);
+    expect(await snapshotState(f, workB2.sessionId, workB2.clientMsgId)).toMatchObject({
+      session: { status: 'running', active_run_id: workB2.runId },
+    });
+  }, 90_000);
 });

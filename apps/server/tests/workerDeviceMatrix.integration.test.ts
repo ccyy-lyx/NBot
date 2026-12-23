@@ -66,6 +66,7 @@ import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 const DEVICES_URL = '/api/v1/code/worker-devices';
 const ATTENTION_URL = '/api/v1/code/attention';
 const TICKET_RE = /^[A-Za-z0-9_-]{43}$/;
+const hasPostgres = Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -635,7 +636,10 @@ async function createMatrixFixture(options: { desktop?: boolean; family?: boolea
         );
         expect(rows[0]?.node_id).toBeTruthy();
         nodeId = rows[0]!.node_id!;
-        expect(bundle.workerHub.captureCodeDispatchConnectionForNode(nodeId)).not.toBeNull();
+        const captured = permit
+          ? bundle.workerHub.captureCodeDispatchConnectionForNode(nodeId)
+          : bundle.workerHub.captureCodeControlConnectionForNode(nodeId);
+        expect(captured).not.toBeNull();
       },
       { timeout: 8000, interval: 20 }
     );
@@ -2992,8 +2996,8 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
     const sessionA = await f.createSession(projectA.id, { title: 'S12 退出 A 会话', permissionMode: 'approval' });
     const sessionB = await f.createSession(projectB.id, { title: 'S12 退出 B 会话', permissionMode: 'approval' });
 
-    // A 的当前输入由原桌面 sid 提交（退出时按 sid 冻结）；B 由网页主人 sid 提交且连在独立桌面登录。
-    const runA = await startRun(f, connA.socket, sessionA, 'S12-SUB-LOGOUT-A-RUN', 'sub-logout-a-run', f.desktop.token);
+    // A 的当前输入由网页 sid 提交、目标为 A 的桌面登录代（退出时按目标桌面 SID+登录代冻结，而非按原提交者）。
+    const runA = await startRun(f, connA.socket, sessionA, 'S12-SUB-LOGOUT-A-RUN', 'sub-logout-a-run');
     const reqAApv = `sub-logout-a-apv-${randomUUID()}`;
     const reqAQ = `sub-logout-a-q-${randomUUID()}`;
     connA.socket.send('code.approval.requested', {
@@ -3121,13 +3125,14 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
   }, 90_000);
 
   it('S12-SUB-permit 执行许可到期冻结原 sid 会话：有效主人端收到订阅/原卡/会话广播，家人/B 不串', async () => {
+    // 错开 4 秒（短于 5 秒续期窗口，避免推进时钟时 A 被提前续期），B 的本代许可到期晚于 A。
+    const PERMIT_STAGGER_MS = 4000;
     let now = Date.now();
     const f = await makeFixture({ desktop: true, family: true, clock: () => now });
     const ownerClient = await f.connectClient(f.ownerToken, true);
     const familyClient = await f.connectClient(f.familyToken!);
 
     const deviceA = await f.pairDevice('书房许可A');
-    const deviceB = await f.pairDevice('客厅许可B');
     const ticketA = await f.issueTicketOk(deviceA, f.desktop.token);
     const connA = await f.connectDevice(deviceA, ticketA.ticket, { nodeKey: 'permit-a' });
     const projectA = await f.createProject({
@@ -3137,7 +3142,8 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
       name: 'S12 许可 A 项目',
     });
     const sessionA = await f.createSession(projectA.id, { title: 'S12 许可 A 会话', permissionMode: 'approval' });
-    const runA = await startRun(f, connA.socket, sessionA, 'S12-SUB-PERMIT-A-RUN', 'sub-permit-a-run', f.desktop.token);
+    // A 的任务由网页主人 sid 提交、目标为 A 的桌面登录代（到期时按目标桌面 SID+登录代冻结，而非按原提交者）。
+    const runA = await startRun(f, connA.socket, sessionA, 'S12-SUB-PERMIT-A-RUN', 'sub-permit-a-run');
     const reqAApv = `sub-permit-a-apv-${randomUUID()}`;
     const reqAQ = `sub-permit-a-q-${randomUUID()}`;
     connA.socket.send('code.approval.requested', {
@@ -3157,9 +3163,23 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
     });
     const aQuestion = await waitForPendingQuestion(f, sessionA, reqAQ);
 
-    // B 使用旧设备连接模式（不带执行许可）保持在线可派，专门验证 A 的许可失效不会波及邻机。
-    const ticketB = await f.issueTicketOk(deviceB, f.desktop.token);
-    const connB = await f.connectDevice(deviceB, ticketB.ticket, { nodeKey: 'permit-b', permit: false });
+    // B 使用独立桌面登录并真实完成本代许可确认；错开时钟，使 A 到期时 B 仍在本代许可有效期内。
+    const loginB = await f.request('POST', '/api/v1/auth/login', {
+      username: f.username,
+      password: f.password,
+      deviceType: 'desktop',
+      deviceLabel: 'S12 许可独立 B 桌面登录',
+    });
+    expect(loginB.statusCode, loginB.body).toBe(200);
+    const desktopBToken = loginB.json().data.accessToken as string;
+    const meB = await f.request('GET', '/api/v1/auth/me', undefined, desktopBToken);
+    expect(meB.statusCode, meB.body).toBe(200);
+    const desktopBSid = meB.json().data.sid as string;
+    expect(desktopBSid).not.toBe(f.desktop.sid);
+    now += PERMIT_STAGGER_MS;
+    const deviceB = await f.pairDevice('客厅许可B', desktopBToken);
+    const ticketB = await f.issueTicketOk(deviceB, desktopBToken);
+    const connB = await f.connectDevice(deviceB, ticketB.ticket, { nodeKey: 'permit-b' });
     const projectB = await f.createProject({
       device: deviceB,
       socket: connB.socket,
@@ -3167,6 +3187,7 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
       name: 'S12 许可 B 项目',
     });
     const sessionB = await f.createSession(projectB.id, { title: 'S12 许可 B 会话', permissionMode: 'approval' });
+    // B 的任务同样由网页主人 sid 提交到 B 的独立桌面登录代，不受 A 的许可失效影响。
     const runB = await startRun(f, connB.socket, sessionB, 'S12-SUB-PERMIT-B-RUN', 'sub-permit-b-run');
     const reqBApv = `sub-permit-b-apv-${randomUUID()}`;
     const reqBQ = `sub-permit-b-q-${randomUUID()}`;
@@ -3196,8 +3217,8 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
 
     const familyFramesBeforeExpiry = familyClient.frames.length;
     const bFramesBeforeExpiry = connB.socket.frames.length;
-    // 推进到 A 许可到期之后；B 为旧设备连接不受许可到期影响。
-    now += WORKER_EXECUTION_PERMIT_TTL_MS + 1;
+    // 仅推进到 A 到期之后（t0+TTL+1）；B 在 t0+4s 确认，仍处于本代许可有效期内。
+    now += WORKER_EXECUTION_PERMIT_TTL_MS + 1 - PERMIT_STAGGER_MS;
     expect(await f.getStatus(deviceA.installId)).toMatchObject({
       phase: 'active',
       online: false,
@@ -3205,11 +3226,13 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
       permitSequence: null,
     });
     await expect(connA.socket.closed).resolves.toMatchObject({ code: 4001 });
-    expect(await f.getStatus(deviceB.installId)).toMatchObject({
+    const statusBAfterExpiry = await f.getStatus(deviceB.installId);
+    expect(statusBAfterExpiry).toMatchObject({
       phase: 'active',
       online: true,
       canDispatch: true,
     });
+    expect(statusBAfterExpiry.permitSequence).toBeGreaterThanOrEqual(1);
 
     const afterPermit = await waitForAttentionCounts(f, { pendingCount: 2, unreadCount: 3, ignoredPendingCount: 0 });
     expect(afterPermit.db).toEqual({ pendingUnread: 2, pending: 2, ignoredPending: 0, recentUnread: 1 });
@@ -3230,7 +3253,11 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
       )
     ).toEqual([]);
     expect(familyClient.frames.slice(familyFramesBeforeExpiry)).toEqual([]);
-    expect(connB.socket.frames.slice(bFramesBeforeExpiry)).toEqual([]);
+    // B 的许可续期挑战属于协议帧；到期隔离不得向 B 发送任何业务/派发帧。
+    const bBusinessFramesAfterExpiry = connB.socket.frames
+      .slice(bFramesBeforeExpiry)
+      .filter((frame) => !String(frame.type ?? '').startsWith('worker.permit_'));
+    expect(bBusinessFramesAfterExpiry).toEqual([]);
 
     const aApvCard = await f.request('GET', `/api/v1/code/approvals?sessionId=${sessionA}&sourceId=${aApproval.id}`, undefined, f.ownerToken);
     expect(aApvCard.json().data.items).toEqual([
@@ -3262,11 +3289,331 @@ describe('M2/S12 双机 + CLI 组合矩阵', () => {
       afterPermitCounts: afterPermit.data.counts,
       afterPermitDb: afterPermit.db,
       aPermitTtlMs: WORKER_EXECUTION_PERMIT_TTL_MS,
-      bPermitCapable: false,
+      permitStaggerMs: PERMIT_STAGGER_MS,
+      bPermitCapable: true,
+      bPermitSequenceAfterExpiry: statusBAfterExpiry.permitSequence,
+      bDesktopSidDistinct: desktopBSid !== f.desktop.sid,
       ownerBroadcasts: ['code.attention.changed', 'code.approval.resolved', 'code.question.closed', 'code.session.status'],
       familyFramesAfterExpiry: familyClient.frames.slice(familyFramesBeforeExpiry).length,
-      bFramesAfterExpiry: connB.socket.frames.slice(bFramesBeforeExpiry).length,
+      bBusinessFramesAfterExpiry: bBusinessFramesAfterExpiry.length,
+      bPermitProtocolFramesAfterExpiry: connB.socket.frames
+        .slice(bFramesBeforeExpiry)
+        .filter((frame) => String(frame.type ?? '').startsWith('worker.permit_')).length,
       bStillOnline: true,
     });
+  }, 90_000);
+
+  it('S12-SUB-legacy 未声明执行许可的桌面票连接仅允许连接/查询：零派发/零可执行 RPC 帧，独立 CLI 正对照，错误协议版本拒绝', async () => {
+    const f = await makeFixture({ desktop: true });
+    const cli = await f.connectCli('legacy-cli-pc');
+    // 独立 CLI 正对照的项目/会话在仅有 CLI 目标时先行登记（多目标并存后缺 installId 必须选择目标）。
+    const cliProject = await f.createProject({
+      socket: cli.socket,
+      absPath: path.join(f.home, `legacy-cli-${randomUUID().slice(0, 6)}`),
+      name: 'CLI 兼容项目',
+    });
+    const cliSession = await f.createSession(cliProject.id, { title: 'CLI 兼容会话' });
+    const device = await f.pairDevice('旧桌面只查询');
+    // 先用真实许可连接建好项目/会话并落一次登录代，再断开并以未声明执行许可的旧桌面连接重连。
+    const setupTicket = await f.issueTicketOk(device);
+    const setupConn = await f.connectDevice(device, setupTicket.ticket, { nodeKey: 'legacy-desktop' });
+    const project = await f.createProject({
+      device,
+      socket: setupConn.socket,
+      absPath: path.join(f.home, `legacy-${randomUUID().slice(0, 6)}`),
+      name: '旧桌面项目',
+    });
+    const session = await f.createSession(project.id, { title: '旧桌面会话', permissionMode: 'approval' });
+    await runDirect(f, setupConn.socket, session, 'LEGACY-PERMIT-SETUP-RUN', 'legacy-setup-1');
+    await setupConn.socket.close();
+    await vi.waitFor(
+      () => expect(f.bundle.workerHub.captureCodeDispatchConnectionForNode(setupConn.nodeId)).toBeNull(),
+      { timeout: 6000, interval: 20 }
+    );
+
+    const ticket = await f.issueTicketOk(device);
+    const conn = await f.connectDevice(device, ticket.ticket, {
+      nodeKey: 'legacy-desktop',
+      permit: false,
+      expectCanDispatch: false,
+    });
+    expect(conn.nodeId).toBe(setupConn.nodeId);
+    const legacyStatus = await f.getStatus(device.installId);
+    expect(legacyStatus).toMatchObject({
+      phase: 'active',
+      online: true,
+      canDispatch: false,
+      permitSequence: null,
+    });
+    // 登记后旧桌面不得收到许可挑战、派发或目录授予帧。
+    expect(conn.socket.frames.filter((frame) => frame.type !== 'worker.registered')).toEqual([]);
+    expect(f.bundle.workerHub.captureCodeDispatchConnectionForNode(conn.nodeId)).toBeNull();
+    expect(f.bundle.workerHub.captureCodeControlConnectionForNode(conn.nodeId)).not.toBeNull();
+    expect(f.bundle.workerHub.isRunDispatchReadyForNode(conn.nodeId)).toBe(false);
+
+    // 只读查询 RPC 仍可用（连接/查询兼容），但不产生任何派发帧。
+    const legacyFramesBeforeQuery = conn.socket.frames.length;
+    await f.bundle.workerHub.callWorkerRpcForNode(conn.nodeId, 'workflow.state', {});
+    const queryFrames = conn.socket.frames.slice(legacyFramesBeforeQuery);
+    expect(
+      queryFrames.filter((frame) => frame.type === 'rpc.request' && frame.method === 'workflow.state')
+    ).toHaveLength(1);
+    const framesAfterQuery = conn.socket.frames.length;
+
+    // 旧桌面新建项目也不得收到目录授予 RPC；直发/队列/可执行 RPC 全部拒绝且零出帧。
+    await f.createProject({
+      device,
+      socket: conn.socket,
+      absPath: path.join(f.home, `legacy-extra-${randomUUID().slice(0, 6)}`),
+      name: '旧桌面追加项目',
+      waitDir: false,
+    });
+    const direct = await f.sendMessage(session, 'LEGACY-DIRECT-REFUSED', 'legacy-direct-1');
+    expect(direct.statusCode, direct.body).toBe(409);
+    const queued = await f.sendQueue(session, 'LEGACY-QUEUED-NOT-DISPATCHED', 'legacy-queue-1');
+    expect(queued.statusCode, queued.body).toBe(201);
+    await expect(
+      f.bundle.workerHub.callWorkerRpcForNode(conn.nodeId, 'code.fork_session', {})
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_PERMIT_REQUIRED,
+    });
+    // 即使触发队列补派扫描也不得向旧桌面发送任何业务/可执行帧或目录授予。
+    await f.bundle.workerHub.hooks.onWorkerDispatchReady?.();
+    await sleep(200);
+    const afterQueryFrames = conn.socket.frames.slice(framesAfterQuery);
+    expect(afterQueryFrames).toEqual([]);
+    expect(conn.socket.dirs).toEqual([]);
+    expect(conn.socket.frames.some((frame) => String(frame.type ?? '').startsWith('worker.permit_'))).toBe(false);
+    expect(conn.socket.frames.filter((frame) => frame.type === 'code.run_turn')).toEqual([]);
+    const queueRow = await f.db.query<{ status: string }>(
+      `SELECT status FROM code_send_queue WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+      [session, 'legacy-queue-1']
+    );
+    expect(queueRow[0]?.status).toBe('queued');
+
+    // 独立 CLI 通道保持兼容正对照：同一时间同 Hub 正常接活并执行。
+    const cliRun = await runDirect(
+      f,
+      cli.socket,
+      cliSession,
+      `LEGACY-CLI-POSITIVE-${randomUUID()}`,
+      'legacy-cli-1'
+    );
+    expect(cliRun.frame.payload?.prompt).toContain('LEGACY-CLI-POSITIVE-');
+
+    // 声明但不受支持的执行许可协议版本仍须在登记前明确拒绝并关闭。
+    const badDevice = await f.pairDevice('错误协议桌面');
+    const badTicket = await f.issueTicketOk(badDevice);
+    const badSocket = await f.openSocket(
+      { [WORKER_DEVICE_TICKET_HEADER]: badTicket.ticket },
+      { autoPermit: false }
+    );
+    badSocket.send('worker.hello', {
+      installId: badDevice.installId,
+      nodeKey: 'bad-protocol-desktop',
+      hostname: badDevice.hostname,
+      platform: 'win32',
+      agents: { codex: { ready: true } },
+      authorizedDirs: [],
+      authorizationSync: 3,
+      dispatchProtocol: 1,
+      receiptStoreId: randomUUID(),
+      contextProtocol: 1,
+      executionPermit: WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL + 1,
+    });
+    const badError = await badSocket.waitFrame('worker.error');
+    expect(badError.payload?.code).toBe(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_PERMIT_UNSUPPORTED);
+    await expect(badSocket.closed).resolves.toMatchObject({ code: 4001 });
+    expect(badSocket.frames.some((frame) => frame.type === 'worker.registered')).toBe(false);
+    expect(await f.getStatus(badDevice.installId)).toMatchObject({ online: false });
+    evidence('S12-SUB-legacy', {
+      legacyOnline: legacyStatus.online,
+      legacyCanDispatch: legacyStatus.canDispatch,
+      legacyPermitSequence: legacyStatus.permitSequence,
+      legacyQueryRpcFrames: 1,
+      legacyAfterQueryFrames: afterQueryFrames.length,
+      legacyQueuedStatus: queued.statusCode,
+      legacyQueueRowStatus: queueRow[0]?.status,
+      legacyDirectStatus: direct.statusCode,
+      cliPositiveExecuted: true,
+      unsupportedProtocolCode: badError.payload?.code,
+    });
+  }, 90_000);
+
+  it.runIf(hasPostgres)('S12-ENG03 同节点两会话冻结部分失败：第一笔提交后第二笔回滚仍发布第一笔通知，失效 SID 零业务帧', async () => {
+    const f = await makeFixture({ desktop: true, family: true });
+    const ownerClient = await f.connectClient(f.ownerToken, true);
+    const desktopOwnerClient = await f.connectClient(f.desktop.token, true);
+    const familyClient = await f.connectClient(f.familyToken!);
+    const deviceA = await f.pairDevice('书房部分失败A');
+    const ticketA = await f.issueTicketOk(deviceA, f.desktop.token);
+    const connA = await f.connectDevice(deviceA, ticketA.ticket, { nodeKey: 'eng03-a' });
+    const projectA = await f.createProject({
+      device: deviceA,
+      socket: connA.socket,
+      absPath: path.join(f.home, `eng03-${randomUUID().slice(0, 6)}`),
+      name: 'S12 ENG03 项目',
+    });
+    const session1 = await f.createSession(projectA.id, { title: 'S12 ENG03 会话1', permissionMode: 'approval' });
+    const session2 = await f.createSession(projectA.id, { title: 'S12 ENG03 会话2', permissionMode: 'approval' });
+    const [firstSession, secondSession] = [session1, session2].sort() as [string, string];
+    const startFor = async (sessionId: string, tag: string) => {
+      // 两会话均由原桌面 sid 提交：旧实现会先提交第一笔再在第二笔失败时丢失首笔已提交快照。
+      const run = await startRun(
+        f,
+        connA.socket,
+        sessionId,
+        `S12-ENG03-${tag}`,
+        `eng03-${tag}`,
+        f.desktop.token
+      );
+      const apvReq = `eng03-apv-${tag}-${randomUUID()}`;
+      const qReq = `eng03-q-${tag}-${randomUUID()}`;
+      connA.socket.send('code.approval.requested', {
+        ...runDispatchFrame(run),
+        workerReqId: apvReq,
+        actionType: 'terminal_exec',
+        commandText: `cmd /c S12_ENG03_${tag}`,
+        targetPath: `C:/S12_ENG03/${tag}`,
+        scope: 'inside',
+      });
+      const approval = await waitForPendingApproval(f, sessionId, apvReq);
+      connA.socket.send('code.question.requested', {
+        ...runDispatchFrame(run),
+        reqId: qReq,
+        title: `S12_ENG03_${tag}`,
+        questions: [{ id: 'q1', title: '选择', options: [] }],
+      });
+      const question = await waitForPendingQuestion(f, sessionId, qReq);
+      return { run, approval, question };
+    };
+    const first = await startFor(firstSession, 'FIRST');
+    const second = await startFor(secondSession, 'SECOND');
+    const baseline = await waitForAttentionCounts(f, { pendingCount: 4, unreadCount: 4, ignoredPendingCount: 0 });
+    expect(baseline.db).toEqual({ pendingUnread: 4, pending: 4, ignoredPending: 0, recentUnread: 0 });
+    await ownerClient.waitFrame(
+      'code.attention.changed',
+      (payload) => String(payload.revision) === baseline.data.revision,
+      8000
+    );
+
+    const secondId = secondSession.toLowerCase();
+    const desktopFramesBeforeLogout = desktopOwnerClient.frames.length;
+    const familyFramesBeforeLogout = familyClient.frames.length;
+    try {
+      await f.db.query(
+        `CREATE OR REPLACE FUNCTION s12_eng03_fail_second_freeze() RETURNS trigger AS $$
+         BEGIN
+           IF NEW.id::text = '${secondId}' THEN
+             RAISE EXCEPTION 'S12_ENG03_INJECTED_FREEZE_FAILURE';
+           END IF;
+           RETURN NEW;
+         END
+         $$ LANGUAGE plpgsql`
+      );
+      await f.db.query(
+        `CREATE TRIGGER s12_eng03_fail_second_freeze_trg
+           BEFORE UPDATE OF status ON code_sessions
+           FOR EACH ROW EXECUTE FUNCTION s12_eng03_fail_second_freeze()`
+      );
+      const logout = await f.request('POST', '/api/v1/auth/logout', { refreshToken: f.desktop.refreshToken });
+      expect(logout.statusCode, logout.body).toBe(200);
+      await expect(connA.socket.closed).resolves.toMatchObject({ code: 4001 });
+      expect(await f.getStatus(deviceA.installId)).toMatchObject({
+        phase: 'active',
+        online: false,
+        connectionId: null,
+      });
+      expect((await f.request('GET', '/api/v1/auth/me', undefined, f.desktop.token)).statusCode).toBe(401);
+
+      const afterFailure = await waitForAttentionCounts(f, { pendingCount: 2, unreadCount: 3, ignoredPendingCount: 0 });
+      expect(afterFailure.db).toEqual({ pendingUnread: 2, pending: 2, ignoredPending: 0, recentUnread: 1 });
+      await expectFrozenSessionBroadcasts(ownerClient, f, {
+        sessionId: firstSession,
+        approvalId: first.approval.id,
+        questionId: first.question.id,
+        listData: afterFailure.data,
+      });
+      expect(
+        ownerClient.frames.filter(
+          (frame) =>
+            (frame.type === 'code.approval.resolved' && frame.payload?.approvalId === second.approval.id) ||
+            (frame.type === 'code.question.closed' && frame.payload?.questionId === second.question.id) ||
+            (frame.type === 'code.session.status' && frame.payload?.sessionId === secondSession)
+        )
+      ).toEqual([]);
+
+      await desktopOwnerClient.waitFrame('session.revoked', undefined, 4000);
+      await vi.waitFor(() => expect(desktopOwnerClient.ws.readyState).toBeGreaterThanOrEqual(2), {
+        timeout: 4000,
+        interval: 20,
+      });
+      expect(desktopOwnerClient.frames.slice(desktopFramesBeforeLogout).map((frame) => frame.type)).toEqual(['session.revoked']);
+      expect(familyClient.frames.slice(familyFramesBeforeLogout)).toEqual([]);
+
+      const firstState = await f.db.query<Record<string, unknown>>(
+        `SELECT status, dispatch_stop_epoch::text AS dispatch_stop_epoch,
+                active_dispatch_client_msg_id, active_run_id, dispatch_stop_run_id
+           FROM code_sessions WHERE id = $1::uuid`,
+        [firstSession]
+      );
+      expect(firstState[0]).toMatchObject({
+        status: 'interrupted_offline',
+        dispatch_stop_epoch: '1',
+        active_dispatch_client_msg_id: null,
+        active_run_id: null,
+        dispatch_stop_run_id: first.run.runId,
+      });
+      const firstMsg = await f.db.query<Record<string, unknown>>(
+        `SELECT dispatch_close_reason FROM code_messages WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+        [firstSession, first.run.clientMsgId]
+      );
+      expect(firstMsg[0]).toMatchObject({ dispatch_close_reason: 'interrupted' });
+      expect((await f.db.query('SELECT status FROM code_approvals WHERE id = $1::uuid', [first.approval.id]))[0]).toMatchObject({
+        status: 'interrupted_offline',
+      });
+      expect((await f.db.query('SELECT status, closed_reason FROM code_questions WHERE id = $1::uuid', [first.question.id]))[0]).toMatchObject({
+        status: 'closed',
+        closed_reason: '设备授权已失效，提问失效',
+      });
+
+      // 第二笔事务失败已整体回滚：会话仍运行、审批/提问仍待处理、消息未关闭。
+      const secondState = await f.db.query<Record<string, unknown>>(
+        `SELECT status, dispatch_stop_epoch::text AS dispatch_stop_epoch,
+                active_dispatch_client_msg_id, active_run_id, dispatch_stop_run_id
+           FROM code_sessions WHERE id = $1::uuid`,
+        [secondSession]
+      );
+      expect(secondState[0]).toMatchObject({
+        status: 'waiting_approval',
+        active_dispatch_client_msg_id: second.run.clientMsgId,
+        active_run_id: second.run.runId,
+      });
+      expect(secondState[0]?.dispatch_stop_run_id ?? null).toBeNull();
+      const secondMsg = await f.db.query<Record<string, unknown>>(
+        `SELECT dispatch_close_reason FROM code_messages WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+        [secondSession, second.run.clientMsgId]
+      );
+      expect(secondMsg[0]).toMatchObject({ dispatch_close_reason: null });
+      expect((await f.db.query('SELECT status FROM code_approvals WHERE id = $1::uuid', [second.approval.id]))[0]).toMatchObject({
+        status: 'pending',
+      });
+      expect((await f.db.query('SELECT status FROM code_questions WHERE id = $1::uuid', [second.question.id]))[0]).toMatchObject({
+        status: 'pending',
+      });
+      evidence('S12-ENG03', {
+        firstSessionStatus: firstState[0]?.status,
+        firstBroadcasts: ['code.attention.changed', 'code.approval.resolved', 'code.question.closed', 'code.session.status'],
+        secondSessionStatus: secondState[0]?.status,
+        secondApprovalStillPending: true,
+        desktopFramesAfterLogout: ['session.revoked'],
+        familyFramesAfterLogout: 0,
+        ownerAttentionAfterFailure: afterFailure.db,
+      });
+    } finally {
+      await f.db.query('DROP TRIGGER IF EXISTS s12_eng03_fail_second_freeze_trg ON code_sessions');
+      await f.db.query('DROP FUNCTION IF EXISTS s12_eng03_fail_second_freeze()');
+    }
   }, 90_000);
 });
