@@ -374,9 +374,9 @@ async function saveWorkflowInjection(
 async function requireAuthorizedProject(
   dbContext: DbContext,
   projectId: string
-): Promise<{ id: string; abs_path: string }> {
-  const rows = await dbContext.query<{ id: string; abs_path: string }>(
-    `SELECT id, abs_path FROM authorized_projects WHERE id = $1`,
+): Promise<{ id: string; abs_path: string; worker_node_id: string }> {
+  const rows = await dbContext.query<{ id: string; abs_path: string; worker_node_id: string }>(
+    `SELECT id, abs_path, worker_node_id FROM authorized_projects WHERE id = $1`,
     [projectId]
   );
   const project = rows[0];
@@ -431,20 +431,22 @@ function toWorkflowUpgradeAppError(err: unknown): AppError {
 
 /** Worker 内存里的当前 bundle 版本；读不到时交给 upgrade 自身再次校验 */
 async function readWorkerBundleVersion(
-  workerHub: WorkerHub
+  workerHub: WorkerHub,
+  target: WorkflowTarget | null
 ): Promise<string | null> {
+  if (!target) return null;
   try {
-    const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
-      'workflow.state',
-      {},
-      2000
-    );
+    const payload = target.mode === 'legacy'
+      ? await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>('workflow.state', {}, 2000)
+      : await workerHub.callWorkerRpcForNode<WorkerWorkflowStatePayload>(target.nodeId, 'workflow.state', {}, 2000);
     const version = payload?.state?.bundleVersion;
     return typeof version === 'string' && version.trim() ? version : null;
   } catch {
     return null;
   }
 }
+
+type WorkflowTarget = { mode: 'node'; nodeId: string } | { mode: 'legacy' };
 
 export function registerCodeWorkflowRoutes(
   app: FastifyInstance,
@@ -456,6 +458,113 @@ export function registerCodeWorkflowRoutes(
   let workflowMutationInFlight = false;
   // 项目级升级单飞：同一项目不允许并发预览确认后重复写盘
   const workflowUpgradeInFlight = new Set<string>();
+  const perNodeHub = () =>
+    typeof workerHub.captureCodeControlConnectionForNode === 'function' &&
+    typeof workerHub.callWorkerRpcForNode === 'function';
+  const offlineError = (userMessage = '主力电脑离线，请先开机连接') => new AppError({
+    statusCode: 409,
+    code: ErrorCode.WORKER_OFFLINE,
+    message: 'Primary development worker is offline',
+    userMessage,
+  });
+  /** 由授权项目反查原节点目标；真实 Hub 无连接即 null，旧测试桩（在线但无节点身份）保留 legacy 形状。 */
+  const resolveProjectTarget = (nodeId: string): WorkflowTarget | null => {
+    if (!perNodeHub()) return { mode: 'legacy' };
+    if (workerHub.captureCodeControlConnectionForNode!(nodeId)) return { mode: 'node', nodeId };
+    if (workerHub.isOnline() && workerHub.getActiveNodeId() === null) return { mode: 'legacy' };
+    return null;
+  };
+  const readSelector = (request: { query?: unknown; body?: unknown }): string | null => {
+    const query = (request.query ?? {}) as Record<string, unknown>;
+    const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+      ? (request.body as Record<string, unknown>) : {};
+    const raw = query.installId !== undefined ? query.installId : body.installId;
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new AppError({
+        statusCode: 400, code: ErrorCode.VALIDATION_ERROR,
+        message: 'installId must be a UUID string', userMessage: '电脑标识格式不正确',
+      });
+    }
+    return UuidSchema.parse(raw.trim()).toLowerCase();
+  };
+  /** 全局工作流操作的目标解析：显式 installId 优先；多在线候选缺目标返回 409 TARGET_REQUIRED。 */
+  const resolveGlobalTarget = async (
+    request: { query?: unknown; body?: unknown; authUser?: { id?: string } }
+  ): Promise<WorkflowTarget | null> => {
+    if (!perNodeHub()) return workerHub.isOnline() ? { mode: 'legacy' } : null;
+    const selector = readSelector(request);
+    if (selector) {
+      const [binding] = await dbContext.query<{
+        owner_id: string; node_id: string | null; phase: string; bound_at: Date | string | null;
+      }>(
+        `SELECT owner_id::text AS owner_id, node_id::text AS node_id, phase, bound_at
+           FROM worker_device_bindings WHERE install_id = $1::uuid`,
+        [selector]
+      );
+      if (binding) {
+        if (request.authUser?.id && binding.owner_id !== request.authUser.id) {
+          throw new AppError({
+            statusCode: 404, code: ErrorCode.NOT_FOUND,
+            message: 'Worker device not found', userMessage: '未找到这台电脑的配对记录',
+          });
+        }
+        if (binding.phase !== 'active' || !binding.bound_at || !binding.node_id) {
+          throw new AppError({
+            statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop device is not active', userMessage: '这台电脑尚未完成配对确认，请先在这台电脑上线',
+          });
+        }
+        return { mode: 'node', nodeId: binding.node_id };
+      }
+      const [cliNode] = await dbContext.query<{ id: string }>(
+        `SELECT n.id::text AS id FROM worker_nodes n
+          WHERE n.install_id = $1
+            AND NOT EXISTS (SELECT 1 FROM worker_device_bindings b WHERE b.node_id = n.id)
+          LIMIT 1`,
+        [selector]
+      );
+      if (!cliNode) {
+        throw new AppError({
+          statusCode: 404, code: ErrorCode.NOT_FOUND,
+          message: 'Worker install not found', userMessage: '未找到这台电脑的登记记录',
+        });
+      }
+      return { mode: 'node', nodeId: cliNode.id };
+    }
+    const onlineIds = workerHub.getOnlineNodeIds?.() ?? [];
+    if (onlineIds.length > 1) {
+      throw new AppError({
+        statusCode: 409, code: 'TARGET_REQUIRED',
+        message: 'Multiple online worker targets; installId selector is required',
+        userMessage: '检测到多台在线的电脑，请先选择要操作哪一台电脑',
+      });
+    }
+    if (onlineIds.length === 1) return { mode: 'node', nodeId: onlineIds[0] };
+    if (workerHub.isOnline() && workerHub.getActiveNodeId() === null) return { mode: 'legacy' };
+    return null;
+  };
+  const requireReachableTarget = (target: WorkflowTarget | null, error: () => AppError): WorkflowTarget => {
+    if (!target) throw error();
+    if (target.mode === 'node' && !workerHub.captureCodeControlConnectionForNode!(target.nodeId)) {
+      throw error();
+    }
+    return target;
+  };
+  /** 按目标连接发 RPC；CLI/legacy 保留原参数数量（未传超时的调用仍为两参）。 */
+  const callTargetRpc = <T>(
+    target: WorkflowTarget,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number
+  ): Promise<T> => {
+    if (target.mode === 'legacy') {
+      return timeoutMs === undefined
+        ? workerHub.callWorkerRpc<T>(method, params)
+        : workerHub.callWorkerRpc<T>(method, params, timeoutMs);
+    }
+    return workerHub.callWorkerRpcForNode<T>(target.nodeId, method, params, timeoutMs);
+  };
 
   // 1. 获取 10 项内置工作流元数据列表（仅主人）
   app.get(
@@ -464,25 +573,33 @@ export function registerCodeWorkflowRoutes(
     async () => {
       const current = await ensureWorkflowBundleRow(dbContext);
       // Worker 在线时以 Worker 内存状态为准（重启后可能是 cache/builtin/local），
-      // 同步失败/离线则回退 DB 上次状态，不阻塞设置页。
-      if (workerHub.isOnline() && !workflowMutationInFlight) {
-        try {
-          const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
-            'workflow.state',
-            {},
-            2000
-          );
-          const parsed = parseWorkerWorkflowState(
-            payload,
-            normalizeSkills(current.skills_json),
-            toIsoString(current.refreshed_at) ?? new Date().toISOString()
-          );
-          if (parsed) {
-            const synced = await upsertWorkflowState(dbContext, parsed);
-            return createSuccess(toBundleDto(synced));
+      // 同步失败/离线则回退 DB 上次状态，不阻塞设置页。多机时取确定展示默认：CLI 优先，否则最小节点 ID。
+      if (!workflowMutationInFlight) {
+        let target: WorkflowTarget | null = null;
+        if (!perNodeHub()) {
+          target = workerHub.isOnline() ? { mode: 'legacy' } : null;
+        } else {
+          const onlineIds = workerHub.getOnlineNodeIds?.() ?? [];
+          const cliActive = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+          if (cliActive && onlineIds.includes(cliActive)) target = { mode: 'node', nodeId: cliActive };
+          else if (onlineIds.length) target = { mode: 'node', nodeId: [...onlineIds].sort()[0] };
+          else if (workerHub.isOnline() && workerHub.getActiveNodeId() === null) target = { mode: 'legacy' };
+        }
+        if (target) {
+          try {
+            const payload = await callTargetRpc<WorkerWorkflowStatePayload>(target, 'workflow.state', {}, 2000);
+            const parsed = parseWorkerWorkflowState(
+              payload,
+              normalizeSkills(current.skills_json),
+              toIsoString(current.refreshed_at) ?? new Date().toISOString()
+            );
+            if (parsed) {
+              const synced = await upsertWorkflowState(dbContext, parsed);
+              return createSuccess(toBundleDto(synced));
+            }
+          } catch {
+            // 旧 Worker / 离线 / 超时：保留 DB 上次状态
           }
-        } catch {
-          // 旧 Worker / 离线 / 超时：保留 DB 上次状态
         }
       }
       return createSuccess(toBundleDto(current));
@@ -493,7 +610,7 @@ export function registerCodeWorkflowRoutes(
   app.post(
     '/api/v1/code/workflows/check-github',
     { preHandler: [guards.requireOwner] },
-    async () => {
+    async (request) => {
       // Hub 侧单飞：两个标签页同时点也只允许一个检查进入 Worker
       if (workflowMutationInFlight) {
         throw new AppError({
@@ -506,18 +623,15 @@ export function registerCodeWorkflowRoutes(
       workflowMutationInFlight = true;
       try {
         const current = await ensureWorkflowBundleRow(dbContext);
-        if (!workerHub.isOnline()) {
-          throw new AppError({
-            statusCode: 409,
-            code: ErrorCode.WORKER_OFFLINE,
-            message: 'Primary development worker is offline',
-            userMessage: '主力电脑离线，请先开机连接后再检查工作流更新',
-          });
-        }
+        const target = requireReachableTarget(
+          await resolveGlobalTarget(request),
+          () => offlineError('主力电脑离线，请先开机连接后再检查工作流更新')
+        );
 
         let payload: WorkerWorkflowStatePayload;
         try {
-          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+          payload = await callTargetRpc<WorkerWorkflowStatePayload>(
+            target,
             'workflow.check_github',
             {},
             20000
@@ -575,7 +689,7 @@ export function registerCodeWorkflowRoutes(
   app.post(
     '/api/v1/code/workflows/use-builtin',
     { preHandler: [guards.requireOwner] },
-    async () => {
+    async (request) => {
       if (workflowMutationInFlight) {
         throw new AppError({
           statusCode: 409,
@@ -587,18 +701,15 @@ export function registerCodeWorkflowRoutes(
       workflowMutationInFlight = true;
       try {
         const current = await ensureWorkflowBundleRow(dbContext);
-        if (!workerHub.isOnline()) {
-          throw new AppError({
-            statusCode: 409,
-            code: ErrorCode.WORKER_OFFLINE,
-            message: 'Primary development worker is offline',
-            userMessage: '主力电脑离线，请先开机连接后再回滚工作流',
-          });
-        }
+        const target = requireReachableTarget(
+          await resolveGlobalTarget(request),
+          () => offlineError('主力电脑离线，请先开机连接后再回滚工作流')
+        );
 
         let payload: WorkerWorkflowStatePayload;
         try {
-          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+          payload = await callTargetRpc<WorkerWorkflowStatePayload>(
+            target,
             'workflow.use_builtin',
             {},
             8000
@@ -653,6 +764,7 @@ export function registerCodeWorkflowRoutes(
         const body = WorkflowRefreshReqSchema.parse(request.body ?? {});
         const current = await ensureWorkflowBundleRow(dbContext);
         const targetSourcePath = body.sourcePath ?? current.source_path;
+        const target = requireReachableTarget(await resolveGlobalTarget(request), () => offlineError());
 
         let refreshed: {
           sourcePath: string;
@@ -660,7 +772,7 @@ export function registerCodeWorkflowRoutes(
           skills: WorkflowSkillMeta[];
         };
         try {
-          refreshed = await workerHub.callWorkerRpc('workflow.refresh', {
+          refreshed = await callTargetRpc(target, 'workflow.refresh', {
             sourcePath: targetSourcePath,
           });
         } catch (err) {
@@ -708,18 +820,11 @@ export function registerCodeWorkflowRoutes(
     { preHandler: [guards.requireOwner] },
     async (request) => {
       const body = CodeInjectionPreviewReqSchema.parse(request.body ?? {});
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Primary development worker is offline',
-          userMessage: '主力电脑离线，无法读取注入内容',
-        });
-      }
       let cwd: string | undefined;
+      let target: WorkflowTarget;
       if (body.projectId) {
-        const project = await dbContext.query<{ abs_path: string }>(
-          `SELECT abs_path FROM authorized_projects WHERE id = $1`,
+        const project = await dbContext.query<{ abs_path: string; worker_node_id: string }>(
+          `SELECT abs_path, worker_node_id FROM authorized_projects WHERE id = $1`,
           [body.projectId]
         );
         if (project.length === 0) {
@@ -731,15 +836,35 @@ export function registerCodeWorkflowRoutes(
           });
         }
         cwd = project[0].abs_path;
+        target = requireReachableTarget(
+          resolveProjectTarget(project[0].worker_node_id),
+          () => new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，无法读取注入内容',
+          })
+        );
+      } else {
+        target = requireReachableTarget(
+          await resolveGlobalTarget(request),
+          () => new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，无法读取注入内容',
+          })
+        );
       }
       try {
-        const preview = await workerHub.callWorkerRpc<{
+        const preview = await callTargetRpc<{
           finalPrompt: string;
           sources: string[];
           bundleVersion: string;
           detectedProjectRules: string[];
           truncated: boolean;
         }>(
+          target,
           'workflow.preview_injection',
           {
             skill: body.skill ?? 'auto',
@@ -771,9 +896,11 @@ export function registerCodeWorkflowRoutes(
       const body = InjectWorkflowReqSchema.parse(request.body);
 
       const proj = await requireAuthorizedProject(dbContext, id);
+      const target = requireReachableTarget(resolveProjectTarget(proj.worker_node_id), () => offlineError());
 
       try {
-        const res = await workerHub.callWorkerRpc<InjectWorkflowResp>(
+        const res = await callTargetRpc<InjectWorkflowResp>(
+          target,
           'workflow.inject',
           {
             targetDir: proj.abs_path,
@@ -827,12 +954,11 @@ export function registerCodeWorkflowRoutes(
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
       const project = await requireAuthorizedProject(dbContext, id);
-      if (!workerHub.isOnline()) {
-        throw workflowWorkerOfflineError();
-      }
+      const target = requireReachableTarget(resolveProjectTarget(project.worker_node_id), workflowWorkerOfflineError);
       const previous = await loadWorkflowInjection(dbContext, id);
       try {
-        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+        const report = await callTargetRpc<WorkflowUpgradeReport>(
+          target,
           'workflow.upgrade_preview',
           {
             targetDir: project.abs_path,
@@ -867,13 +993,11 @@ export function registerCodeWorkflowRoutes(
 
       try {
         const project = await requireAuthorizedProject(dbContext, id);
-        if (!workerHub.isOnline()) {
-          throw workflowWorkerOfflineError();
-        }
+        const target = requireReachableTarget(resolveProjectTarget(project.worker_node_id), workflowWorkerOfflineError);
 
         // 预览后工作流可能已更新：先按 Worker 当前版本做一次快速校验，
         // Worker 在执行时还会再次校验，避免预览与写入不一致。
-        const currentVersion = await readWorkerBundleVersion(workerHub);
+        const currentVersion = await readWorkerBundleVersion(workerHub, target);
         if (
           currentVersion &&
           currentVersion !== body.expectedBundleVersion
@@ -887,7 +1011,8 @@ export function registerCodeWorkflowRoutes(
         }
 
         const previous = await loadWorkflowInjection(dbContext, id);
-        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+        const report = await callTargetRpc<WorkflowUpgradeReport>(
+          target,
           'workflow.upgrade',
           {
             targetDir: project.abs_path,

@@ -62,6 +62,7 @@ import {
   type CodeDispatchConnection,
   type CodeDispatchFrame as CapturedWorkerFrame,
   type CodeDispatchSlot,
+  type CodeStopResult,
 } from '../services/codeDispatchState.js';
 import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
 import {
@@ -79,6 +80,7 @@ import {
 import { replayWorktreeCleanupIntents, WORKTREE_CLEANUPS_KEY } from '../services/codeWorktree.js';
 import {
   lockDeviceBindingByNodeTx,
+  lockDispatchSessionWithInstall,
   readDeviceBindingByNode,
   readOwnershipRow,
   recordLoginGenerationForHelloTx,
@@ -120,6 +122,16 @@ interface DeviceSocketMeta {
   contextProtocol: 1 | null;
   loginGeneration: string;
   ready: boolean;
+  /** S7：本连接代际的授权目录与代际号；撤权/增量授权/清理只认可同一连接代。 */
+  authorizationGeneration: number;
+  authorizedDirs: string[];
+}
+
+/** S7：按节点解析出的完整连接上下文（CLI 或桌面设备），含授权代际与就绪标志。 */
+export interface WorkerNodeConnection extends CodeDispatchConnection {
+  readonly authorizationGeneration: number;
+  readonly authorizedDirs: readonly string[];
+  readonly ready: boolean;
 }
 
 interface WorkerSocketContext {
@@ -230,6 +242,14 @@ function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/** 规范化 Worker 回传/数据库读取的授权目录清单，保持与 CLI 旧逻辑一致的裁剪上限。 */
+function normalizeAuthorizedDirs(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value
+    .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim()))
+    .slice(0, 1000);
 }
 
 /**
@@ -498,6 +518,11 @@ interface PendingRpc {
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** S7：区分 CLI 单槽与设备连接；设备 RPC 只接受所属连接与同一授权代的回包。 */
+  channel: 'cli' | 'desktop';
+  nodeId: string | null;
+  connectionId: string | null;
+  authorizationGeneration: number | null;
 }
 
 export interface WorkerApprovalInbound {
@@ -543,6 +568,8 @@ export interface WorkerHubHooks {
   onContextBlockedSubagent?: (runId: string) => Promise<void>;
   /** Worker 上线后先完成原生会话和编排对账。 */
   onWorkerOnline?: () => Promise<void>;
+  /** S7：单个设备节点登记就绪后对账该节点的恢复与待办。 */
+  onWorkerNodeOnline?: (nodeId: string) => Promise<void>;
   /** 对账完成后再补派空闲会话的队首。 */
   onWorkerDispatchReady?: () => Promise<void>;
 }
@@ -735,6 +762,9 @@ export class WorkerHub {
   /** S6：按节点索引的已登记设备安装与连接上下文 */
   private readonly deviceInstallByNode = new Map<string, string>();
   private readonly deviceSocketMeta = new WeakMap<WebSocket, DeviceSocketMeta>();
+  /** S7：设备节点尚未确认的目录增量授权，按节点保留待重连/周期补偿。 */
+  private readonly pendingDeviceDirectoryGrants = new Map<string, Set<string>>();
+  private readonly flushingDeviceDirectoryGrants = new Set<string>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -838,7 +868,7 @@ export class WorkerHub {
     this.receiptStoreId = null;
     this.activeAuthorizedDirs = [];
     this.authorizationGeneration += 1;
-    this.rejectPendingRpcs('restore_maintenance');
+    this.rejectPendingRpcs('restore_maintenance', 'all');
     this.agentActivities.clear();
     this.sessionBuffers.clear();
     this.hubStreamOffsets.clear();
@@ -898,6 +928,26 @@ export class WorkerHub {
       ready: !this.registeringSockets.has(socket) && !this.authorizationPendingSockets.has(socket) &&
         this.reconcilingSocket !== socket,
     });
+  }
+
+  /** S7：同步复制全部在线连接（CLI 与已登记设备）的占用快照，供离线偏好/排队按真实占用判断。 */
+  public captureOccupancyConnections(): OccupancyConnection[] {
+    const snapshots: OccupancyConnection[] = [];
+    const cli = this.captureOccupancyConnection();
+    if (cli) snapshots.push(cli);
+    for (const nodeId of new Set(this.deviceInstallByNode.keys())) {
+      const connection = this.captureDeviceNodeConnection(nodeId);
+      if (!connection) continue;
+      snapshots.push(Object.freeze({
+        identity: connection.identity,
+        nodeId: connection.nodeId,
+        installId: connection.installId ?? null,
+        authorizedDirs: connection.authorizedDirs,
+        authorizationGeneration: connection.authorizationGeneration,
+        ready: connection.ready,
+      }));
+    }
+    return snapshots;
   }
 
   /** 定期对账可重试未完成的上线对账，RPC 正在执行时共享原请求。 */
@@ -1289,6 +1339,10 @@ export class WorkerHub {
       let msg: {
         type?: string;
         payload?: Record<string, unknown>;
+        reqId?: string;
+        ok?: boolean;
+        data?: unknown;
+        error?: string;
       };
       try {
         msg = JSON.parse(String(raw));
@@ -1405,6 +1459,8 @@ export class WorkerHub {
                 contextProtocol: payload.contextProtocol === 1 ? 1 : null,
                 loginGeneration: nodeResult.loginGeneration,
                 ready: false,
+                authorizationGeneration: 0,
+                authorizedDirs: [...nodeResult.authorizedDirs],
               };
               this.deviceSocketMeta.set(deviceSocket, socketMeta);
               try {
@@ -1434,6 +1490,11 @@ export class WorkerHub {
                 registration.replaced.socket !== (socket as unknown as WorkerDeviceSocket) &&
                 registration.replaced.socket.readyState === 1
               ) {
+                // S7：被替换的旧连接未完成 RPC 一律作废，避免迟到回包写入新连接代际。
+                this.rejectPendingRpcsForSocket(
+                  registration.replaced.socket as unknown as WebSocket,
+                  'device_connection_replaced'
+                );
                 try {
                   registration.replaced.socket.close(4009, 'Replaced by new device connection');
                 } catch {
@@ -1441,6 +1502,25 @@ export class WorkerHub {
                 }
               }
               phase = 'registered';
+              // S7：新连接登记后对该节点重放待确认目录授权、撤权与停止（无待办时零 RPC 帧）。
+              void this.retryProjectRevocations().catch((error: unknown) => {
+                this.logger.warn(
+                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                  '设备 Worker 登记后待办重放失败'
+                );
+              });
+              void this.retryNodeDispatchStops([nodeResult.nodeId]).catch((error: unknown) => {
+                this.logger.warn(
+                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                  '设备 Worker 登记后停止重放失败'
+                );
+              });
+              void Promise.resolve(this.hooks.onWorkerNodeOnline?.(nodeResult.nodeId)).catch((error: unknown) => {
+                this.logger.warn(
+                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                  '设备 Worker 上线恢复对账失败'
+                );
+              });
               // 等价于 CLI 上线后的派发就绪通知：设备登记确认后扫描空闲队列（按节点解析连接）。
               void Promise.resolve(this.hooks.onWorkerDispatchReady?.()).catch((error: unknown) => {
                 this.logger.warn(
@@ -1477,6 +1557,30 @@ export class WorkerHub {
         socket as unknown as WorkerDeviceSocket
       );
       if (!current) return;
+      // S7：设备 RPC 回包只接受所属连接、同一连接代与同一授权代的待决请求；旧连接回包直接丢弃。
+      if (msg.type === 'rpc.response' && typeof msg.reqId === 'string') {
+        const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
+        const live = this.deviceConnections.getLiveConnection(current.installId);
+        if (meta?.ready && live === current && meta.installId === current.installId &&
+            meta.connectionId === current.connectionId) {
+          const pending = this.pendingRpcs.get(msg.reqId);
+          if (pending && pending.socket === (socket as unknown as WebSocket) && pending.channel === 'desktop' &&
+              pending.nodeId === meta.nodeId && pending.connectionId === meta.connectionId &&
+              (pending.authorizationGeneration == null ||
+                pending.authorizationGeneration === meta.authorizationGeneration)) {
+            clearTimeout(pending.timer);
+            this.pendingRpcs.delete(msg.reqId);
+            if (msg.ok) {
+              pending.resolve(msg.data);
+            } else {
+              pending.reject(
+                new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data)
+              );
+            }
+          }
+        }
+        return;
+      }
       if (!msg.payload || typeof msg.payload !== 'object' || Array.isArray(msg.payload)) return;
       const devicePayload = msg.payload;
       if (msg.type === 'worker.heartbeat') {
@@ -1514,6 +1618,7 @@ export class WorkerHub {
       // 只有该 socket 仍是当前连接时才移除，迟到旧 close 不影响新连接或邻机。
       const removed = this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
       this.deviceSocketMeta.delete(socket as unknown as WebSocket);
+      this.rejectPendingRpcsForSocket(socket as unknown as WebSocket, 'device_socket_closed');
       if (removed && this.deviceInstallByNode.get(removed.nodeId) === removed.installId) {
         // 仅当该节点仍指向被移除连接所属安装时才清理索引，避免迟到 close 清掉新连接。
         const live = this.deviceConnections.getLiveConnection(removed.installId);
@@ -1528,7 +1633,7 @@ export class WorkerHub {
   private async registerDeviceHello(
     payload: Record<string, unknown>,
     ticket: WorkerDeviceTicketRecord
-  ): Promise<{ nodeId: string; loginGeneration: string }> {
+  ): Promise<{ nodeId: string; loginGeneration: string; authorizedDirs: string[] }> {
     // 重连/换登录与派发写出共用同一节点授权门 G；首次绑定尚无节点，无并发派发竞争。
     const [pre] = await this.dbContext.query<{ node_id: string | null }>(
       'SELECT node_id::text AS node_id FROM worker_device_bindings WHERE install_id = $1::uuid',
@@ -1541,7 +1646,7 @@ export class WorkerHub {
   private async registerDeviceHelloTx(
     payload: Record<string, unknown>,
     ticket: WorkerDeviceTicketRecord
-  ): Promise<{ nodeId: string; loginGeneration: string }> {
+  ): Promise<{ nodeId: string; loginGeneration: string; authorizedDirs: string[] }> {
     const installId = ticket.installId;
     const rawNodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
     const nodeKey = rawNodeKey.trim() ? rawNodeKey : 'primary-pc';
@@ -1552,6 +1657,17 @@ export class WorkerHub {
     const incomingAgents = buildDefaultAgentsStatus(
       payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
     );
+    // S7：连接上下文携带该节点当前权威目录快照，避免重连后占用判断或撤权看到空目录。
+    const readNodeAuthorizedDirs = async (query: Pick<DbTx, 'query'>, nodeId: string): Promise<string[]> => {
+      const dirRows = await query.query<{ abs_path: string }>(
+        `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1::uuid
+         UNION
+         SELECT s.worktree_path FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id
+          WHERE p.worker_node_id=$1::uuid AND s.worktree_path IS NOT NULL AND s.worktree_status NOT IN ('removed', 'failed')`,
+        [nodeId]
+      );
+      return normalizeAuthorizedDirs(dirRows.map(({ abs_path }) => abs_path)) ?? [];
+    };
 
     return this.dbContext.withTransaction(async (tx) => {
       // 与 CLI 注册共用同一规范化 installId 事务锁，避免同一安装号下两种注册交错。
@@ -1719,7 +1835,11 @@ export class WorkerHub {
             '设备绑定状态已变化，请重新取票'
           );
         }
-        return { nodeId: inserted!.id, loginGeneration: loginGeneration.generation };
+        return {
+          nodeId: inserted!.id,
+          loginGeneration: loginGeneration.generation,
+          authorizedDirs: await readNodeAuthorizedDirs(tx, inserted!.id),
+        };
       }
 
       // 绑定后 node_id 固定：只允许该现存节点重连，且其 install_id 必须仍等于绑定 UUID 文本。
@@ -1760,7 +1880,11 @@ export class WorkerHub {
         `UPDATE worker_device_bindings SET hostname = $2 WHERE install_id = $1::uuid`,
         [installId, hostname]
       );
-      return { nodeId: node.id, loginGeneration: loginGeneration.generation };
+      return {
+        nodeId: node.id,
+        loginGeneration: loginGeneration.generation,
+        authorizedDirs: await readNodeAuthorizedDirs(tx, node.id),
+      };
     });
   }
 
@@ -1819,7 +1943,7 @@ export class WorkerHub {
   }
 
   /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
-  public captureCodeDispatchConnection(): CodeDispatchConnection | null {
+  public captureCodeDispatchConnection(): WorkerNodeConnection | null {
     if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket) ||
         this.authorizationPendingSockets.has(this.socket)) return null;
     const contextInstall = this.contextInstalls.get(this.socket) ?? null;
@@ -1828,16 +1952,15 @@ export class WorkerHub {
       installId: contextInstall ?? this.workerInstallId,
       contextProtocol: contextInstall ? 1 : null,
       channel: 'cli',
+      authorizationGeneration: this.authorizationGeneration,
+      authorizedDirs: Object.freeze([...this.activeAuthorizedDirs]),
+      ready: this.isQueueDispatchReady(),
     };
   }
 
-  /**
-   * S6：按目标节点解析当前可派发连接（CLI 单槽或该节点的桌面设备活连接）。
-   * 仅当设备连接已登记确认且仍为当前活连接时返回；不改变旧全局在线方法语义。
-   */
-  public captureCodeDispatchConnectionForNode(nodeId: string): CodeDispatchConnection | null {
-    const cli = this.captureCodeDispatchConnection();
-    if (cli && cli.nodeId === nodeId) return cli;
+  /** S7：解析单个设备节点的当前活连接与授权上下文；历史心跳或替换连接一律返回 null。 */
+  private captureDeviceNodeConnection(nodeId: string): WorkerNodeConnection | null {
+    if (this.closed) return null;
     const installId = this.deviceInstallByNode.get(nodeId);
     if (!installId) return null;
     const live = this.deviceConnections.getLiveConnection(installId);
@@ -1846,6 +1969,8 @@ export class WorkerHub {
     const meta = this.deviceSocketMeta.get(socket);
     if (!meta || !meta.ready || meta.installId !== installId || meta.nodeId !== nodeId ||
         meta.connectionId !== live.connectionId) return null;
+    const current = this.deviceConnections.getLiveConnection(installId);
+    if (!current || current.connectionId !== live.connectionId) return null;
     return {
       identity: socket,
       nodeId,
@@ -1858,7 +1983,38 @@ export class WorkerHub {
       sid: live.sid,
       revision: live.revision,
       loginGeneration: meta.loginGeneration,
+      authorizationGeneration: meta.authorizationGeneration,
+      authorizedDirs: Object.freeze([...meta.authorizedDirs]),
+      ready: true,
     };
+  }
+
+  /**
+   * S6/S7：按目标节点解析当前可派发连接（CLI 单槽或该节点的桌面设备活连接）。
+   * 仅当设备连接已登记确认且仍为当前活连接时返回；不改变旧全局在线方法语义。
+   */
+  public captureCodeDispatchConnectionForNode(nodeId: string): WorkerNodeConnection | null {
+    const cli = this.captureCodeDispatchConnection();
+    if (cli && cli.nodeId === nodeId) return cli;
+    return this.captureDeviceNodeConnection(nodeId);
+  }
+
+  /** S7：按目标节点解析控制连接（允许 CLI 对账期间使用已登记连接；设备要求登记就绪）。 */
+  public captureCodeControlConnectionForNode(nodeId: string): WorkerNodeConnection | null {
+    const cli = this.captureCodeControlConnection();
+    if (cli && cli.nodeId === nodeId) return cli;
+    return this.captureDeviceNodeConnection(nodeId);
+  }
+
+  /** S7：当前在线（CLI 或设备登记就绪）的全部节点，用于恢复/撤销/停止等待办对账。 */
+  public getOnlineNodeIds(): string[] {
+    if (this.closed) return [];
+    const ids = new Set<string>();
+    if (this.nodeId && this.isOnline()) ids.add(this.nodeId);
+    for (const nodeId of this.deviceInstallByNode.keys()) {
+      if (this.captureDeviceNodeConnection(nodeId)) ids.add(nodeId);
+    }
+    return [...ids];
   }
 
   /** S6：当前可自动派发的节点（CLI 就绪节点 + 已登记就绪的桌面设备节点）。 */
@@ -1866,22 +2022,17 @@ export class WorkerHub {
     if (this.closed) return [];
     const ids = new Set<string>();
     if (this.nodeId && this.isQueueDispatchReady()) ids.add(this.nodeId);
-    for (const [nodeId, installId] of this.deviceInstallByNode) {
-      const live = this.deviceConnections.getLiveConnection(installId);
-      if (!live || live.nodeId !== nodeId) continue;
-      const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
-      if (meta?.ready && meta.installId === installId && meta.connectionId === live.connectionId) {
-        ids.add(nodeId);
-      }
+    for (const nodeId of this.deviceInstallByNode.keys()) {
+      if (this.captureDeviceNodeConnection(nodeId)) ids.add(nodeId);
     }
     return [...ids];
   }
 
   /** 节点级运行派发就绪：CLI 仍要求完整对账/授权同步，设备要求已登记就绪。 */
   public isRunDispatchReadyForNode(nodeId: string): boolean {
-    const cli = this.captureCodeDispatchConnection();
-    if (cli && cli.nodeId === nodeId) return this.isRunDispatchReady();
-    return Boolean(this.captureCodeDispatchConnectionForNode(nodeId));
+    const connection = this.captureCodeDispatchConnectionForNode(nodeId);
+    if (!connection) return false;
+    return connection.channel === 'desktop' ? connection.ready : this.isRunDispatchReady();
   }
 
   /** 开派核实后把持久登记的登录代同步到当前设备连接元数据（同连接才更新）。 */
@@ -1894,7 +2045,7 @@ export class WorkerHub {
     }
   }
 
-  public captureCodeControlConnection(): CodeDispatchConnection | null {
+  public captureCodeControlConnection(): WorkerNodeConnection | null {
     // online 只在节点归属提交后打开，重放期间可以下发同安装控制帧。
     if (!this.isOnline() || !this.socket || !this.nodeId) return null;
     const contextInstall = this.contextInstalls.get(this.socket) ?? null;
@@ -1903,6 +2054,9 @@ export class WorkerHub {
       installId: contextInstall ?? this.workerInstallId,
       contextProtocol: contextInstall ? 1 : null,
       channel: 'cli',
+      authorizationGeneration: this.authorizationGeneration,
+      authorizedDirs: Object.freeze([...this.activeAuthorizedDirs]),
+      ready: this.isQueueDispatchReady(),
     };
   }
 
@@ -1989,10 +2143,29 @@ export class WorkerHub {
     return { identity: connection.identity, nodeId: connection.nodeId, installId: this.contextInstalls.get(this.socket) ?? null };
   }
 
+  /** S7：按目标节点解析上下文连接（CLI 需已声明上下文协议；设备只认原节点活连接）。 */
+  public captureCodeContextConnectionForNode(nodeId: string): { identity: object; nodeId: string; installId: string | null } | null {
+    const connection = this.captureCodeDispatchConnectionForNode(nodeId);
+    if (!connection) return null;
+    if (connection.channel === 'desktop') {
+      return { identity: connection.identity, nodeId, installId: connection.installId ?? null };
+    }
+    if (!this.socket || connection.identity !== this.socket) return null;
+    return { identity: connection.identity, nodeId: connection.nodeId, installId: this.contextInstalls.get(this.socket) ?? null };
+  }
+
   /** 当前在线连接是否声明支持排除送达协议；旧 Worker 无此能力标记。 */
   public supportsContextProtocol(): boolean {
     const connection = this.captureCodeDispatchConnection();
     return Boolean(connection && this.socket && this.contextInstalls.has(this.socket));
+  }
+
+  /** S7：按目标节点判断是否支持排除送达协议；只认原节点连接，绝不投影到他机。 */
+  public supportsContextProtocolForNode(nodeId: string): boolean {
+    const connection = this.captureCodeDispatchConnectionForNode(nodeId);
+    if (!connection) return false;
+    if (connection.channel === 'desktop') return connection.contextProtocol === 1;
+    return Boolean(connection.channel === 'cli' && this.socket && this.contextInstalls.has(this.socket));
   }
 
   /** 向在线本地 Worker 发送单向控制命令 */
@@ -2006,6 +2179,58 @@ export class WorkerHub {
       });
     }
     this.socket.send(JSON.stringify({ type, payload }));
+  }
+
+  /**
+   * S7：向指定连接代发送控制帧；序列化后同步复核目标节点、连接身份与登录代仍在位，
+   * 不落到其他节点或已被替换的连接。
+   */
+  public sendToNodeControlConnection(
+    connection: WorkerNodeConnection,
+    type: string,
+    payload: Record<string, unknown>
+  ): boolean {
+    const encoded = JSON.stringify({ type, payload });
+    const socket = connection.identity as WebSocket;
+    if (!socket || socket.readyState !== 1) return false;
+    const ctx = this.resolveSocketContext(socket);
+    if (!ctx) return false;
+    if (ctx.channel === 'cli' && !this.isOnline()) return false;
+    if (
+      ctx.nodeId !== connection.nodeId ||
+      (ctx.installId ?? null) !== (connection.installId ?? null) ||
+      (connection.connectionId && (ctx.connectionId ?? null) !== connection.connectionId) ||
+      (connection.loginGeneration && (ctx.loginGeneration ?? null) !== connection.loginGeneration) ||
+      (connection.channel && ctx.channel !== connection.channel)
+    ) {
+      return false;
+    }
+    if (connection.channel === 'desktop') {
+      const meta = this.deviceSocketMeta.get(socket);
+      if (!meta || !meta.ready || meta.connectionId !== connection.connectionId) return false;
+    }
+    if (ctx.channel === 'cli') {
+      // CLI 单槽保持旧 sendToWorker 调用面，兼容既有调用方观测与桩；节点与连接已验证为当前同一连接。
+      this.sendToWorker(type, payload);
+      return true;
+    }
+    socket.send(encoded);
+    return true;
+  }
+
+  /** S7：向目标节点的当前控制连接发送单向控制帧。 */
+  public sendToWorkerForNode(
+    nodeId: string,
+    type: string,
+    payload: Record<string, unknown>
+  ): boolean {
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
+    if (!connection) return false;
+    try {
+      return this.sendToNodeControlConnection(connection, type, payload);
+    } catch {
+      return false;
+    }
   }
 
   /** 向在线本地 Worker 发起带超时的 RPC 请求（工作流刷新/安全接入等） */
@@ -2045,6 +2270,10 @@ export class WorkerHub {
         resolve: (v) => resolve(v as T),
         reject,
         timer,
+        channel: 'cli',
+        nodeId: this.nodeId,
+        connectionId: null,
+        authorizationGeneration: null,
       });
       try {
         socket.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
@@ -2054,6 +2283,153 @@ export class WorkerHub {
         reject(error);
       }
     });
+  }
+
+  /** S7：设备连接 RPC；待决请求绑定 socket、连接代与授权代，旧连接/旧代回包不予唤醒。 */
+  private issueDeviceRpc<T>(
+    connection: WorkerNodeConnection,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<T> {
+    const socket = connection.identity as WebSocket;
+    const ctx = this.resolveSocketContext(socket);
+    if (!ctx || ctx.channel !== 'desktop' || ctx.nodeId !== connection.nodeId ||
+        (ctx.connectionId ?? null) !== (connection.connectionId ?? null) ||
+        (connection.loginGeneration && (ctx.loginGeneration ?? null) !== connection.loginGeneration)) {
+      return Promise.reject(
+        new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Target desktop worker is offline',
+          userMessage: '这台电脑当前离线，请先在这台电脑上线',
+        })
+      );
+    }
+    const reqId = `rpc-${++this.rpcSeq}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(reqId);
+        reject(
+          new AppError({
+            statusCode: 504,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: `Worker RPC ${method} timed out`,
+            userMessage: '开发电脑响应超时，请确认目标电脑在线后重试',
+          })
+        );
+      }, timeoutMs);
+      this.pendingRpcs.set(reqId, {
+        socket,
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+        channel: 'desktop',
+        nodeId: connection.nodeId,
+        connectionId: connection.connectionId ?? null,
+        authorizationGeneration: connection.authorizationGeneration,
+      });
+      try {
+        socket.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(reqId);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * S7：按目标节点发起 RPC（CLI 或该节点的桌面设备活连接）。
+   * CLI 分支保持旧调用的参数形状（未传超时/期望连接时仍为 2/3 参），兼容既有桩与测试断言。
+   */
+  public callWorkerRpcForNode<T = unknown>(
+    nodeId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    expectedIdentity?: object
+  ): Promise<T> {
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
+    if (!connection || connection.nodeId !== nodeId ||
+        (expectedIdentity && connection.identity !== expectedIdentity)) {
+      return Promise.reject(
+        new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: `Target worker ${nodeId} is offline`,
+          userMessage: '目标电脑离线或连接已变化，请先在该电脑上线后重试',
+        })
+      );
+    }
+    if (connection.channel === 'cli') {
+      if (expectedIdentity) {
+        return this.callWorkerRpc<T>(method, params, timeoutMs, connection.identity);
+      }
+      return timeoutMs === undefined
+        ? this.callWorkerRpc<T>(method, params)
+        : this.callWorkerRpc<T>(method, params, timeoutMs);
+    }
+    return this.issueDeviceRpc<T>(connection, method, params, timeoutMs ?? RPC_TIMEOUT_MS);
+  }
+
+  /**
+   * S7：向停止结果所属原节点发送停止帧并发布注意变更；连接不在位时返回 false（待办由重放补偿）。
+   */
+  public sendDispatchStop(
+    result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId' | 'attention'>
+  ): boolean {
+    if (result.attention) this.publishCodeAttention(result.attention);
+    const connection = this.captureCodeControlConnectionForNode(result.workerNodeId);
+    if (!connection || connection.nodeId !== result.workerNodeId) return false;
+    try {
+      return this.sendToNodeControlConnection(connection, 'code.abort_session', {
+        sessionId: result.sessionId,
+        stopEpoch: result.epoch,
+        ...(result.runId ? { runId: result.runId } : {}),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  /** S7：重放指定设备节点（缺省全部在线设备）待确认的停止版本；CLI 仍走既有 retryCodeDispatchStops。 */
+  public async retryNodeDispatchStops(nodeIds?: string[]): Promise<void> {
+    if (this.closed) return;
+    const targets = nodeIds ?? [...this.deviceInstallByNode.keys()];
+    for (const nodeId of targets) {
+      const connection = this.captureDeviceNodeConnection(nodeId);
+      if (!connection) continue;
+      const pending = await this.dbContext.query<{ id: string }>(
+        `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+          WHERE p.worker_node_id = $1 AND s.archived_at IS NULL AND (
+            s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch, 0) OR
+            (s.status='interrupted_offline' AND s.recovery_status='none' AND s.external_session_ref IS NULL
+              AND COALESCE(s.dispatch_stop_epoch,0)=0 AND COALESCE(s.dispatch_stop_ack_epoch,0)=0))
+          ORDER BY s.updated_at, s.id LIMIT 50`,
+        [nodeId]
+      );
+      for (const { id } of pending) {
+        await withCodeNodeAuthorization(this.dbContext, nodeId, () =>
+          withCodeSessionDispatch(this.dbContext, id, async () => {
+            if (this.closed) return;
+            const stopped = await this.dbContext.withTransaction(async (tx) => {
+              const slot = await lockDispatchSessionWithInstall(tx, id);
+              if (!slot || slot.archived_at || slot.worker_node_id !== nodeId) return null;
+              let epoch = codeStopEpoch(slot);
+              if (epoch === String(slot.dispatch_stop_ack_epoch ?? 0)) {
+                if (epoch !== '0' || slot.status !== 'interrupted_offline' ||
+                    slot.recovery_status !== 'none' || slot.external_session_ref) return null;
+                await tx.query('UPDATE code_sessions SET dispatch_stop_epoch=1, updated_at=NOW() WHERE id=$1', [id]);
+                epoch = '1';
+              }
+              return { sessionId: id, epoch, runId: slot.dispatch_stop_run_id, workerNodeId: nodeId };
+            });
+            if (stopped) this.sendDispatchStop(stopped);
+          })
+        );
+      }
+    }
   }
 
   /** 停机清理 */
@@ -2082,6 +2458,7 @@ export class WorkerHub {
     this.pendingReplacementSocket = null;
     this.online = false;
     this.deviceInstallByNode.clear();
+    this.pendingDeviceDirectoryGrants.clear();
     this.deviceConnections.closeAll();
   }
 
@@ -2093,6 +2470,7 @@ export class WorkerHub {
       // 独立设备连接按各自最后心跳超时关闭，只影响超时那条连接，不触碰 CLI 单槽状态。
       for (const stale of this.deviceConnections.pruneStaleConnections(this.heartbeatTimeoutMs)) {
         this.deviceSocketMeta.delete(stale.socket as unknown as WebSocket);
+        this.rejectPendingRpcsForSocket(stale.socket as unknown as WebSocket, 'device_heartbeat_timeout');
         if (this.deviceInstallByNode.get(stale.nodeId) === stale.installId) {
           this.deviceInstallByNode.delete(stale.nodeId);
         }
@@ -2339,13 +2717,57 @@ export class WorkerHub {
 
   /** 新协议将 Git 准备和目录授权分为两步。 */
   public supportsWorktreePreparation(identity: object): boolean {
-    return this.preciseAuthorizationSockets.has(identity as WebSocket);
+    return this.preciseAuthorizationSockets.has(identity as WebSocket) ||
+      this.resolveSocketContext(identity as WebSocket)?.channel === 'desktop';
+  }
+
+  /** 取仍与当前活连接一致的设备元数据；旧连接/被替换连接返回 null。 */
+  private deviceMetaForConnection(connection: WorkerNodeConnection): DeviceSocketMeta | null {
+    if (connection.channel !== 'desktop') return null;
+    const socket = connection.identity as WebSocket;
+    const meta = this.deviceSocketMeta.get(socket);
+    if (!meta || !meta.ready || meta.installId !== connection.installId ||
+        meta.nodeId !== connection.nodeId || meta.connectionId !== connection.connectionId) {
+      return null;
+    }
+    const live = this.deviceConnections.getLiveConnection(meta.installId);
+    if (!live || live.connectionId !== meta.connectionId || live.nodeId !== meta.nodeId) return null;
+    return meta;
+  }
+
+  /** 同一连接代内更新设备授权目录并推进授权代；连接已换线时拒绝写入。 */
+  private applyDeviceAuthorizedDirs(
+    connection: WorkerNodeConnection,
+    dirs: string[],
+    bumpGeneration = true
+  ): boolean {
+    const meta = this.deviceMetaForConnection(connection);
+    if (!meta) return false;
+    meta.authorizedDirs = [...dirs];
+    if (bumpGeneration) meta.authorizationGeneration += 1;
+    return true;
   }
 
   /** 新增项目只授予目标目录，安装正在重连时也可使用已登记的控制连接。 */
   public async grantProjectDirectory(nodeId: string, absPath: string): Promise<void> {
-    const connection = this.captureCodeControlConnection();
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
     if (!connection || connection.nodeId !== nodeId) return;
+    if (connection.channel === 'desktop') {
+      // S7：设备节点记录待补偿增量授权并异步下发，不阻塞目录登记响应；回包按同连接代更新。
+      let pending = this.pendingDeviceDirectoryGrants.get(nodeId);
+      if (!pending) {
+        pending = new Set();
+        this.pendingDeviceDirectoryGrants.set(nodeId, pending);
+      }
+      pending.add(absPath);
+      void this.flushDeviceProjectDirectoryGrants(nodeId).catch((error: unknown) => {
+        this.logger.warn(
+          { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+          '设备目录授权同步失败，等待补偿'
+        );
+      });
+      return;
+    }
     try {
       const added = await this.callWorkerRpc<{ authorizedDirs?: string[] }>('projects.add_dir', { absPath }, PROJECT_CONTROL_TIMEOUT_MS);
       if (Array.isArray(added?.authorizedDirs) && this.captureCodeControlConnection()?.identity === connection.identity) {
@@ -2362,13 +2784,57 @@ export class WorkerHub {
     }
   }
 
+  /** 逐条下发设备节点待确认的增量目录授权；失败保留待办，由重连或周期补偿重试。 */
+  private async flushDeviceProjectDirectoryGrants(nodeId: string): Promise<void> {
+    if (this.closed || this.flushingDeviceDirectoryGrants.has(nodeId)) return;
+    this.flushingDeviceDirectoryGrants.add(nodeId);
+    try {
+      for (;;) {
+        const pending = this.pendingDeviceDirectoryGrants.get(nodeId);
+        if (!pending || pending.size === 0) return;
+        const connection = this.captureCodeControlConnectionForNode(nodeId);
+        if (!connection || connection.channel !== 'desktop') return;
+        const [absPath] = pending;
+        try {
+          const added = await this.callWorkerRpcForNode<{ authorizedDirs?: string[] }>(
+            nodeId,
+            'projects.add_dir',
+            { absPath },
+            PROJECT_CONTROL_TIMEOUT_MS,
+            connection.identity
+          );
+          const current = this.captureCodeControlConnectionForNode(nodeId);
+          if (!current || current.identity !== connection.identity) return;
+          const dirs = normalizeAuthorizedDirs(added?.authorizedDirs) ??
+            normalizeAuthorizedDirs([...current.authorizedDirs, absPath]) ?? [];
+          if (!this.applyDeviceAuthorizedDirs(current, dirs)) return;
+          this.pendingDeviceDirectoryGrants.get(nodeId)?.delete(absPath);
+        } catch (error) {
+          this.logger.warn(
+            { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+            '设备增量目录授权未确认，保留待补偿'
+          );
+          return;
+        }
+      }
+    } finally {
+      this.flushingDeviceDirectoryGrants.delete(nodeId);
+    }
+  }
+
   /**
    * R8-ENG-6：隔离清理与全量授权快照（projects.sync_dirs / projects.revoke）共享安装级授权版本。
    * 仅在当前控制连接匹配时推进代际并返回新版本；旧版本快照/撤权回包不得再作为现行证明。
    */
   public beginAuthorizationDirectoryChange(nodeId: string): number | undefined {
-    const connection = this.captureCodeControlConnection();
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
     if (!connection || connection.nodeId !== nodeId) return undefined;
+    if (connection.channel === 'desktop') {
+      const meta = this.deviceMetaForConnection(connection);
+      if (!meta) return undefined;
+      meta.authorizationGeneration += 1;
+      return meta.authorizationGeneration;
+    }
     this.authorizationGeneration += 1;
     return this.authorizationGeneration;
   }
@@ -2379,9 +2845,14 @@ export class WorkerHub {
     expected: { identity: object; installId?: string | null } | null,
     authorizedDirs?: unknown,
   ): void {
-    const current = this.captureCodeControlConnection();
+    const current = this.captureCodeControlConnectionForNode(nodeId);
     if (!expected || !current || current.nodeId !== nodeId || current.identity !== expected.identity ||
         (current.installId ?? null) !== (expected.installId ?? null)) return;
+    if (current.channel === 'desktop') {
+      const dirs = normalizeAuthorizedDirs(authorizedDirs) ?? [...current.authorizedDirs];
+      this.applyDeviceAuthorizedDirs(current, dirs);
+      return;
+    }
     if (Array.isArray(authorizedDirs)) {
       this.activeAuthorizedDirs = authorizedDirs
         .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
@@ -2408,13 +2879,14 @@ export class WorkerHub {
 
   /** 调用方持有安装授权入口。确认丢失时保留安装待办，由该安装上线补发。 */
   public async reconcileProjectRevocation(nodeId: string, projectId: string): Promise<boolean> {
-    const connection = this.captureCodeControlConnection();
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
     const [revocation] = await readProjectRevocationBatch(this.dbContext, nodeId, projectId);
     if (!revocation) return true;
-    if (!connection || connection.nodeId !== nodeId || this.captureCodeControlConnection()?.identity !== connection.identity) return false;
+    if (!connection || connection.nodeId !== nodeId ||
+        this.captureCodeControlConnectionForNode(nodeId)?.identity !== connection.identity) return false;
     const socket = connection.identity as WebSocket;
     const installId = connection.installId ?? null;
-    if (!this.preciseAuthorizationSockets.has(socket)) {
+    if (!this.isPreciseAuthorizationConnection(connection)) {
       if (revocation.directoriesApplied) {
         await this.reconcileLegacyProjectRevocations(nodeId, socket, [revocation]);
         return !await findProjectRevocationNode(this.dbContext, projectId);
@@ -2430,8 +2902,12 @@ export class WorkerHub {
     const outcome = await this.applyProjectRevocation(nodeId, socket, revocation, directories);
     if (outcome.completed) return true;
     if (!outcome.directoriesApplied) {
-      // 未取得目录收紧证明前不得开放派发；交给授权对账重新证明（快照失败按 R8-ENG-3 关闭当前连接）。
-      if (this.captureCodeControlConnection()?.identity === socket) this.scheduleAuthorizationReconcile(socket);
+      // 未取得目录收紧证明前不得开放派发；CLI 交给授权快照对账，设备保留待办限速重放同代撤权。
+      if (connection.channel === 'desktop') {
+        this.scheduleProjectRevocationReplay();
+      } else if (this.captureCodeControlConnection()?.identity === socket) {
+        this.scheduleAuthorizationReconcile(socket);
+      }
       return false;
     }
     // 阶段二：目录已收紧，有限窗口内等未确认停止的精确 stopEpoch ACK；超时仍保留待办并限速重放，不挡其他项目。
@@ -2463,51 +2939,74 @@ export class WorkerHub {
     this.revocationRetryTimer.unref?.();
   }
 
-  /** 在线周期补偿持久化确认失败，仍按当前安装串行处理。 */
+  /** 在线周期补偿持久化确认失败，仍按当前安装串行处理；S7 同时覆盖各已登记设备节点。 */
   public async retryProjectRevocations(): Promise<void> {
-    const connection = this.captureCodeControlConnection();
-    if (!connection) return;
-    // R8-ENG-4：周期补偿同时重放持久化的隔离目录清理意图；失败不影响撤权重放。
-    await this.replayWorktreeCleanups(connection.nodeId).catch((error: unknown) => {
-      this.logger.warn(
-        { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-        '隔离目录清理意图重放失败'
-      );
-    });
-    if (!(await readProjectRevocationBatch(this.dbContext, connection.nodeId)).length) return;
-    await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
-      if (this.captureCodeControlConnection()?.identity !== connection.identity) return;
-      const socket = connection.identity as WebSocket;
-      const installId = connection.installId ?? null;
-      const pending = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
-      if (!pending.length || this.captureCodeControlConnection()?.identity !== socket) return;
-      // 旧协议兜底：目录未同步时需要完整授权对账；已同步则补发停止并落盘目录证明。
-      if (!this.preciseAuthorizationSockets.has(socket)) {
-        if (pending.some(({ directoriesApplied }) => !directoriesApplied)) this.scheduleAuthorizationReconcile(socket);
-        else await this.reconcileLegacyProjectRevocations(connection.nodeId, socket, pending);
-        return;
+    const connections: WorkerNodeConnection[] = [];
+    const seen = new Set<string>();
+    for (const nodeId of this.getOnlineNodeIds()) {
+      const connection = this.captureCodeControlConnectionForNode(nodeId);
+      if (!connection || seen.has(nodeId)) continue;
+      seen.add(nodeId);
+      connections.push(connection);
+    }
+    if (!connections.length) return;
+    for (const connection of connections) {
+      const nodeId = connection.nodeId;
+      // R8-ENG-4：周期补偿同时重放持久化的隔离目录清理意图；失败不影响撤权重放。
+      await this.replayWorktreeCleanups(nodeId).catch((error: unknown) => {
+        this.logger.warn(
+          { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+          '隔离目录清理意图重放失败'
+        );
+      });
+      if (connection.channel === 'desktop') {
+        await this.flushDeviceProjectDirectoryGrants(nodeId).catch((error: unknown) => {
+          this.logger.warn(
+            { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+            '设备目录授权补偿失败'
+          );
+        });
       }
-      const dirs = await this.codeAuthorizedDirectories(connection.nodeId);
-      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
-      await this.replayProjectRevocations(connection.nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
-      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
-      const remaining = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
-      if (!remaining.length) return;
-      if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
-        // 仍未取得目录收紧证明：进入授权对账取得证明；失败按 R8-ENG-3 关闭当前连接。
-        this.scheduleAuthorizationReconcile(socket);
-        return;
-      }
-      // 游标已推进：固定间隔轮转剩余待办，覆盖全部未确认停止。
-      this.scheduleProjectRevocationReplay();
-    });
+      if (!(await readProjectRevocationBatch(this.dbContext, nodeId)).length) continue;
+      await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+        if (this.captureCodeControlConnectionForNode(nodeId)?.identity !== connection.identity) return;
+        const socket = connection.identity as WebSocket;
+        const installId = connection.installId ?? null;
+        const pending = await readProjectRevocationBatch(this.dbContext, nodeId);
+        if (!pending.length || this.captureCodeControlConnectionForNode(nodeId)?.identity !== socket) return;
+        // 旧协议兜底：目录未同步时需要完整授权对账；已同步则补发停止并落盘目录证明。
+        if (!this.isPreciseAuthorizationConnection(connection)) {
+          if (pending.some(({ directoriesApplied }) => !directoriesApplied)) this.scheduleAuthorizationReconcile(socket);
+          else await this.reconcileLegacyProjectRevocations(nodeId, socket, pending);
+          return;
+        }
+        const dirs = await this.codeAuthorizedDirectories(nodeId);
+        if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return;
+        await this.replayProjectRevocations(nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
+        if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return;
+        const remaining = await readProjectRevocationBatch(this.dbContext, nodeId);
+        if (!remaining.length) return;
+        if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
+          // 仍未取得目录收紧证明：CLI 进入授权快照对账；设备保留待办继续限速重放同代撤权。
+          if (connection.channel === 'desktop') this.scheduleProjectRevocationReplay();
+          else this.scheduleAuthorizationReconcile(socket);
+          return;
+        }
+        // 游标已推进：固定间隔轮转剩余待办，覆盖全部未确认停止。
+        this.scheduleProjectRevocationReplay();
+      });
+    }
+  }
+
+  /** 协议精确（authorizationSync=3 CLI 或设备连接）授权连接。 */
+  private isPreciseAuthorizationConnection(connection: WorkerNodeConnection): boolean {
+    return connection.channel === 'desktop' || this.preciseAuthorizationSockets.has(connection.identity as WebSocket);
   }
 
   /** 当前连接仍是同一 socket，节点归属与安装身份一致。 */
   private isCurrentAuthorizationSocket(socket: WebSocket, nodeId: string, installId: string | null): boolean {
-    if (this.closed || this.socket !== socket || this.nodeId !== nodeId ||
-        (this.workerInstallId ?? null) !== installId) return false;
-    const current = this.captureCodeControlConnection();
+    if (this.closed) return false;
+    const current = this.captureCodeControlConnectionForNode(nodeId);
     return Boolean(current && current.identity === socket && current.nodeId === nodeId &&
       (current.installId ?? null) === installId);
   }
@@ -2516,8 +3015,9 @@ export class WorkerHub {
   private sameAuthorizationConnection(
     socket: WebSocket, nodeId: string, expected: { installId: string | null; generation: number },
   ): boolean {
-    return this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) &&
-      this.authorizationGeneration === expected.generation;
+    if (!this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId)) return false;
+    const current = this.captureCodeControlConnectionForNode(nodeId);
+    return Boolean(current && current.authorizationGeneration === expected.generation);
   }
 
   /**
@@ -2530,18 +3030,25 @@ export class WorkerHub {
   ): Promise<{ directoriesApplied: boolean; completed: boolean }> {
     const { projectId, stops } = revocation;
     const probeAfter = stops.at(-1)?.sessionId;
-    const connection = this.captureCodeControlConnection();
+    const connection = this.captureCodeControlConnectionForNode(nodeId);
     if (!connection || connection.identity !== socket || connection.nodeId !== nodeId) {
       return { directoriesApplied: false, completed: false };
     }
-    const expected = { installId: connection.installId ?? null, generation: this.authorizationGeneration };
+    const expected = {
+      installId: connection.installId ?? null,
+      generation: connection.authorizationGeneration,
+    };
     type RevocationResponse = { projectId?: string; authorizationApplied?: boolean; directoriesApplied?: boolean;
       stoppedSessionIds?: string[]; authorizedDirs?: string[]; stale?: boolean };
     let synced: RevocationResponse | undefined;
     try {
-      synced = await this.callWorkerRpc<RevocationResponse>('projects.revoke', {
-        projectId, authorizedDirs, stops, authorizationVersion: expected.generation,
-      }, timeout);
+      synced = await this.callWorkerRpcForNode<RevocationResponse>(
+        nodeId,
+        'projects.revoke',
+        { projectId, authorizedDirs, stops, authorizationVersion: expected.generation },
+        timeout,
+        socket
+      );
     } catch (error) {
       this.logger.warn(
         { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
@@ -2577,9 +3084,15 @@ export class WorkerHub {
       return { directoriesApplied: false, completed: false };
     }
     if (Array.isArray(synced?.authorizedDirs)) {
-      this.activeAuthorizedDirs = synced.authorizedDirs
-        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
-      this.authorizationGeneration += 1;
+      const dirs = normalizeAuthorizedDirs(synced.authorizedDirs) ?? [];
+      if (connection.channel === 'desktop') {
+        if (!this.applyDeviceAuthorizedDirs(connection, dirs)) {
+          return { directoriesApplied: false, completed: false };
+        }
+      } else {
+        this.activeAuthorizedDirs = dirs;
+        this.authorizationGeneration += 1;
+      }
     }
     await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed.map((sessionId) => ({
       sessionId, stopEpoch: stops.find((stop) => stop.sessionId === sessionId)!.stopEpoch,
@@ -2594,7 +3107,10 @@ export class WorkerHub {
   private async replayProjectRevocations(
     nodeId: string, socket: WebSocket, authorizedDirs: string[], timeout: number,
   ): Promise<void> {
-    const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
+    const current = () => {
+      const connection = this.captureCodeControlConnectionForNode(nodeId);
+      return Boolean(connection && connection.identity === socket && connection.nodeId === nodeId);
+    };
     for (let round = 0; round < PROJECT_REVOCATION_MAX_ROUNDS; round += 1) {
       if (!current()) return;
       const batch = await readProjectRevocationBatch(this.dbContext, nodeId);
@@ -2630,14 +3146,14 @@ export class WorkerHub {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       if (!await findProjectRevocationNode(this.dbContext, projectId)) return true;
-      if (this.closed || this.captureCodeControlConnection()?.identity !== socket || Date.now() >= deadline) return false;
+      if (this.closed || this.captureCodeControlConnectionForNode(nodeId)?.identity !== socket || Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
 
   private async reconcileLegacyProjectRevocations(nodeId: string, socket: WebSocket, pending: CodeProjectRevocation[]): Promise<void> {
     for (const revocation of pending) {
-      if (this.captureCodeControlConnection()?.identity !== socket) return;
+      if (this.captureCodeControlConnectionForNode(nodeId)?.identity !== socket) return;
       this.sendRevokedSessionStops(socket, [revocation]);
       await advanceProjectRevocation(this.dbContext, nodeId, revocation.projectId, [], true, revocation.stops.at(-1)?.sessionId);
     }
@@ -3033,16 +3549,38 @@ export class WorkerHub {
     }
   }
 
-  /** 断线瞬间拒绝所有未完成 RPC，避免调用方一直等到超时 */
-  private rejectPendingRpcs(reason: string): void {
+  /** 断线瞬间拒绝未完成 RPC（CLI 断线只拒绝 CLI 待决；维护/停机使用 all），避免调用方一直等到超时 */
+  private rejectPendingRpcs(reason: string, channel: 'cli' | 'all' = 'cli'): void {
     for (const [reqId, pending] of this.pendingRpcs) {
+      if (channel === 'cli' && pending.channel === 'desktop') continue;
       clearTimeout(pending.timer);
       pending.reject(
         new AppError({
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: `Worker disconnected (${reason})`,
-          userMessage: '主力电脑连接中断，正在尝试重连',
+          userMessage: pending.channel === 'desktop'
+            ? '开发电脑连接中断，请稍后重试'
+            : '主力电脑连接中断，正在尝试重连',
+        })
+      );
+      this.pendingRpcs.delete(reqId);
+    }
+  }
+
+  /** S7：只拒绝属于指定 socket 的待决 RPC（设备换线/断线/超时），不影响其他连线。 */
+  private rejectPendingRpcsForSocket(socket: WebSocket, reason: string): void {
+    for (const [reqId, pending] of this.pendingRpcs) {
+      if (pending.socket !== socket) continue;
+      clearTimeout(pending.timer);
+      pending.reject(
+        new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: `Worker disconnected (${reason})`,
+          userMessage: pending.channel === 'desktop'
+            ? '开发电脑连接中断，请稍后重试'
+            : '主力电脑连接中断，正在尝试重连',
         })
       );
       this.pendingRpcs.delete(reqId);
@@ -3452,9 +3990,9 @@ export class WorkerHub {
       const session = await this.lockDispatchSession(tx, sessionId, socket);
       if (!session) {
         const stopEpoch = payload.stopEpoch === undefined ? null : readDispatchVersion(payload.stopEpoch);
-        if (legacyAbort && this.nodeId && socket && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
-          // 旧终态无停止版本时可按精确输入身份确认，但仍不得用旧 stopEpoch 确认新版本。
-          await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId, {
+        if (legacyAbort && transportContext && transportContext.nodeId && (payload.stopEpoch === undefined || stopEpoch)) {
+          // 旧终态无停止版本时可按精确输入身份确认，但仍不得用旧 stopEpoch 确认新版本；只认发帧连接所属节点。
+          await confirmRevokedSessionStop(tx, transportContext.nodeId, sessionId, stopEpoch, runId, {
             clientMsgId: frame.clientMsgId, dispatchSeq: frame.dispatchSeq,
           });
         }

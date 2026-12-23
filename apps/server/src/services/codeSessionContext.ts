@@ -82,20 +82,32 @@ function sameOccupancyConnection(left: OccupancyConnection, right: OccupancyConn
  * 所属安装离线或其他安装同名本地路径均允许保存偏好与版本化离线排队，实际派发仍由终检限制所属连接。
  */
 export async function assertNoForeignProjectOccupancy(
-  tx: DbTx, worker: Pick<WorkerHub, 'captureOccupancyConnection'>, sessionId: string
+  tx: DbTx,
+  worker: Pick<WorkerHub, 'captureOccupancyConnection'> & {
+    captureOccupancyConnections?(): OccupancyConnection[];
+  },
+  sessionId: string
 ): Promise<void> {
+  const capture = (): OccupancyConnection[] => {
+    if (worker.captureOccupancyConnections) return worker.captureOccupancyConnections();
+    const single = worker.captureOccupancyConnection();
+    return single ? [single] : [];
+  };
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    // 同步捕获一份不可变连接快照；DB 查询只用该快照的节点，await 后核对仍为同一代际。
-    const snapshot = worker.captureOccupancyConnection();
-    if (!snapshot) return;
+    // 同步捕获一份不可变连接快照集合（CLI 与各设备连接）；DB 查询只用快照节点，await 后核对仍为同一代际。
+    const snapshots = capture();
+    if (!snapshots.length) return;
     const [row] = await tx.query<{
       project_id: string; worker_node_id: string; abs_path: string; worktree_path: string | null; worktree_status: string | null;
     }>(
       `SELECT s.project_id, p.worker_node_id, p.abs_path, s.worktree_path, s.worktree_status
          FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`, [sessionId]);
     if (!row) return;
+    // 仅外来在线节点可能构成占用；本节点连接（哪怕正在对账）不触发跨机判定。
+    const foreignSnapshots = snapshots.filter((snapshot) => snapshot.nodeId !== row.worker_node_id);
+    if (!foreignSnapshots.length) return;
     let occupied = false;
-    if (row.worker_node_id !== snapshot.nodeId) {
+    for (const snapshot of foreignSnapshots) {
       // 仅接受带节点身份与项目 ID 的权威运行记录；不同 node 下同路径不作为占用证据。
       const [evidence] = await tx.query<{ occupied: boolean }>(
         `SELECT (
@@ -110,12 +122,21 @@ export async function assertNoForeignProjectOccupancy(
                         JOIN code_sessions s4 ON s4.id=e.code_session_id
                         WHERE a.worker_node_id=$1 AND s4.project_id=$2)
            ) AS occupied`, [snapshot.nodeId, row.project_id]);
-      occupied = Boolean(evidence?.occupied);
+      if (evidence?.occupied) {
+        occupied = true;
+        break;
+      }
     }
-    const current = worker.captureOccupancyConnection();
-    if (!current || !sameOccupancyConnection(snapshot, current)) continue;
+    const current = capture();
+    const currentForeign = current.filter((snapshot) => snapshot.nodeId !== row.worker_node_id);
+    const unchanged = currentForeign.length === foreignSnapshots.length &&
+      foreignSnapshots.every((snapshot) => {
+        const match = currentForeign.find((candidate) => candidate.identity === snapshot.identity);
+        return Boolean(match && sameOccupancyConnection(snapshot, match));
+      });
+    if (!unchanged) continue;
     // 连接尚未完成授权同步时不据此裁决占用，短暂换线后重取同一身份快照。
-    if (!snapshot.ready) continue;
+    if (foreignSnapshots.some((snapshot) => !snapshot.ready)) continue;
     if (occupied) throw contextExclusionError('WORKER_INSTALL_MISMATCH');
     return;
   }
@@ -383,12 +404,25 @@ export class CodeSessionContextService {
   constructor(private readonly db: DbContext, private readonly worker: WorkerHub) {}
 
   private connection(scope: ContextScope) {
-    const connection = this.worker.captureCodeContextConnection();
-    if (!connection) return { workerState: 'offline', failure: 'WORKER_OFFLINE' } as const;
+    const perNode = typeof this.worker.captureCodeContextConnectionForNode === 'function';
+    const connection = perNode
+      ? this.worker.captureCodeContextConnectionForNode(scope.nodeId)
+      : this.worker.captureCodeContextConnection();
+    if (!connection) {
+      // 目标节点无连接；若当前在线的是另一节点，仍按旧语义报安装不匹配，避免误当离线重试。
+      const other = perNode ? this.worker.captureCodeDispatchConnection?.() : null;
+      if (other && other.nodeId !== scope.nodeId) {
+        return { workerState: 'offline', failure: 'WORKER_INSTALL_MISMATCH' } as const;
+      }
+      return { workerState: 'offline', failure: 'WORKER_OFFLINE' } as const;
+    }
     if (connection.nodeId !== scope.nodeId || (connection.installId && connection.installId !== scope.installId)) {
       return { workerState: 'offline', failure: 'WORKER_INSTALL_MISMATCH' } as const;
     }
     if (!connection.installId) return { workerState: 'unsupported', failure: 'CONTEXT_UNSUPPORTED' } as const;
+    if (perNode && !this.worker.supportsContextProtocolForNode(scope.nodeId)) {
+      return { workerState: 'unsupported', failure: 'CONTEXT_UNSUPPORTED' } as const;
+    }
     return { workerState: 'online', identity: connection.identity } as const;
   }
 
@@ -546,7 +580,12 @@ export class CodeSessionContextService {
     const { sessionId, projectId, cwd, scopeKey, agentId, workflowMode, workflowSkill } = scope;
     const params = { v: 1, sessionId, projectId, cwd, scopeKey, agentId, workflowMode, workflowSkill, scanGeneration: generation } as const;
     try {
-      const response = await this.worker.callWorkerRpc('code.context_scan', params, CONTEXT_SCAN_LIMITS.durationMs + 1_000, identity);
+      // 只向会话所属原节点发扫描 RPC；CLI 保持旧四参形状，设备连接由 Hub 按节点与连接代路由。
+      const response = this.worker.callWorkerRpcForNode
+        ? await this.worker.callWorkerRpcForNode(
+            scope.nodeId, 'code.context_scan', params, CONTEXT_SCAN_LIMITS.durationMs + 1_000, identity
+          )
+        : await this.worker.callWorkerRpc('code.context_scan', params, CONTEXT_SCAN_LIMITS.durationMs + 1_000, identity);
       const json = JSON.stringify(response);
       if (!json || Buffer.byteLength(json) > CONTEXT_SCAN_LIMITS.rpcBytes) return { failure: 'CONTEXT_UNSUPPORTED' };
       const parsed = ContextScanResponseSchema.safeParse(response);

@@ -59,6 +59,21 @@ export interface SubagentOrchestratorDeps {
     getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     captureCodeControlConnection?(): CodeDispatchConnection | null;
+    /** S7：按原项目节点解析连接与 RPC，避免多机时落到任意活跃节点。 */
+    captureCodeDispatchConnectionForNode?(nodeId: string): CodeDispatchConnection | null;
+    captureCodeControlConnectionForNode?(nodeId: string): CodeDispatchConnection | null;
+    getOnlineNodeIds?(): string[];
+    isRunDispatchReadyForNode?(nodeId: string): boolean;
+    callWorkerRpcForNode?<T>(
+      nodeId: string,
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs?: number,
+      expectedIdentity?: object
+    ): Promise<T>;
+    sendDispatchStop?(
+      result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId' | 'attention'>
+    ): boolean;
     beginAuthorizationDirectoryChange?(nodeId: string): number | undefined;
     completeAuthorizationDirectoryChange?(
       nodeId: string, expected: { identity: object; installId?: string | null } | null, authorizedDirs?: unknown
@@ -600,14 +615,22 @@ export class SubagentOrchestrator {
   /** 派发当前满足条件的 queued 子任务 */
   async dispatchReadyChildren(parentSessionId: string): Promise<number> {
     if (this.isPaused()) return 0;
-    if (!this.workerHub.isOnline() || this.workerHub.isRunDispatchReady?.() === false) return 0;
     return this.withParentLock(parentSessionId, async () => {
-      const parentRows = await this.db.query<{ status: string }>(
-        `SELECT status FROM code_sessions WHERE id = $1`,
+      const parentRows = await this.db.query<{ status: string; worker_node_id: string }>(
+        `SELECT s.status, p.worker_node_id FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id WHERE s.id = $1`,
         [parentSessionId]
       );
       const parentStatus = parentRows[0]?.status;
       if (!parentStatus || parentStatus === 'aborted' || parentStatus === 'interrupted_offline') return 0;
+      if (typeof this.workerHub.captureCodeDispatchConnectionForNode === 'function') {
+        // S7：只按父/子会话所属原节点可执行性派发，原节点离线时等待，绝不改投另一台电脑。
+        const nodeId = parentRows[0]?.worker_node_id;
+        if (!nodeId || !this.workerHub.captureCodeDispatchConnectionForNode(nodeId)) return 0;
+        if (this.workerHub.isRunDispatchReadyForNode && !this.workerHub.isRunDispatchReadyForNode(nodeId)) return 0;
+      } else if (!this.workerHub.isOnline() || this.workerHub.isRunDispatchReady?.() === false) {
+        return 0;
+      }
       const runs = await this.db.query<SubagentRow>(
         `SELECT * FROM code_subagent_runs
           WHERE parent_session_id = $1 AND status = 'queued' AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE)
@@ -1060,6 +1083,23 @@ export class SubagentOrchestrator {
   /** 连接级对账期间只核对状态，等运行门打开后再按父会话补派。 */
   dispatchQueuedChildren(): Promise<void> {
     if (this.isPaused()) return Promise.resolve();
+    if (this.workerHub.getOnlineNodeIds && this.workerHub.captureCodeDispatchConnectionForNode) {
+      const nodes = this.workerHub.getOnlineNodeIds().filter((nodeId) =>
+        Boolean(this.workerHub.captureCodeDispatchConnectionForNode!(nodeId)) &&
+        (this.workerHub.isRunDispatchReadyForNode?.(nodeId) ?? true)
+      );
+      if (!nodes.length) return Promise.resolve();
+      this.childScan ??= (async () => {
+        for (const nodeId of nodes) {
+          if (this.isPaused()) return;
+          const stillReady = Boolean(this.workerHub.captureCodeDispatchConnectionForNode?.(nodeId)) &&
+            (this.workerHub.isRunDispatchReadyForNode?.(nodeId) ?? true);
+          if (!stillReady) continue;
+          await this.scanQueuedChildren(nodeId);
+        }
+      })().finally(() => { this.childScan = null; });
+      return this.childScan;
+    }
     const nodeId = captureCodeDispatchConnection(this.workerHub)?.nodeId;
     if (!nodeId || this.workerHub.isRunDispatchReady?.() === false) return Promise.resolve();
     this.childScan ??= this.scanQueuedChildren(nodeId).finally(() => { this.childScan = null; });
@@ -1068,6 +1108,10 @@ export class SubagentOrchestrator {
 
   private async scanQueuedChildren(nodeId: string): Promise<void> {
     const cursor = this.childScanCursor?.nodeId === nodeId ? this.childScanCursor.parentId : null;
+    const stillReady = () => this.workerHub.captureCodeDispatchConnectionForNode
+      ? Boolean(this.workerHub.captureCodeDispatchConnectionForNode(nodeId) &&
+          (this.workerHub.isRunDispatchReadyForNode?.(nodeId) ?? true))
+      : captureCodeDispatchConnection(this.workerHub)?.nodeId === nodeId;
     const queuedParents = await this.db.query<{ parent_session_id: string }>(
       `SELECT DISTINCT r.parent_session_id FROM code_subagent_runs r
         JOIN code_sessions s ON s.id=r.parent_session_id JOIN authorized_projects p ON p.id=s.project_id
@@ -1076,7 +1120,7 @@ export class SubagentOrchestrator {
         ORDER BY r.parent_session_id LIMIT 20`, [nodeId, cursor, PENDING_SUBAGENT_STOPS]
     );
     for (const { parent_session_id } of queuedParents) {
-      if (captureCodeDispatchConnection(this.workerHub)?.nodeId !== nodeId) return;
+      if (!stillReady()) return;
       this.childScanCursor = { nodeId, parentId: parent_session_id };
       await this.dispatchReadyChildren(parent_session_id).catch((err) => {
         this.logger.warn({ parentSessionId: parent_session_id, err }, '重启对账派发子任务失败');
@@ -1100,8 +1144,21 @@ export class SubagentOrchestrator {
   private async dispatchOne(run: SubagentRow): Promise<boolean> {
     const childSessionId = run.child_session_id;
     const runClientMsgId = `subagent-run:${run.id}`;
-    const connection = captureCodeDispatchConnection(this.workerHub);
-    if (!connection) return false;
+    const perNode = typeof this.workerHub.captureCodeDispatchConnectionForNode === 'function';
+    let targetNodeId: string | null = null;
+    if (perNode) {
+      const [nodeRow] = await this.db.query<{ worker_node_id: string }>(
+        `SELECT p.worker_node_id FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`,
+        [childSessionId]
+      );
+      targetNodeId = nodeRow?.worker_node_id ?? null;
+    }
+    const resolveConnection = (): CodeDispatchConnection | null => perNode
+      ? (targetNodeId ? this.workerHub.captureCodeDispatchConnectionForNode!(targetNodeId) : null)
+      : captureCodeDispatchConnection(this.workerHub);
+    const initialConnection = resolveConnection();
+    if (!initialConnection) return false;
+    let connection: CodeDispatchConnection = initialConnection;
     const sessionIds = await ancestorSessionIds(this.db, childSessionId);
     const reservation = await withCodeSessionDispatches(this.db, sessionIds, () => this.db.withTransaction(async (tx) => {
       const sessions = await lockSubagentAncestors(tx, sessionIds);
@@ -1294,6 +1351,16 @@ export class SubagentOrchestrator {
       });
       const prepared = child;
       phase = 'beforeSend';
+      if (perNode) {
+        // 准备期间可能换线：最终发布与发送须绑定目标节点当前同一连接代。
+        const fresh = resolveConnection();
+        if (!fresh || fresh.nodeId !== targetNodeId) throw new Error('子任务所属电脑连接已变更');
+        if (this.workerHub.isRunDispatchReadyForNode && targetNodeId &&
+            !this.workerHub.isRunDispatchReadyForNode(targetNodeId)) {
+          throw new Error('子任务所属电脑尚未就绪');
+        }
+        connection = fresh;
+      }
       const dispatched = await withCodeSessionDispatches(this.db, sessionIds, async () => {
         const published = await this.db.withTransaction(async (tx) => {
           const sessions = await lockSubagentAncestors(tx, sessionIds);
@@ -1507,26 +1574,32 @@ export class SubagentOrchestrator {
     // R8-ENG-6：回收与全量授权快照/撤权共享安装级串行门控与授权版本，避免旧快照复装已清理目录。
     await withCodeNodeAuthorization(this.db, row.worker_node_id, async () => {
       try {
-        const connection = this.workerHub.captureCodeControlConnection?.() ?? null;
+        const connection = this.workerHub.captureCodeControlConnectionForNode
+          ? this.workerHub.captureCodeControlConnectionForNode(row.worker_node_id)
+          : this.workerHub.captureCodeControlConnection?.() ?? null;
         const version = this.workerHub.beginAuthorizationDirectoryChange?.(row.worker_node_id);
-        const result = await this.workerHub.callWorkerRpc<{
-          removed: boolean;
-          kept?: boolean;
-          reasons?: string[];
-          authorizedDirs?: unknown;
-        }>(
-          'worktree.remove',
-          {
-            repoPath: row.worktree_base_path ?? row.project_abs_path,
-            worktreePath: worktree.path,
-            branch: worktree.branch,
-            baseRef: row.worktree_base_ref ?? '',
-            baseBranch: row.worktree_base_branch ?? 'HEAD',
-            sessionId,
-            ...(version !== undefined ? { authorizationVersion: version } : {}),
-          },
-          30_000
-        );
+        const params = {
+          repoPath: row.worktree_base_path ?? row.project_abs_path,
+          worktreePath: worktree.path,
+          branch: worktree.branch,
+          baseRef: row.worktree_base_ref ?? '',
+          baseBranch: row.worktree_base_branch ?? 'HEAD',
+          sessionId,
+          ...(version !== undefined ? { authorizationVersion: version } : {}),
+        };
+        const result = this.workerHub.callWorkerRpcForNode
+          ? await this.workerHub.callWorkerRpcForNode<{
+              removed: boolean;
+              kept?: boolean;
+              reasons?: string[];
+              authorizedDirs?: unknown;
+            }>(row.worker_node_id, 'worktree.remove', params, 30_000, connection?.identity)
+          : await this.workerHub.callWorkerRpc<{
+              removed: boolean;
+              kept?: boolean;
+              reasons?: string[];
+              authorizedDirs?: unknown;
+            }>('worktree.remove', params, 30_000);
         this.workerHub.completeAuthorizationDirectoryChange?.(row.worker_node_id, connection, result.authorizedDirs);
         await this.db.query(
           `UPDATE code_sessions
@@ -1767,7 +1840,9 @@ export class SubagentOrchestrator {
           } catch {
             scopeChanged = true;
           }
-          const connection = captureCodeDispatchConnection(this.workerHub);
+          const connection = this.workerHub.captureCodeDispatchConnectionForNode
+            ? this.workerHub.captureCodeDispatchConnectionForNode(parent.worker_node_id)
+            : captureCodeDispatchConnection(this.workerHub);
           delivery = initialContextDelivery(clientMsgId, snapshot, {
             supported: connection?.contextProtocol === 1 && Boolean(connection.receiptStoreId), scopeChanged,
           });
@@ -1861,7 +1936,10 @@ export class SubagentOrchestrator {
         );
         return { run: changed, stop, canceled, advanceParent: direct };
       });
-      if (result?.stop) sendCodeDispatchStop(this.workerHub, result.stop);
+      if (result?.stop) {
+        if (this.workerHub.sendDispatchStop) this.workerHub.sendDispatchStop(result.stop);
+        else sendCodeDispatchStop(this.workerHub, result.stop);
+      }
       return result;
     });
     if (!updated) return false;

@@ -40,6 +40,19 @@ export interface RecoveryWorkerHub {
   /** R1：会话所属安装必须与当前在线节点一致 */
   getActiveNodeId?(): string | null;
   captureCodeDispatchConnection?(): { identity: object; nodeId: string; receiptStoreId?: string | null } | null;
+  /** S7：按会话所属节点解析连接；CLI 或该节点的设备活连接。 */
+  captureCodeDispatchConnectionForNode?(nodeId: string): {
+    identity: object; nodeId: string; receiptStoreId?: string | null; channel?: string; installId?: string | null;
+  } | null;
+  callWorkerRpcForNode?<T>(
+    nodeId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    expectedIdentity?: object
+  ): Promise<T>;
+  /** S7：当前可恢复的在线节点（CLI 与已登记设备）。 */
+  getOnlineNodeIds?(): string[];
 }
 
 export interface RecoveryClientHub extends Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>> {
@@ -175,15 +188,45 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
         ['recovering', 'recovered', 'reset_required'].includes(row.recovery_status) || await hasPendingSubagentStop(tx, sessionId)) {
       return { action: 'read', dto: toRecoveryDto(row) };
     }
-    if (!deps.workerHub.isOnline()) {
+    if (!deps.workerHub.isOnline() && !deps.workerHub.captureCodeDispatchConnectionForNode) {
       return { action: 'read', dto: { ...toRecoveryDto(row), error: '主力电脑离线，无法恢复' } };
     }
-    const connection = deps.workerHub.captureCodeDispatchConnection?.();
-    if (deps.workerHub.captureCodeDispatchConnection && !connection) {
-      return { action: 'read', dto: toRecoveryDto(row) };
+    let connection: { identity: object; nodeId: string; receiptStoreId?: string | null } | null = null;
+    let wrongInstall = false;
+    let offlineMessage: string | null = null;
+    if (deps.workerHub.captureCodeDispatchConnectionForNode) {
+      const targetNodeId = row.worker_node_id;
+      connection = targetNodeId
+        ? deps.workerHub.captureCodeDispatchConnectionForNode(targetNodeId)
+        : null;
+      if (!connection) {
+        // 目标节点无活连接：设备绑定节点离线绝不写状态；旧单槽 CLI 若被另一安装占用则保留原 blocked 语义。
+        const otherActive = deps.workerHub.captureCodeDispatchConnection?.();
+        const [bound] = targetNodeId
+          ? await tx.query('SELECT 1 FROM worker_device_bindings WHERE node_id = $1', [targetNodeId])
+          : [];
+        if (!bound && targetNodeId && otherActive && otherActive.nodeId !== targetNodeId) {
+          wrongInstall = true;
+        } else {
+          offlineMessage = '目标电脑离线，无法恢复';
+        }
+      } else if (targetNodeId && connection.nodeId !== targetNodeId) {
+        wrongInstall = true;
+      }
+    } else {
+      if (!deps.workerHub.isOnline()) {
+        return { action: 'read', dto: { ...toRecoveryDto(row), error: '主力电脑离线，无法恢复' } };
+      }
+      connection = deps.workerHub.captureCodeDispatchConnection?.() ?? null;
+      if (deps.workerHub.captureCodeDispatchConnection && !connection) {
+        return { action: 'read', dto: toRecoveryDto(row) };
+      }
+      const activeNodeId = connection?.nodeId ?? deps.workerHub.getActiveNodeId?.();
+      wrongInstall = !activeNodeId || activeNodeId !== row.worker_node_id;
     }
-    const activeNodeId = connection?.nodeId ?? deps.workerHub.getActiveNodeId?.();
-    const wrongInstall = !activeNodeId || activeNodeId !== row.worker_node_id;
+    if (offlineMessage) {
+      return { action: 'read', dto: { ...toRecoveryDto(row), error: offlineMessage } };
+    }
     if (wrongInstall || !row.external_session_ref) {
       const status = wrongInstall ? 'recovery_blocked' : 'recovery_failed';
       const error = wrongInstall ? '该会话不属于当前在线的电脑，无法在此安装恢复' : '缺少原生会话引用，无法恢复';
@@ -231,14 +274,19 @@ function finalizeRecovery(
     const row = await loadRecoveryRow(tx, sessionId, true);
     if (!row) throw new Error('会话不存在');
     if (!isCurrentRecovery(row, claim.row)) return { dto: toRecoveryDto(row), applied: false };
-    if (status === 'recovered' &&
-        (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) !== claim.connection) {
-      const [pending] = await tx.query<Pick<RecoverySessionRow, 'recovery_checked_at'>>(
-        `UPDATE code_sessions SET recovery_status = 'pending', recovery_batch = recovery_batch + 1,
-            provider_meta = provider_meta || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')),
-            recovery_checked_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING recovery_checked_at`, [sessionId]
-      );
-      return { dto: toRecoveryDto({ ...row, ...pending, recovery_status: 'pending' }), applied: true };
+    if (status === 'recovered') {
+      const stillConnected = deps.workerHub.captureCodeDispatchConnectionForNode
+        ? Boolean(claim.row.worker_node_id &&
+            deps.workerHub.captureCodeDispatchConnectionForNode(claim.row.worker_node_id)?.identity === claim.connection)
+        : (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) === claim.connection;
+      if (!stillConnected) {
+        const [pending] = await tx.query<Pick<RecoverySessionRow, 'recovery_checked_at'>>(
+          `UPDATE code_sessions SET recovery_status = 'pending', recovery_batch = recovery_batch + 1,
+              provider_meta = provider_meta || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')),
+              recovery_checked_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING recovery_checked_at`, [sessionId]
+        );
+        return { dto: toRecoveryDto({ ...row, ...pending, recovery_status: 'pending' }), applied: true };
+      }
     }
     if (status === 'recovered') {
       await closeActiveCodeDispatch(tx, sessionId, 'interrupted');
@@ -289,8 +337,12 @@ export async function recoverSession(
       mcpServers: buildCodeMcpServers(deps.mcp, sessionId, clientMsgId),
     });
     const started = await withCodeSessionDispatch(deps.db, sessionId, async () => {
-      const connected = () => deps.workerHub.isOnline() &&
-        (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) === claimed.connection;
+      const targetNodeId = claimed.row.worker_node_id;
+      const connected = () => deps.workerHub.captureCodeDispatchConnectionForNode
+        ? Boolean(targetNodeId &&
+            deps.workerHub.captureCodeDispatchConnectionForNode(targetNodeId)?.identity === claimed.connection)
+        : deps.workerHub.isOnline() &&
+          (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) === claimed.connection;
       const current = await deps.db.withTransaction(async (tx) => {
         const row = await loadRecoveryRow(tx, sessionId, true);
         if (!isCurrentRecovery(row, claimed.row)) return row;
@@ -322,14 +374,20 @@ export async function recoverSession(
         }
         throw new Error('Worker 连接已变更，需重新恢复');
       }
-      const reply = deps.workerHub.callWorkerRpc<ResumeResult>('code.recovery.resume', {
+      const resumeParams = {
         ...payload,
         externalRef: current.external_session_ref,
         forceAccount: options.forceAccount === true,
         expectedAccountHash: current.recovery_account_hash,
         stopEpoch: current.stop_epoch,
         ...(claimed.receiptStoreId ? { receiptStoreId: claimed.receiptStoreId, stopAckEpoch: current.stop_ack_epoch } : {}),
-      }, 90_000);
+      };
+      // 指向会话所属原节点；CLI 保持三参调用形状，设备连接由 Hub 按节点路由。
+      const reply = deps.workerHub.callWorkerRpcForNode && current.worker_node_id
+        ? deps.workerHub.callWorkerRpcForNode<ResumeResult>(
+            current.worker_node_id, 'code.recovery.resume', resumeParams, 90_000
+          )
+        : deps.workerHub.callWorkerRpc<ResumeResult>('code.recovery.resume', resumeParams, 90_000);
       return { reply };
     });
     if (started.dto) return started.dto;
@@ -349,40 +407,55 @@ export async function recoverSession(
 
 export async function recoverPendingSessions(
   deps: RecoveryDeps,
-  limit = 5
+  limit = 5,
+  onlyNodeIds?: string[]
 ): Promise<number> {
-  if (!deps.workerHub.isOnline()) return 0;
-  const activeNodeId = deps.workerHub.getActiveNodeId?.() ?? null;
-  if (!activeNodeId) return 0;
   const pageSize = Math.max(1, Math.min(20, Math.floor(limit)));
+  let activeNodeIds: string[];
+  if (deps.workerHub.getOnlineNodeIds) {
+    activeNodeIds = onlyNodeIds ?? deps.workerHub.getOnlineNodeIds();
+    // 明确限定节点时只恢复该节点，但必须仍是当前在线连接。
+    if (onlyNodeIds) {
+      const online = new Set(deps.workerHub.getOnlineNodeIds());
+      activeNodeIds = onlyNodeIds.filter((nodeId) => online.has(nodeId));
+    }
+  } else {
+    if (!deps.workerHub.isOnline()) return 0;
+    const activeNodeId = deps.workerHub.getActiveNodeId?.() ?? null;
+    if (!activeNodeId) return 0;
+    activeNodeIds = [activeNodeId];
+  }
+  if (!activeNodeIds.length) return 0;
   let recovered = 0;
   let processed = 0;
-  // 分页处理，避免一次上线只恢复第一页导致其余 pending 会话长期不可派发
-  while (processed < 50) {
-    const rows = await deps.db.query<{ id: string }>(
-      `SELECT s.id
-         FROM code_sessions s
-         JOIN authorized_projects p ON p.id = s.project_id
-        WHERE s.external_session_ref IS NOT NULL
-          AND s.archived_at IS NULL
-          AND s.status IN ('interrupted_offline', 'failed', 'aborted')
-          AND COALESCE(s.dispatch_stop_epoch, 0) = COALESCE(s.dispatch_stop_ack_epoch, 0)
-          AND p.worker_node_id = $2
-          AND (
-            s.recovery_status = 'pending'
-            OR (s.recovery_status = 'none' AND s.status IN ('interrupted_offline', 'failed'))
-          )
-        ORDER BY s.updated_at ASC, s.id ASC
-        LIMIT $1`,
-      [pageSize, activeNodeId]
-    );
-    if (rows.length === 0) break;
-    for (const row of rows) {
-      const dto = await recoverSession(deps, row.id).catch(() => null);
-      processed += 1;
-      if (dto?.status === 'recovered') recovered += 1;
+  for (const activeNodeId of activeNodeIds) {
+    // 分页处理，避免一次上线只恢复第一页导致其余 pending 会话长期不可派发
+    while (processed < 50) {
+      const rows = await deps.db.query<{ id: string }>(
+        `SELECT s.id
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+          WHERE s.external_session_ref IS NOT NULL
+            AND s.archived_at IS NULL
+            AND s.status IN ('interrupted_offline', 'failed', 'aborted')
+            AND COALESCE(s.dispatch_stop_epoch, 0) = COALESCE(s.dispatch_stop_ack_epoch, 0)
+            AND p.worker_node_id = $2
+            AND (
+              s.recovery_status = 'pending'
+              OR (s.recovery_status = 'none' AND s.status IN ('interrupted_offline', 'failed'))
+            )
+          ORDER BY s.updated_at ASC, s.id ASC
+          LIMIT $1`,
+        [pageSize, activeNodeId]
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const dto = await recoverSession(deps, row.id).catch(() => null);
+        processed += 1;
+        if (dto?.status === 'recovered') recovered += 1;
+      }
+      if (rows.length < pageSize) break;
     }
-    if (rows.length < pageSize) break;
   }
   return recovered;
 }

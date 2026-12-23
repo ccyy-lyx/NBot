@@ -73,11 +73,11 @@ import {
 import type { ClientHub } from '../ws/clientHub.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
-  abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
+  captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
-  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, unprovenExpiredDispatchSql,
+  readCodeDispatchInput, recordCodeDispatchInvoked, sendToCapturedWorker, unprovenExpiredDispatchSql,
   withCodeSessionDispatch, withCodeSessionDispatches, withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
-  writeCodeDispatchStop, type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
+  writeCodeDispatchStop, writeCodeStopWithCascade, type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
 import {
   captureNewInputOwnershipTx,
@@ -122,6 +122,7 @@ import {
   buildDefaultAgentsStatus,
   WorkerRpcRejection,
   type WorkerHub,
+  type WorkerNodeConnection,
 } from '../ws/workerHub.js';
 
 interface WorkerNodeRow {
@@ -763,6 +764,97 @@ function captureRouteConnection(workerHub: WorkerHub, nodeId: string): CodeDispa
   return workerHub.captureCodeDispatchConnectionForNode(nodeId);
 }
 
+/** S7：真实 Hub 具备按节点控制连接、RPC 与单向帧能力；单机测试桩保持旧调用形状。 */
+function hasPerNodeRouting(workerHub: WorkerHub): boolean {
+  return typeof workerHub.captureCodeControlConnectionForNode === 'function' &&
+    typeof workerHub.callWorkerRpcForNode === 'function' &&
+    typeof workerHub.sendToNodeControlConnection === 'function' &&
+    !isLegacyRouteHub(workerHub);
+}
+
+function isLegacyRouteHub(workerHub: WorkerHub): boolean {
+  return workerHub.isOnline() && workerHub.getActiveNodeId() === null;
+}
+
+function targetControlConnection(workerHub: WorkerHub, nodeId: string): WorkerNodeConnection | null {
+  return workerHub.captureCodeControlConnectionForNode?.(nodeId) ?? null;
+}
+
+function isNodeControlCurrent(
+  workerHub: WorkerHub,
+  nodeId: string,
+  connection: WorkerNodeConnection | null
+): boolean {
+  if (!connection) return false;
+  const current = targetControlConnection(workerHub, nodeId);
+  return Boolean(
+    current &&
+    current.nodeId === nodeId &&
+    current.identity === connection.identity &&
+    (current.connectionId ?? null) === (connection.connectionId ?? null) &&
+    (current.loginGeneration ?? null) === (connection.loginGeneration ?? null)
+  );
+}
+
+function sendNodeControlIfCurrent(
+  workerHub: WorkerHub,
+  nodeId: string,
+  connection: WorkerNodeConnection | null,
+  type: string,
+  payload: Record<string, unknown>
+): boolean {
+  if (!connection || !isNodeControlCurrent(workerHub, nodeId, connection)) return false;
+  try {
+    return workerHub.sendToNodeControlConnection(connection, type, payload);
+  } catch {
+    return false;
+  }
+}
+
+function foreignInstallError(label: string): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ErrorCode.VALIDATION_ERROR,
+    message: `Active worker install does not own target ${label}`,
+    userMessage: `该${label}属于另一台安装，请在当前安装重新授权后再试`,
+  });
+}
+
+/** 目标节点有连接时放行；若另一在线节点占用而原目标离线则沿用“另一台安装”拒绝，绝不改投。 */
+function assertNoForeignActiveNodeOwns(workerHub: WorkerHub, nodeId: string, label: string): void {
+  if (!hasPerNodeRouting(workerHub)) {
+    const active = workerHub.getActiveNodeId();
+    if (active && active !== nodeId) throw foreignInstallError(label);
+    return;
+  }
+  if (targetControlConnection(workerHub, nodeId)) return;
+  if (isLegacyRouteHub(workerHub)) return;
+  const onlineIds = workerHub.getOnlineNodeIds?.() ?? [];
+  const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+  if (onlineIds.some((id) => id !== nodeId) || (active && active !== nodeId)) {
+    throw foreignInstallError(label);
+  }
+}
+
+/** 自动清理前复核：目标节点连接仍在原节点；原目标无连接且其他节点在线视为已切换。 */
+function nodeSwitchedAway(workerHub: WorkerHub, nodeId: string): boolean {
+  if (!hasPerNodeRouting(workerHub)) {
+    const active = workerHub.getActiveNodeId();
+    return Boolean(active && active !== nodeId);
+  }
+  if (targetControlConnection(workerHub, nodeId)) return false;
+  if (isLegacyRouteHub(workerHub)) return false;
+  const onlineIds = workerHub.getOnlineNodeIds?.() ?? [];
+  if (onlineIds.some((id) => id !== nodeId)) return true;
+  const active = workerHub.getActiveNodeId();
+  return Boolean(workerHub.isOnline() && active && active !== nodeId);
+}
+
+function isTargetNodeOnline(workerHub: WorkerHub, nodeId: string): boolean {
+  if (hasPerNodeRouting(workerHub)) return Boolean(targetControlConnection(workerHub, nodeId));
+  return workerHub.isOnline() && (workerHub.getActiveNodeId() === null || workerHub.getActiveNodeId() === nodeId);
+}
+
 function isDesktopConnectionForBinding(
   connection: CodeDispatchConnection | null,
   binding: LockedDeviceBinding
@@ -830,16 +922,7 @@ export function registerCodeRoutes(
    * 同名机器重装后，新安装不会接管旧安装的目录、任务与审批。
    */
   const assertActiveInstallOwns = (workerNodeId: string, label: string): void => {
-    const activeNodeId = workerHub.getActiveNodeId();
-    // 没有 Worker 连接时允许改设置（离线仍可浏览/调整偏好）；只有“另一台安装在线”才拦截
-    if (activeNodeId && activeNodeId !== workerNodeId) {
-      throw new AppError({
-        statusCode: 409,
-        code: ErrorCode.VALIDATION_ERROR,
-        message: `Active worker install ${activeNodeId ?? 'none'} does not own ${workerNodeId}`,
-        userMessage: `该${label}属于另一台安装，请在当前安装重新授权后再试`,
-      });
-    }
+    assertNoForeignActiveNodeOwns(workerHub, workerNodeId, label);
   };
   // S3：Worker 发来原生提问后先落库，再只向主人三端广播提问卡（断线后仍可看到未决提问）
   if (workerHub.hooks) {
@@ -1000,6 +1083,33 @@ export function registerCodeRoutes(
         ? workerHub.getLastAgentsStatus()
         : null;
     return cached ?? buildDefaultAgentsStatus(raw);
+  };
+
+  /** S7：按目标节点取助手状态；仅目标节点是当前在线 CLI 时使用其内存快照，其余用该节点 DB 快照。 */
+  const resolveNodeAgentsStatus = (
+    nodeId: string,
+    raw?: Record<string, Partial<CodeAgentStatusDto>>
+  ): Record<CodeAgentId, CodeAgentStatusDto> => {
+    if (workerHub.isOnline() && workerHub.getActiveNodeId() === nodeId) {
+      return resolveAgentsStatus(raw);
+    }
+    return buildDefaultAgentsStatus(raw);
+  };
+
+  /** S7：按目标节点发控制面 RPC；旧单机桩走 callWorkerRpc，真实 Hub 按节点连接路由。 */
+  const callRouteRpc = <T>(
+    nodeId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    expectedIdentity?: object
+  ): Promise<T> => {
+    if (hasPerNodeRouting(workerHub) && !isLegacyRouteHub(workerHub)) {
+      return workerHub.callWorkerRpcForNode<T>(nodeId, method, params, timeoutMs, expectedIdentity);
+    }
+    return timeoutMs === undefined
+      ? workerHub.callWorkerRpc<T>(method, params)
+      : workerHub.callWorkerRpc<T>(method, params, timeoutMs);
   };
 
   // B2-2：agy 等活动锁初始快照（仅主人）
@@ -1296,7 +1406,29 @@ export function registerCodeRoutes(
         return reply.status(created ? 201 : 200).send(createSuccess(dto));
       }
 
-      const nodeId = await withCodeSessionDispatch(dbContext, 'worker-project-registration', async () => {
+      let selectedNodeId: string | null = null;
+      if (!rawInstallId && hasPerNodeRouting(workerHub)) {
+        // S7：多候选（已激活设备绑定 + 在线 CLI）缺 installId 时返回 409 TARGET_REQUIRED，绝不猜目标。
+        const deviceRows = await dbContext.query<{ node_id: string }>(
+          `SELECT b.node_id::text AS node_id FROM worker_device_bindings b
+            WHERE b.phase = 'active' AND b.node_id IS NOT NULL AND b.bound_at IS NOT NULL
+              AND b.owner_id::text = $1`,
+          [request.authUser!.id]
+        );
+        const candidates = new Set<string>(deviceRows.map(({ node_id }) => node_id));
+        const activeCliNode = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+        if (activeCliNode) candidates.add(activeCliNode);
+        if (candidates.size > 1) {
+          throw new AppError({
+            statusCode: 409,
+            code: 'TARGET_REQUIRED',
+            message: 'Multiple registered worker targets; installId is required',
+            userMessage: '检测到多台已登记的电脑，请先选择要在哪台电脑上授权该目录',
+          });
+        }
+        if (candidates.size === 1) selectedNodeId = [...candidates][0];
+      }
+      const nodeId = selectedNodeId ?? await withCodeSessionDispatch(dbContext, 'worker-project-registration', async () => {
         const activeNodeId = workerHub.getActiveNodeId();
         if (activeNodeId) return activeNodeId;
         const [existingNode] = await dbContext.query<{ id: string }>(
@@ -1318,7 +1450,10 @@ export function registerCodeRoutes(
         if (existing) {
           if (existing.worker_node_id === registeredNodeId) {
             await workerHub.grantProjectDirectory(registeredNodeId, existing.abs_path);
+            return { row: existing, created: false };
           }
+          // 无选择器老调用方兼容（S6 换线后旧客户端）：同一路径已存在时原样返回原归属项目，不改绑、不发授权帧。
+          // 显式 installId 的桌面建目录在前面分支已按 abs_path 冲突返回 409；多候选缺目标也在上方返回 409 TARGET_REQUIRED。
           return { row: existing, created: false };
         }
         const [inserted] = await dbContext.query<ProjectRow & Record<string, unknown>>(
@@ -1719,17 +1854,19 @@ export function registerCodeRoutes(
    * 与全量授权快照（projects.sync_dirs / projects.revoke）共享串行门控；旧快照不得复装刚清理的隔离目录。
    */
   const removeWorktreeDirectory = async (nodeId: string, params: Record<string, unknown>) => {
-    const connection = workerHub.captureCodeControlConnection?.() ?? null;
+    const connection = targetControlConnection(workerHub, nodeId);
     const version = workerHub.beginAuthorizationDirectoryChange?.(nodeId);
-    const result = await workerHub.callWorkerRpc<{
+    const result = await callRouteRpc<{
       removed: boolean;
       kept?: boolean;
       reasons?: string[];
       authorizedDirs?: unknown;
     }>(
+      nodeId,
       'worktree.remove',
       { ...params, ...(version !== undefined ? { authorizationVersion: version } : {}) },
-      30_000
+      30_000,
+      connection?.identity
     );
     workerHub.completeAuthorizationDirectoryChange?.(nodeId, connection, result?.authorizedDirs);
     return result;
@@ -1805,21 +1942,26 @@ export function registerCodeRoutes(
         // 清理占用/已清理期间不再探测 Worker，避免迟到状态复活目录
         return createSuccess(await worktreeDto(row));
       }
+      const worktreeConnection = targetControlConnection(workerHub, row.worker_node_id);
+      const canQueryWorktree = Boolean(worktreeConnection) || isLegacyRouteHub(workerHub) ||
+        (!hasPerNodeRouting(workerHub) && workerHub.isOnline() &&
+          (workerHub.getActiveNodeId() === null || workerHub.getActiveNodeId() === row.worker_node_id));
       if (
-        workerHub.isOnline() &&
+        canQueryWorktree &&
         row.worktree_path &&
         row.worktree_branch &&
         row.worktree_base_ref &&
         row.worktree_base_branch
       ) {
         try {
-          const status = await workerHub.callWorkerRpc<{
+          const status = await callRouteRpc<{
             status: string;
             dirtyFiles: string[];
             unpushedCommits: number;
             merged: boolean;
             error?: string;
           }>(
+            row.worker_node_id,
             'worktree.status',
             {
               repoPath: row.worktree_base_path ?? row.project_abs_path,
@@ -1904,10 +2046,22 @@ export function registerCodeRoutes(
         });
       }
       assertActiveInstallOwns(row.worker_node_id, '会话');
+      const mergeConnection = targetControlConnection(workerHub, row.worker_node_id);
+      const mergeReachable = Boolean(mergeConnection) || isLegacyRouteHub(workerHub) ||
+        (!hasPerNodeRouting(workerHub) && workerHub.isOnline() &&
+          (workerHub.getActiveNodeId() === null || workerHub.getActiveNodeId() === row.worker_node_id));
+      if (!mergeReachable) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Target worker is offline',
+          userMessage: '目标电脑离线，请先开机连接',
+        });
+      }
       const basePath = row.worktree_base_path ?? row.project_abs_path;
       const oldWorktreePath = row.worktree_path;
       try {
-        const result = await workerHub.callWorkerRpc<{
+        const result = await callRouteRpc<{
           ok: boolean;
           merged: boolean;
           conflict: boolean;
@@ -1915,6 +2069,7 @@ export function registerCodeRoutes(
           mergeCommit?: string;
           error?: string;
         }>(
+          row.worker_node_id,
           'worktree.merge',
           {
             repoPath: basePath,
@@ -2007,9 +2162,8 @@ export function registerCodeRoutes(
               [id]
             );
             const fresh = (await loadWorktreeSession(id, tx)) ?? row;
-            // R6/E-B02：合并等待期间可能已切换在线安装，归属不一致时跳过自动清理。
-            const activeNodeId = workerHub.getActiveNodeId();
-            if (activeNodeId && activeNodeId !== fresh.worker_node_id) {
+            // R6/E-B02：合并等待期间目标节点连接已切换或离线时跳过自动清理，绝不改投其他电脑。
+            if (nodeSwitchedAway(workerHub, fresh.worker_node_id)) {
               return {
                 locked: false as const,
                 reasons: ['当前在线安装已切换，跳过自动清理'],
@@ -2047,9 +2201,8 @@ export function registerCodeRoutes(
             // R8-ENG-6：删除 RPC 与最终状态写回在安装授权门 G 内串行完成，
             // 全量授权快照/撤权只能看到清理前或已标 removed 的权威目录。
             await withCodeNodeAuthorization(dbContext, row.worker_node_id, async () => {
-              // R6/E-B02：发 RPC 前再复核一次在线安装归属，避免事务后切换安装误删目录。
-              const activeNodeId = workerHub.getActiveNodeId();
-              if (activeNodeId && activeNodeId !== row.worker_node_id) {
+              // R6/E-B02：发 RPC 前再复核一次目标节点连接归属，避免切换节点后误删目录。
+              if (nodeSwitchedAway(workerHub, row.worker_node_id)) {
                 cleanup = {
                   removed: false,
                   kept: true,
@@ -2795,7 +2948,7 @@ export function registerCodeRoutes(
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveNodeAgentsStatus(activeNodeId, nodeRows[0]?.agents_status);
       const targetAgent = agents[body.agentId];
       if (!targetAgent?.ready) {
         throw new AppError({
@@ -2977,13 +3130,13 @@ export function registerCodeRoutes(
       }
 
       const activeNodeId = session.worker_node_id;
-      assertActiveInstallOwns(activeNodeId, '会话');
+      const settingsBinding = await readDeviceBindingByNode(dbContext, activeNodeId);
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveNodeAgentsStatus(activeNodeId, nodeRows[0]?.agents_status);
       const targetAgent = agents[session.agent_id];
 
       const nextModel =
@@ -3065,14 +3218,18 @@ export function registerCodeRoutes(
       }
 
       return withCodeNodeAuthorization(dbContext, activeNodeId, () => withCodeSessionDispatch(dbContext, id, async () => {
-        assertActiveInstallOwns(activeNodeId, '会话');
-        const connection = workerHub.captureCodeControlConnection();
+        // S7：离线时允许修改偏好（落库即可）；仅当其他在线安装真实占用同一项目才拒绝。
+        const connection = hasPerNodeRouting(workerHub)
+          ? targetControlConnection(workerHub, activeNodeId)
+          : workerHub.captureCodeControlConnection();
         const { permissionMode, permissionUpdates } = await dbContext.withTransaction(async (tx) => {
+          if (settingsBinding) await lockTargetInstallBeforeSessionSlot(tx, id);
           const locked = await lockCodeDispatchSlot(tx, id);
           const [current] = await tx.query<{ revision: string; parent_session_id: string | null; role: string | null }>(
             `SELECT xmin::text AS revision, parent_session_id, (SELECT role FROM code_subagent_runs
               WHERE child_session_id=s.id ORDER BY created_at DESC LIMIT 1) AS role FROM code_sessions s WHERE id=$1`, [id]);
           if (!locked || current?.revision !== session.settings_revision) throw directDispatchBusy(id);
+          await assertNoForeignProjectOccupancy(tx, workerHub, id);
           // 父子权限在同一安装入口中串行。目标行版本无法反映祖先已提交的降权。
           const enforcedCap = current.role === 'reviewer' ? 'readonly'
             : current.parent_session_id ? await resolveEffectivePermission(tx, current.parent_session_id) : 'full';
@@ -3141,20 +3298,27 @@ export function registerCodeRoutes(
           return { permissionMode: permissions.get(id) ?? nextPermission, permissionUpdates };
         });
 
-        if (connection?.nodeId === activeNodeId && workerHub.captureCodeControlConnection()?.identity === connection.identity) {
-          try {
-            workerHub.sendToWorker('code.session_settings', {
-              sessionId: id,
-              projectId: session.project_id,
-              modelId: nextModel,
-              reasoningEffort: nextEffort,
-              modelOptions: nextSelections,
-              permissionMode,
-              workflowSkill: nextWorkflow,
-              workflowMode: nextWorkflowMode,
-              webSearchMode: nextWebSearchMode,
-            });
+        const settingsPayload = {
+          sessionId: id,
+          projectId: session.project_id,
+          modelId: nextModel,
+          reasoningEffort: nextEffort,
+          modelOptions: nextSelections,
+          permissionMode,
+          workflowSkill: nextWorkflow,
+          workflowMode: nextWorkflowMode,
+          webSearchMode: nextWebSearchMode,
+        };
+        if (hasPerNodeRouting(workerHub)) {
+          if (sendNodeControlIfCurrent(workerHub, activeNodeId, connection, 'code.session_settings', settingsPayload)) {
             // 子任务继承权限上限，只通知实际受此设置影响的后代。
+            for (const [sessionId, permissionMode] of permissionUpdates) {
+              sendNodeControlIfCurrent(workerHub, activeNodeId, connection, 'code.session_settings', { sessionId, permissionMode });
+            }
+          }
+        } else if (connection?.nodeId === activeNodeId && workerHub.captureCodeControlConnection()?.identity === connection.identity) {
+          try {
+            workerHub.sendToWorker('code.session_settings', settingsPayload);
             for (const [sessionId, permissionMode] of permissionUpdates) {
               workerHub.sendToWorker('code.session_settings', { sessionId, permissionMode });
             }
@@ -3281,7 +3445,24 @@ export function registerCodeRoutes(
         );
       }
 
-      if (workerHub.isOnline()) {
+      if (hasPerNodeRouting(workerHub)) {
+        const rulesConnection = targetControlConnection(workerHub, rule.worker_node_id);
+        if (rulesConnection) {
+          try {
+            const active = await dbContext.query<{ match_key: string }>(
+              `SELECT match_key FROM code_permission_rules
+               WHERE project_id = $1 AND revoked_at IS NULL`,
+              [rule.project_id]
+            );
+            workerHub.sendToNodeControlConnection(rulesConnection, 'code.rules.sync', {
+              projectId: rule.project_id,
+              rules: active.map((r) => r.match_key),
+            });
+          } catch {
+            // Worker 离线时下次心跳/重连会全量同步
+          }
+        }
+      } else if (workerHub.isOnline()) {
         try {
           const active = await dbContext.query<{ match_key: string }>(
             `SELECT match_key FROM code_permission_rules
@@ -3491,7 +3672,7 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const body = CodeSessionSwitchAgentReqSchema.parse(request.body);
 
-      if (!workerHub.isOnline()) {
+      if (!hasPerNodeRouting(workerHub) && !workerHub.isOnline()) {
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
@@ -3566,13 +3747,28 @@ export function registerCodeRoutes(
       }
 
       const activeNodeId = session.worker_node_id;
-      assertActiveInstallOwns(activeNodeId, '会话');
+      const perNodeSwitch = hasPerNodeRouting(workerHub);
+      if (perNodeSwitch) {
+        // S7：只切原节点连接；原机离线报离线/另一台安装拒绝，绝不落到其他电脑。
+        if (!targetControlConnection(workerHub, activeNodeId)) {
+          const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+          if (active && active !== activeNodeId) throw foreignInstallError('会话');
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Cannot switch agent while worker is offline',
+            userMessage: '目标电脑离线，请先开机连接',
+          });
+        }
+      } else {
+        assertActiveInstallOwns(activeNodeId, '会话');
+      }
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveNodeAgentsStatus(activeNodeId, nodeRows[0]?.agents_status);
       const targetAgent = agents[body.agentId];
       if (!targetAgent?.ready) {
         throw new AppError({
@@ -3636,7 +3832,9 @@ export function registerCodeRoutes(
       const actorId = request.authUser?.id;
 
       return withCodeSessionDispatch(dbContext, id, async () => {
-        const connection = captureCodeDispatchConnection(workerHub);
+        const connection: WorkerNodeConnection | CodeDispatchConnection | null = perNodeSwitch
+          ? workerHub.captureCodeDispatchConnectionForNode(activeNodeId)
+          : captureCodeDispatchConnection(workerHub);
         if (!connection || connection.nodeId !== activeNodeId) throw directDispatchBusy(id);
         const switched = await dbContext.withTransaction(async (tx) => {
           const locked = await lockCodeDispatchSlot(tx, id);
@@ -3703,17 +3901,22 @@ export function registerCodeRoutes(
           return { handoffId: handoffRows[0].id, systemMessage: systemRows[0] };
         });
 
-        if (captureCodeDispatchConnection(workerHub)?.identity === connection.identity) {
+        const switchPayload = {
+          sessionId: id,
+          projectId: session.project_id,
+          modelId,
+          reasoningEffort,
+          modelOptions: requestedModelOptions,
+          permissionMode: session.permission_mode,
+          workflowSkill: session.active_workflow_skill,
+        };
+        if (perNodeSwitch) {
+          sendNodeControlIfCurrent(
+            workerHub, activeNodeId, connection as WorkerNodeConnection, 'code.session_settings', switchPayload
+          );
+        } else if (captureCodeDispatchConnection(workerHub)?.identity === connection.identity) {
           try {
-            workerHub.sendToWorker('code.session_settings', {
-              sessionId: id,
-              projectId: session.project_id,
-              modelId,
-              reasoningEffort,
-              modelOptions: requestedModelOptions,
-              permissionMode: session.permission_mode,
-              workflowSkill: session.active_workflow_skill,
-            });
+            workerHub.sendToWorker('code.session_settings', switchPayload);
           } catch {
             // 重连后以会话记录为准
           }
@@ -3857,10 +4060,13 @@ export function registerCodeRoutes(
         pendingApprovals: Number(row.pending_approvals ?? 0),
         pendingQuestions: Number(row.pending_questions ?? 0),
         worker: {
-          online: workerHub.isOnline(),
-          state: workerHub.getConnectionState(),
+          // S7：按会话所属节点判断在线，绝不因另一台电脑在线显示为可派发。
+          online: isTargetNodeOnline(workerHub, row.worker_node_id),
+          state: isTargetNodeOnline(workerHub, row.worker_node_id)
+            ? 'online'
+            : (hasPerNodeRouting(workerHub) && workerHub.isOnline() ? 'offline' : workerHub.getConnectionState()),
           graceMs: workerHub.getGraceMs(),
-          graceRemainingMs: workerHub.getGraceRemainingMs(),
+          graceRemainingMs: isTargetNodeOnline(workerHub, row.worker_node_id) ? 0 : workerHub.getGraceRemainingMs(),
         },
       });
     }
@@ -4028,8 +4234,10 @@ export function registerCodeRoutes(
             supported = target.binding
               ? isDesktopConnectionForBinding(connection, target.binding) &&
                 connection.contextProtocol === 1 && Boolean(connection.receiptStoreId)
-              : workerHub.isOnline() && workerHub.getActiveNodeId() === session.worker_node_id &&
-                workerHub.supportsContextProtocol();
+              : workerHub.supportsContextProtocolForNode
+                ? workerHub.supportsContextProtocolForNode(session.worker_node_id)
+                : workerHub.isOnline() && workerHub.getActiveNodeId() === session.worker_node_id &&
+                  workerHub.supportsContextProtocol();
           }
           const delivery = initialContextDelivery(body.clientMsgId, parsedSnapshot?.success ? parsedSnapshot.data : null,
             { supported, scopeChanged });
@@ -4156,7 +4364,7 @@ export function registerCodeRoutes(
           error: current?.status === 'canceled' ? current.error ?? current.last_error ?? null : null,
         };
         });
-        if (stop) sendCodeDispatchStop(workerHub, stop);
+        if (stop) workerHub.sendDispatchStop(stop);
         return { response, stop: stop as CodeStopResult | null };
       });
       if (result.stop) {
@@ -4261,10 +4469,28 @@ export function registerCodeRoutes(
           }
           isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
         } else {
-          if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
-          if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-            message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
-          isRunReady = options.isRunDispatchReady?.() ?? true;
+          if (hasPerNodeRouting(workerHub)) {
+            if (!targetControlConnection(workerHub, locked.worker_node_id)) {
+              const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+              if (active && active !== locked.worker_node_id) {
+                throw new AppError({
+                  statusCode: 409,
+                  code: ErrorCode.VALIDATION_ERROR,
+                  message: `Active worker install does not own ${locked.worker_node_id}`,
+                  userMessage: '该会话属于另一台安装，请在当前安装重新授权后再试',
+                });
+              }
+              throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+                message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
+            }
+            // 目标节点在线但登记/授权对账未完成时 run-ready=false，交由 checkDirectDispatch 报会话忙。
+            isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
+          } else {
+            if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
+            if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+              message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
+            isRunReady = options.isRunDispatchReady?.() ?? true;
+          }
         }
         await checkDirectDispatch(tx, locked, isRunReady);
         const selectedSkill = body.workflowSkill ?? locked.active_workflow_skill as WorkflowSkillId;
@@ -4432,7 +4658,9 @@ export function registerCodeRoutes(
                 locked.worker_node_id !== session.worker_node_id) {
               throw directDispatchBusy(id);
             }
-            let isRunReady = options.isRunDispatchReady?.() ?? true;
+            let isRunReady = hasPerNodeRouting(workerHub)
+              ? workerHub.isRunDispatchReadyForNode(locked.worker_node_id)
+              : (options.isRunDispatchReady?.() ?? true);
             if (target.binding) {
               if (!isDesktopConnectionForBinding(connection, target.binding)) throw directDispatchBusy(id);
               isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
@@ -4530,7 +4758,12 @@ export function registerCodeRoutes(
       const body = (request.body ?? {}) as { force?: boolean };
       const force = body.force === true;
 
-      const stopped = await abortCodeDispatch(dbContext, workerHub, id, force);
+      // S7：停止版本落库后只向停止结果所属原节点发送停止帧；目标离线则保留待确认由重连对账。
+      const stopped = await withCodeSessionDispatch(dbContext, id, async () => {
+        const stop = await dbContext.withTransaction((tx) => writeCodeStopWithCascade(tx, id, force));
+        if (stop) workerHub.sendDispatchStop(stop);
+        return stop;
+      });
       if (!stopped) {
         throw new AppError({
           statusCode: 404,
@@ -4548,7 +4781,7 @@ export function registerCodeRoutes(
       const stopRequestedAt = stopped.stopRequestedAt;
       return createSuccess({
         aborted: true,
-        stopping: !force && workerHub.isOnline(),
+        stopping: !force && Boolean(stopped.workerNodeId) && isTargetNodeOnline(workerHub, stopped.workerNodeId),
         stopRequestedAt: stopRequestedAt ? toIso(stopRequestedAt) : null,
         sessionId: id,
       });
@@ -4799,8 +5032,9 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const query = CodeEventsQuerySchema.parse(request.query ?? {});
 
-      const sessionRows = await dbContext.query<{ id: string }>(
-        `SELECT id FROM code_sessions WHERE id = $1`,
+      const sessionRows = await dbContext.query<{ id: string; worker_node_id: string }>(
+        `SELECT s.id, p.worker_node_id FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id WHERE s.id = $1`,
         [id]
       );
       if (sessionRows.length === 0) {
@@ -4881,17 +5115,19 @@ export function registerCodeRoutes(
             LIMIT 1`,
           [id, query.eventId]
         );
-        if (artifactRows[0] && workerHub.isOnline()) {
-          const full = await workerHub
-            .callWorkerRpc<{
-              content: string;
-              encoding: string;
-              isBinary: boolean;
-            }>('code.artifact.read', {
-              sessionId: id,
-              eventId: query.eventId,
-            })
-            .catch(() => null);
+        const artifactNodeId = sessionRows[0]!.worker_node_id;
+        const artifactReady = hasPerNodeRouting(workerHub)
+          ? Boolean(targetControlConnection(workerHub, artifactNodeId))
+          : workerHub.isOnline();
+        if (artifactRows[0] && artifactReady) {
+          const full = await callRouteRpc<{
+            content: string;
+            encoding: string;
+            isBinary: boolean;
+          }>(artifactNodeId, 'code.artifact.read', {
+            sessionId: id,
+            eventId: query.eventId,
+          }).catch(() => null);
           if (full?.content) {
             if (item.kind === 'diff') {
               item.diffText = full.content;
@@ -4959,16 +5195,9 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Cannot upload attachment while worker is offline',
-          userMessage: '主力电脑离线，请先开机连接后再发送附件',
-        });
-      }
-      const sessionRows = await dbContext.query<{ id: string }>(
-        `SELECT id FROM code_sessions WHERE id = $1`,
+      const sessionRows = await dbContext.query<{ id: string; worker_node_id: string }>(
+        `SELECT s.id, p.worker_node_id FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id WHERE s.id = $1`,
         [id]
       );
       if (sessionRows.length === 0) {
@@ -4977,6 +5206,26 @@ export function registerCodeRoutes(
           code: ErrorCode.NOT_FOUND,
           message: `Code session ${id} not found`,
           userMessage: '未找到该 Code 会话',
+        });
+      }
+      const attachmentNodeId = sessionRows[0]!.worker_node_id;
+      if (hasPerNodeRouting(workerHub)) {
+        if (!targetControlConnection(workerHub, attachmentNodeId)) {
+          const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+          if (active && active !== attachmentNodeId) throw foreignInstallError('会话');
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Cannot upload attachment while worker is offline',
+            userMessage: '目标电脑离线，请先开机连接后再发送附件',
+          });
+        }
+      } else if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot upload attachment while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接后再发送附件',
         });
       }
 
@@ -5020,7 +5269,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const saved = await workerHub.callWorkerRpc<CodeAttachmentMetaDto>(
+      const saved = await callRouteRpc<CodeAttachmentMetaDto>(
+        attachmentNodeId,
         'code.attachments.save',
         {
           sessionId: id,
@@ -5041,7 +5291,7 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      if (!workerHub.isOnline()) {
+      if (!hasPerNodeRouting(workerHub) && !workerHub.isOnline()) {
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
@@ -5095,20 +5345,31 @@ export function registerCodeRoutes(
           userMessage: '该会话尚未建立原生上下文，无法分叉',
         });
       }
-      const forked = await workerHub.callWorkerRpc<{ externalRef: string }>(
-        'code.fork_session',
-        {
-          sessionId: session.id,
-          agentId: session.agent_id,
-          runtimeKind: session.runtime_kind,
-          sessionRef: session.external_session_ref,
-          cwd: session.project_abs_path,
-          permissionMode: session.permission_mode,
-          model: session.model_id,
-          reasoningEffort: session.reasoning_effort,
-          modelOptions: recordToModelOptions(session.model_options),
-        }
-      );
+      const forkNodeId = session.worker_node_id;
+      if (hasPerNodeRouting(workerHub) && !targetControlConnection(workerHub, forkNodeId)) {
+        const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+        if (active && active !== forkNodeId) throw foreignInstallError('会话');
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot fork session while worker is offline',
+          userMessage: '目标电脑离线，请先开机连接',
+        });
+      }
+      const forkParams = {
+        sessionId: session.id,
+        agentId: session.agent_id,
+        runtimeKind: session.runtime_kind,
+        sessionRef: session.external_session_ref,
+        cwd: session.project_abs_path,
+        permissionMode: session.permission_mode,
+        model: session.model_id,
+        reasoningEffort: session.reasoning_effort,
+        modelOptions: recordToModelOptions(session.model_options),
+      };
+      const forked = hasPerNodeRouting(workerHub)
+        ? await workerHub.callWorkerRpcForNode<{ externalRef: string }>(forkNodeId, 'code.fork_session', forkParams)
+        : await workerHub.callWorkerRpc<{ externalRef: string }>('code.fork_session', forkParams);
       if (!forked?.externalRef) {
         throw new AppError({
           statusCode: 502,
@@ -5267,6 +5528,8 @@ export function registerCodeRoutes(
       const sessionId = target.code_session_id;
       const inQuestionSession = async <T>(work: (tx: DbTx, slot: CodeDispatchSlot) => Promise<T[]>, reason: 'source_resolved' | 'source_invalid') => {
         const { data, attention } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(async (tx) => {
+          // 先锁原节点设备绑定（若有）再锁会话行，保持安装→会话锁序。
+          await lockTargetInstallBeforeSessionSlot(tx, sessionId);
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
           const data = await work(tx, slot);
@@ -5283,6 +5546,7 @@ export function registerCodeRoutes(
       };
       const started = await withCodeSessionDispatch(dbContext, sessionId, async () => {
         const question = await dbContext.withTransaction(async (tx) => {
+          await lockTargetInstallBeforeSessionSlot(tx, sessionId);
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
           // 会话锁内用统一活动谓词复核来源；旧 pending 不可回答、不可被关闭伪装成已处理。
@@ -5298,27 +5562,44 @@ export function registerCodeRoutes(
           if (row.status !== 'pending') throw new AppError({ statusCode: 409, code: ErrorCode.ALREADY_RESOLVED,
             message: `Question ${id} already ${row.status}`, userMessage: '该提问已处理或已关闭，请刷新页面' });
           if (!row.source_active) throw inactiveQuestionError();
-          // 答复只能发给原问题所属安装的当前登记连接；锁内复核归属，避免把旧问题发到接管在线连接的另一安装或新目标。
-          const connection = captureCodeDispatchConnection(workerHub);
+          // 答复只能发给原问题所属原节点的当前登记连接；锁内复核归属，避免把旧问题发到接管在线连接的另一安装或新目标。
+          const questionNodeId = slot.worker_node_id;
+          const connection = hasPerNodeRouting(workerHub)
+            ? targetControlConnection(workerHub, questionNodeId)
+            : captureCodeDispatchConnection(workerHub);
           if (!connection) {
+            if (hasPerNodeRouting(workerHub)) {
+              const active = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+              if (active && active !== questionNodeId) {
+                throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
+                  message: `Question ${id} belongs to another worker install`,
+                  userMessage: '该提问属于另一台安装，请在原安装重连后处理；本次答复不会发送到当前安装' });
+              }
+            }
             throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
               message: 'Worker offline when answering question', userMessage: '主力电脑离线，请先开机连接后重试' });
           }
-          if (connection.nodeId !== slot.worker_node_id) {
+          if (connection.nodeId !== questionNodeId) {
             throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
               message: `Question ${id} belongs to another worker install`,
               userMessage: '该提问属于另一台安装，请在原安装重连后处理；本次答复不会发送到当前安装' });
           }
-          return { row, connectionIdentity: connection.identity };
+          return { row, nodeId: questionNodeId, connectionIdentity: connection.identity };
         });
         // Worker 可在答复确认后立即发送终态。标记在途答复，终态不能先于成功答复关闭同一条提问。
         const finish = workerHub.beginQuestionAnswer(sessionId, id);
         if (!finish) throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
           message: 'Question answer already in progress', userMessage: '正在提交该提问的回答，请刷新后再试' });
         // 发送时持有会话门并绑定锁内捕获的连接身份；等待回复时释放会话门，允许停止和入站帧继续处理。
-        const reply = workerHub.callWorkerRpc('code.answer_question', {
-          sessionId, reqId: question.row.req_id, answers: body.answers,
-        }, undefined, question.connectionIdentity);
+        const reply = hasPerNodeRouting(workerHub)
+          ? workerHub.callWorkerRpcForNode(
+              question.nodeId, 'code.answer_question',
+              { sessionId, reqId: question.row.req_id, answers: body.answers },
+              undefined, question.connectionIdentity
+            )
+          : workerHub.callWorkerRpc('code.answer_question', {
+              sessionId, reqId: question.row.req_id, answers: body.answers,
+            }, undefined, question.connectionIdentity);
         return { reply, finish };
       });
 

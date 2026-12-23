@@ -35,9 +35,10 @@ import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { BackupNotifier } from '../services/backupNotifier.js';
 import {
-  captureCodeDispatchConnection, closeActiveCodeDispatch, codeStopEpoch, codeStopPending, lockCodeDispatchSlot,
-  sendCodeDispatchStop, withCodeSessionDispatch, writeCodeStopWithCascade,
+  closeActiveCodeDispatch, codeStopEpoch, codeStopPending, lockCodeDispatchSlot,
+  withCodeNodeAuthorization, withCodeSessionDispatch, writeCodeStopWithCascade,
 } from '../services/codeDispatchState.js';
+import { lockDeviceBindingByNodeTx, readDeviceBindingByNode } from '../services/workerDeviceDispatch.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { WorkerHub } from '../ws/workerHub.js';
 import type { CodeRoutesOptions } from './code.js';
@@ -508,7 +509,19 @@ export function registerCodeApprovalRoutes(
       }
       // 旧 pending 在认证后、任何决议/规则/停止/协议动作前拒绝，不能伪装成已决或已失效外发。
       if (detail.status === 'pending' && !detail.source_active) throw inactiveApprovalError();
-      if (!workerHub.isOnline()) {
+      // S7：按审批所属原节点解析控制连接；原机离线或连接已换线时绝不把决议下发到他机。
+      const requestConnection = workerHub.captureCodeControlConnectionForNode(detail.worker_node_id);
+      if (!requestConnection) {
+        const activeNodeId = workerHub.isOnline() ? workerHub.getActiveNodeId() : null;
+        if (activeNodeId && activeNodeId !== detail.worker_node_id) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Approval ${id} belongs to another worker install`,
+            userMessage:
+              '该审批属于另一台安装，请在当前安装重新处理；旧决议不会下发到新安装',
+          });
+        }
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
@@ -517,16 +530,6 @@ export function registerCodeApprovalRoutes(
         });
       }
       const isOutside = detail.scope === 'outside';
-      const activeNodeId = workerHub.getActiveNodeId();
-      if (!activeNodeId || activeNodeId !== detail.worker_node_id) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: `Approval ${id} belongs to another worker install`,
-          userMessage:
-            '该审批属于另一台安装，请在当前安装重新处理；旧决议不会下发到新安装',
-        });
-      }
       const allowed = isOutside
         ? ['allow_once', 'always_allow', 'deny']
         : ['approve', 'reject', 'abort'];
@@ -566,13 +569,34 @@ export function registerCodeApprovalRoutes(
         pickProviderOptionId(detail.options_json, workerDecision);
       let createdRuleId: string | null = null;
 
-      const resolved = await withCodeSessionDispatch(dbContext, detail.code_session_id, async () => {
-        const connection = captureCodeDispatchConnection(workerHub);
+      const deviceBinding = await readDeviceBindingByNode(dbContext, detail.worker_node_id);
+      const decide = async () => {
+        const connection = workerHub.captureCodeControlConnectionForNode(detail.worker_node_id);
         if (!connection || connection.nodeId !== detail.worker_node_id) {
           throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
             message: 'Worker connection changed before decision', userMessage: '主力电脑连接已变更，请刷新审批后重试' });
         }
+        if (deviceBinding && (
+          connection.channel !== 'desktop' ||
+          connection.installId !== deviceBinding.installId ||
+          connection.ownerId !== deviceBinding.ownerId ||
+          connection.revision !== deviceBinding.revision ||
+          !connection.loginGeneration
+        )) {
+          throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
+            message: 'Approval target desktop binding changed', userMessage: '目标电脑的配对状态或登录已变化，请刷新后重试' });
+        }
+        const isSameConnection = () => {
+          const current = workerHub.captureCodeControlConnectionForNode(detail.worker_node_id);
+          return Boolean(
+            current &&
+            current.identity === connection.identity &&
+            (current.connectionId ?? null) === (connection.connectionId ?? null) &&
+            (current.loginGeneration ?? null) === (connection.loginGeneration ?? null)
+          );
+        };
         const result = await dbContext.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
+          if (deviceBinding) await lockDeviceBindingByNodeTx(tx, detail.worker_node_id);
           const slot = await lockCodeDispatchSlot(tx, detail.code_session_id);
           if (!slot) {
             throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
@@ -713,17 +737,21 @@ export function registerCodeApprovalRoutes(
           stop: inner.stop ? { ...inner.stop, attention: change } : null,
         })));
         publishAttentionChange(clientHub, result.attention);
-        // 停止帧在 G 内、提交后发送。断线时保留停止版本等待重连对账。
-        if (result.stop) sendCodeDispatchStop(workerHub, result.stop);
+        // 停止帧在 G 内、提交后只发给停止结果所属原节点；断线时保留停止版本等待重连对账。
+        if (result.stop) workerHub.sendDispatchStop(result.stop);
         try {
-          if (captureCodeDispatchConnection(workerHub)?.identity !== connection.identity) {
+          if (!isSameConnection()) {
             throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
               message: 'Worker connection changed before delivery', userMessage: '主力电脑连接已变更，审批决议未送达' });
           }
-          workerHub.sendToWorker('code.approval_decision', {
+          const delivered = workerHub.sendToNodeControlConnection(connection, 'code.approval_decision', {
             sessionId: result.row.code_session_id, workerReqId: result.row.worker_req_id,
             decision: workerDecision, optionId: providerOptionId, feedback: body.feedback?.trim() || null,
           });
+          if (!delivered) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+              message: 'Worker connection changed before delivery', userMessage: '主力电脑连接已变更，审批决议未送达' });
+          }
           return { ...result, delivered: true as const };
         } catch (error) {
           if (!result.stop) {
@@ -749,11 +777,16 @@ export function registerCodeApprovalRoutes(
               return { sessionId: result.row.code_session_id, epoch, runId, workerNodeId: slot.worker_node_id,
                 attention: batched.change };
             });
-            if (interruptedStop) sendCodeDispatchStop(workerHub, interruptedStop);
+            if (interruptedStop) workerHub.sendDispatchStop(interruptedStop);
           }
           return { ...result, delivered: false as const, error };
         }
-      });
+      };
+      const resolved = deviceBinding
+        ? await withCodeNodeAuthorization(dbContext, detail.worker_node_id, () =>
+            withCodeSessionDispatch(dbContext, detail.code_session_id, decide)
+          )
+        : await withCodeSessionDispatch(dbContext, detail.code_session_id, decide);
       const primary = resolved.row;
       if (resolved.delivered) {
         clientHub.broadcastToRole('owner', 'code.approval.delivery', {
@@ -804,10 +837,13 @@ export function registerCodeApprovalRoutes(
              WHERE project_id = $1 AND revoked_at IS NULL`,
             [detail.project_id]
           );
-          workerHub.sendToWorker('code.rules.sync', {
-            projectId: detail.project_id,
-            rules: active.map((r) => r.match_key),
-          });
+          const rulesConnection = workerHub.captureCodeControlConnectionForNode(detail.worker_node_id);
+          if (rulesConnection) {
+            workerHub.sendToNodeControlConnection(rulesConnection, 'code.rules.sync', {
+              projectId: detail.project_id,
+              rules: active.map((r) => r.match_key),
+            });
+          }
         } catch {
           // Worker 重连后会全量同步
         }

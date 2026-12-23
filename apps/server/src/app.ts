@@ -525,6 +525,7 @@ export async function createApp(
     beforeSweep: async () => {
       await workerHub.retryProjectRevocations();
       await retryCodeDispatchStops(dbContext, workerHub);
+      await workerHub.retryNodeDispatchStops();
       await workerHub.replayPendingCodeTerminals();
     },
     onDispatchInterrupted: async (sessionId, clientMsgId) => {
@@ -600,6 +601,7 @@ export async function createApp(
   };
   workerHub.hooks.onWorkerOnline = async () => {
     await retryCodeDispatchStops(dbContext, workerHub);
+    await workerHub.retryNodeDispatchStops();
     await workerHub.replayPendingCodeTerminals();
     // R1/S-B07：Worker 上线必须先完成恢复门禁对账，再派发队列，避免旧会话先跑后恢复
     await recoverPendingSessions({
@@ -622,6 +624,27 @@ export async function createApp(
     });
     // R8：先核对父子任务与旧唤醒，再扫描其他空闲会话。
     await subagentOrchestrator.reconcile(false);
+  };
+  workerHub.hooks.onWorkerNodeOnline = async (nodeId) => {
+    // S7：设备节点登记后只对该原节点做恢复门禁对账，不因 B 上线去恢复 A 的会话。
+    await recoverPendingSessions({
+      db: dbContext,
+      workerHub,
+      clientHub,
+      mcp: {
+        secret: runtimeConfig.masterKey ?? '',
+        enabled: Boolean(runtimeConfig.masterKey),
+      },
+      onRecovered: async (sessionId) => {
+        await subagentOrchestrator.onQueueChanged(sessionId);
+        await codeSendDispatcher.dispatchNext(sessionId);
+      },
+    }, 5, [nodeId]).catch((err) => {
+      app.log.warn(
+        { nodeId, err: err instanceof Error ? err.message : String(err) },
+        '设备节点原生会话恢复对账失败'
+      );
+    });
   };
   workerHub.hooks.onWorkerDispatchReady = async () => {
     if (maintenance.isBlocked || !maintenance.isAccepting) return;

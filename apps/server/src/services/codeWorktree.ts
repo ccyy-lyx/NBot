@@ -23,12 +23,20 @@ const WORKTREE_MANUAL_REASON = /未提交|未推送|未合并|尚未合并|改�
 
 export interface WorktreeRpcHub {
   captureCodeControlConnection?(): { nodeId: string; identity: object; installId?: string | null } | null;
+  captureCodeControlConnectionForNode?(nodeId: string): { nodeId: string; identity: object; installId?: string | null } | null;
   supportsWorktreePreparation?(identity: object): boolean;
   grantProjectDirectory?(nodeId: string, absPath: string): Promise<void>;
   callWorkerRpc<T>(
     method: string,
     params: Record<string, unknown>,
     timeoutMs?: number
+  ): Promise<T>;
+  callWorkerRpcForNode?<T>(
+    nodeId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    expectedIdentity?: object
   ): Promise<T>;
 }
 
@@ -196,16 +204,23 @@ async function reconcileWorktreeCleanupIntent(deps: {
     return;
   }
   let result: WorktreeRemoveReply;
+  const params = {
+    repoPath: intent.repoPath,
+    worktreePath: intent.path,
+    branch: intent.branch,
+    baseRef: intent.baseRef ?? '',
+    baseBranch: intent.baseBranch ?? 'HEAD',
+    sessionId: intent.sessionId,
+    preparedOnly: true,
+  };
   try {
-    result = await deps.workerHub.callWorkerRpc<WorktreeRemoveReply>('worktree.remove', {
-      repoPath: intent.repoPath,
-      worktreePath: intent.path,
-      branch: intent.branch,
-      baseRef: intent.baseRef ?? '',
-      baseBranch: intent.baseBranch ?? 'HEAD',
-      sessionId: intent.sessionId,
-      preparedOnly: true,
-    }, deps.timeoutMs ?? WORKTREE_REMOVE_TIMEOUT_MS);
+    result = deps.workerHub.callWorkerRpcForNode
+      ? await deps.workerHub.callWorkerRpcForNode<WorktreeRemoveReply>(
+          intent.workerNodeId, 'worktree.remove', params, deps.timeoutMs ?? WORKTREE_REMOVE_TIMEOUT_MS
+        )
+      : await deps.workerHub.callWorkerRpc<WorktreeRemoveReply>(
+          'worktree.remove', params, deps.timeoutMs ?? WORKTREE_REMOVE_TIMEOUT_MS
+        );
   } catch (error) {
     await saveWorktreeCleanupIntent(deps.db, {
       ...intent, attempts: intent.attempts + 1,
@@ -289,17 +304,20 @@ async function createAuthorizedWorktree(deps: Parameters<typeof createSessionWor
   let installId: string | null = null;
   let prepared: { path: string; branch: string; baseRef: string | null; baseBranch: string | null; created: boolean };
   try {
-    const connection = deps.workerHub.captureCodeControlConnection?.();
+    const connection = deps.workerHub.captureCodeControlConnectionForNode
+      ? deps.workerHub.captureCodeControlConnectionForNode(row.worker_node_id)
+      : deps.workerHub.captureCodeControlConnection?.();
     if (deps.workerHub.captureCodeControlConnection && connection?.nodeId !== row.worker_node_id) {
       throw new Error('工作区所属主力电脑未连接');
     }
     installId = connection?.installId ?? null;
     const prepareOnly = Boolean(connection && deps.workerHub.supportsWorktreePreparation?.(connection.identity));
-    const created = await deps.workerHub.callWorkerRpc<WorktreeCreateReply>(
-      'worktree.create',
-      { repoPath, sessionId: deps.sessionId, projectId: row.project_id, prepareOnly },
-      45_000
-    );
+    const params = { repoPath, sessionId: deps.sessionId, projectId: row.project_id, prepareOnly };
+    const created = deps.workerHub.callWorkerRpcForNode
+      ? await deps.workerHub.callWorkerRpcForNode<WorktreeCreateReply>(
+          row.worker_node_id, 'worktree.create', params, 45_000, connection?.identity
+        )
+      : await deps.workerHub.callWorkerRpc<WorktreeCreateReply>('worktree.create', params, 45_000);
     if (created?.ok === false || !created?.path || !created.branch) {
       throw new Error(created?.error || 'Worker 未返回 worktree 路径');
     }
