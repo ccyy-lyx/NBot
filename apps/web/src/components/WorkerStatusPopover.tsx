@@ -32,6 +32,8 @@ import type { WorkerShellStatus } from '../lib/desktopWorker';
 import {
   getWorkerRuntimeStatus,
   isTauriDesktop,
+  LocalDirectoryTargetBlockedError,
+  resolveLocalDirectoryTarget,
   restartWorkerRuntime,
   type DesktopWorkerRuntimeStatus,
 } from '../lib/desktopBridge';
@@ -258,6 +260,12 @@ export function WorkerStatusPopover({
   const desktopEnv = isTauriDesktop();
   const auth = useOptionalAuth();
   const worker = auth?.desktopWorker ?? null;
+  // S11 回修：托盘浮层的本机目录入口按最新桌面视图判定；未确认时不得触发选择器或无目标请求。
+  const workerRef = useRef(worker);
+  workerRef.current = worker;
+  const desktopEnvRef = useRef(desktopEnv);
+  desktopEnvRef.current = desktopEnv;
+  const localDirectoryTarget = resolveLocalDirectoryTarget(worker, desktopEnv);
   const legacyDesktopMode = desktopEnv && auth === null;
   const authHydrating = Boolean(auth?.authHydrating);
   const isOwnerAuth = Boolean(auth?.user && auth.user.role === 'owner');
@@ -478,18 +486,29 @@ export function WorkerStatusPopover({
 
   const handleAuthorizeLocalDir = async () => {
     if (!onAuthorizeLocalDir || authorizingDir) return;
+    // S11 回修：每次点击与提交回包都按最新本机确认状态复核，未确认/离线时零选择器、零请求并明确提示。
+    const liveTarget = resolveLocalDirectoryTarget(workerRef.current, desktopEnvRef.current);
+    if (desktopEnvRef.current && liveTarget.kind === 'blocked') {
+      setErrorMsg(liveTarget.message);
+      return;
+    }
     setAuthorizingDir(true);
     setErrorMsg(null);
     try {
-      const targetInstallId = worker?.status?.installId;
+      const targetInstallId =
+        liveTarget.kind === 'ready'
+          ? liveTarget.installId
+          : workerRef.current?.status?.installId;
       await onAuthorizeLocalDir(
         targetInstallId ? { installId: targetInstallId } : undefined
       );
     } catch (err) {
       setErrorMsg(
-        err instanceof ApiClientError
-          ? err.userMessage
-          : '授权本地项目目录失败，请重试'
+        err instanceof LocalDirectoryTargetBlockedError
+          ? err.message
+          : err instanceof ApiClientError
+            ? err.userMessage
+            : '授权本地项目目录失败，请重试'
       );
     } finally {
       setAuthorizingDir(false);
@@ -673,6 +692,17 @@ export function WorkerStatusPopover({
       >
         {errorMsg}
       </div>
+    ) : null;
+
+  const renderDirectoryBlockedNotice = () =>
+    desktopEnv && localDirectoryTarget.kind === 'blocked' ? (
+      <p
+        role="status"
+        className="text-[11px] leading-relaxed"
+        style={{ color: 'var(--warn-text)' }}
+      >
+        {localDirectoryTarget.message}
+      </p>
     ) : null;
 
   const localSummary =
@@ -895,14 +925,16 @@ export function WorkerStatusPopover({
         {effectiveStatus ? (
           <>
             {renderAgentGrid(effectiveStatus, online)}
-            {renderProjects(effectiveStatus, localOnline)}
+            {renderProjects(effectiveStatus, localDirectoryTarget.kind === 'ready')}
+            {renderDirectoryBlockedNotice()}
           </>
         ) : (
           <div
-            className="pt-2 border-t text-[11px] leading-relaxed"
+            className="pt-2 border-t text-[11px] leading-relaxed flex flex-col gap-1.5"
             style={{ borderColor: 'var(--border-soft)', color: 'var(--muted)' }}
           >
-            本机被当前中枢确认在线后，这里会显示本机已就绪的代码助手与已授权目录。
+            <span>本机被当前中枢确认在线后，这里会显示本机已就绪的代码助手与已授权目录。</span>
+            {renderDirectoryBlockedNotice()}
           </div>
         )}
         {renderError()}
@@ -975,7 +1007,8 @@ export function WorkerStatusPopover({
         )}
 
         {renderAgentGrid(status, online)}
-        {renderProjects(status, desktopEnv && Boolean(onAuthorizeLocalDir))}
+        {renderProjects(status, desktopEnv && localDirectoryTarget.kind === 'ready')}
+        {renderDirectoryBlockedNotice()}
         {renderError()}
       </>
     );

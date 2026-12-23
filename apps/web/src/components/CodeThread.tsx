@@ -56,7 +56,12 @@ import type { ContextQueuedSend } from '../hooks/useCodeSendQueue';
 import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { deriveCodeTimelineItems } from '../lib/codeTimeline';
-import { pickAndAuthorizeProject } from '../lib/desktopBridge';
+import {
+  isTauriDesktop,
+  pickAndAuthorizeProject,
+  resolveLocalDirectoryTarget,
+} from '../lib/desktopBridge';
+import { useOptionalAuth } from '../context/AuthContext';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { ApprovalTargetPreview } from './ApprovalTargetPreview';
@@ -415,6 +420,12 @@ export function CodeThread({
   const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
     'queue'
   );
+  // S11 回修：浮层目录入口在真实提交前按最新桌面视图复核本机确认状态，绝不退回无选择器请求。
+  const optionalAuth = useOptionalAuth();
+  const desktopWorkerRef = useRef(optionalAuth?.desktopWorker ?? null);
+  desktopWorkerRef.current = optionalAuth?.desktopWorker ?? null;
+  const desktopEnvRef = useRef(isTauriDesktop());
+  desktopEnvRef.current = isTauriDesktop();
 
   // M1 S16：停止请求 15 秒内显示“正在停止”；超时显示“待确认”，不永久卡住
   useEffect(() => {
@@ -868,8 +879,15 @@ export function CodeThread({
           <WorkerStatusPopover
             status={status}
             onCreateSession={onCreateSession}
-            onAuthorizeLocalDir={async () => {
-              const created = await pickAndAuthorizeProject(api);
+            onAuthorizeLocalDir={async (target) => {
+              const created = await pickAndAuthorizeProject(api, {
+                installId: target?.installId,
+                verifyLocalTarget: () =>
+                  resolveLocalDirectoryTarget(
+                    desktopWorkerRef.current,
+                    desktopEnvRef.current
+                  ),
+              });
               if (created) {
                 onProjectsChanged?.();
               }

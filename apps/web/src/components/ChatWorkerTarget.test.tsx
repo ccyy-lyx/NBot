@@ -38,7 +38,11 @@ import {
   NBotApiClient,
   setApiBaseUrl,
 } from '../lib/api';
-import { pickAndAuthorizeProject } from '../lib/desktopBridge';
+import {
+  pickAndAuthorizeProject,
+  resolveLocalDirectoryTarget,
+} from '../lib/desktopBridge';
+import { WORKER_STATUS_EVENT } from '../lib/desktopWorker';
 
 const BASE_A = 'https://hub-a.example.test';
 const DATE = '2026-12-22T03:04:05.000Z';
@@ -1240,7 +1244,7 @@ describe('S11 App 普通聊天目标选择、发送、切换、取消与失效�
 /* ============================== 4. 目录授权入口与 desktopBridge ============================== */
 
 describe('S11 目录授权入口、desktopBridge 与 AuthContext 完整本机目标', () => {
-  it('desktopBridge.pickAndAuthorizeProject 携带完整目标 installId；无目标保持原请求；取消不发请求', async () => {
+  it('desktopBridge.pickAndAuthorizeProject 携带完整目标 installId；桌面无目标中止，取消不发请求', async () => {
     let picked: string | null = 'D:\\work\\desktop-demo';
     const invoke = vi.fn(async (cmd: string) => {
       if (cmd === 'pick_project_directory') return picked;
@@ -1265,19 +1269,120 @@ describe('S11 目录授权入口、desktopBridge 与 AuthContext 完整本机目
       absPath: 'D:\\work\\desktop-demo',
       installId: INSTALL_A,
     });
+    expect(invoke).toHaveBeenCalledTimes(1);
 
-    await pickAndAuthorizeProject(api);
-    expect(createAuthorizedProject).toHaveBeenLastCalledWith({
-      name: 'desktop-demo',
-      absPath: 'D:\\work\\desktop-demo',
-    });
-    expect(createAuthorizedProject).toHaveBeenCalledTimes(2);
+    // 桌面本机入口缺目标时必须在打开选择器前中止，绝不退回无选择器请求。
+    await expect(pickAndAuthorizeProject(api)).rejects.toThrow(/本机待确认/);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(createAuthorizedProject).toHaveBeenCalledTimes(1);
 
     picked = null;
     await expect(
       pickAndAuthorizeProject(api, { installId: INSTALL_A })
     ).resolves.toBeNull();
-    expect(createAuthorizedProject).toHaveBeenCalledTimes(2);
+    expect(createAuthorizedProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('desktopBridge 本机目标判定与提交瞬间复核：未确认零选择器零请求，选择期间变未确认中止提交', async () => {
+    expect(resolveLocalDirectoryTarget(null, false)).toEqual({ kind: 'remote' });
+    expect(resolveLocalDirectoryTarget(null, true)).toMatchObject({ kind: 'blocked' });
+    const pendingTarget = resolveLocalDirectoryTarget(
+      {
+        supported: true,
+        localOnline: false,
+        windowStale: false,
+        status: {
+          generation: 1,
+          state: 'pairing',
+          installId: INSTALL_A,
+          reasonCode: 'pairing_pending',
+        },
+      },
+      true
+    );
+    expect(pendingTarget.kind).toBe('blocked');
+    if (pendingTarget.kind === 'blocked') {
+      expect(pendingTarget.message).toMatch(/本机待确认/);
+    }
+    expect(
+      resolveLocalDirectoryTarget(
+        {
+          supported: true,
+          localOnline: true,
+          windowStale: false,
+          status: {
+            generation: 1,
+            state: 'online',
+            installId: INSTALL_A.toUpperCase(),
+            connectionId: CONN_A,
+          },
+        },
+        true
+      )
+    ).toEqual({ kind: 'ready', installId: INSTALL_A });
+
+    let picker = deferred<string | null>();
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'pick_project_directory') return picker.promise;
+      return null;
+    });
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke,
+    };
+    const createAuthorizedProject = vi.fn(async (req: Record<string, unknown>) => ({
+      id: 'proj-s11-resolve',
+      workerNodeId: NODE_A,
+      name: String(req.name ?? ''),
+      absPath: String(req.absPath ?? ''),
+      activeSessionCount: 0,
+      createdAt: DATE,
+    }));
+    const api = { createAuthorizedProject } as unknown as NBotApiClient;
+
+    // 1) 初始即未确认：打开选择器前即中止，零选择器调用、零项目请求。
+    await expect(
+      pickAndAuthorizeProject(api, {
+        verifyLocalTarget: () => ({
+          kind: 'blocked',
+          message: '本机待确认：配对尚未完成',
+        }),
+      })
+    ).rejects.toThrow('本机待确认：配对尚未完成');
+    expect(invoke).not.toHaveBeenCalled();
+    expect(createAuthorizedProject).not.toHaveBeenCalled();
+
+    // 2) 选择器返回后本机变为未确认：提交前再次复核，中止且零项目请求。
+    let phase: 'ready' | 'blocked' = 'ready';
+    const pending = pickAndAuthorizeProject(api, {
+      installId: INSTALL_A,
+      verifyLocalTarget: () =>
+        phase === 'ready'
+          ? { kind: 'ready', installId: INSTALL_A }
+          : { kind: 'blocked', message: '本机离线：选择目录期间连接断开' },
+    });
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('pick_project_directory')
+    );
+    phase = 'blocked';
+    picker.resolve('D:\\work\\changed-during-pick');
+    await expect(pending).rejects.toThrow('本机离线：选择目录期间连接断开');
+    expect(createAuthorizedProject).not.toHaveBeenCalled();
+
+    // 3) 正对照：复核始终确认时采用提交瞬间当前本机完整 installId。
+    picker = deferred<string | null>();
+    phase = 'ready';
+    const ready = pickAndAuthorizeProject(api, {
+      installId: INSTALL_B,
+      verifyLocalTarget: () => ({ kind: 'ready', installId: INSTALL_A }),
+    });
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    picker.resolve('D:\\work\\ready-current');
+    await ready;
+    expect(createAuthorizedProject).toHaveBeenCalledWith({
+      name: 'ready-current',
+      absPath: 'D:\\work\\ready-current',
+      installId: INSTALL_A,
+    });
   });
 
   it('桌面主窗口 App 添加工作区实际入口把已确认本机完整 installId 提交到目录授权请求', async () => {
@@ -1353,6 +1458,198 @@ describe('S11 目录授权入口、desktopBridge 与 AuthContext 完整本机目
       name: 's11-local-repo',
       absPath: 'D:\\work\\s11-local-repo',
       installId: INSTALL_A,
+    });
+  });
+
+  it.each([
+    ['pairing', 'pairing_pending'],
+    ['revoked', 'credential_revoked'],
+    ['offline', 'connection_lost'],
+  ] as const)(
+    '桌面主窗口本机未确认（%s）且 CLI B 在线时：添加目录零项目请求、零目录授权并提示本机待确认/离线',
+    async (state, reasonCode) => {
+      setApiBaseUrl(BASE_A);
+      const user = userEvent.setup();
+      let seq = 0;
+      const fake = installFakeTauri({
+        sync_worker_session: () => {
+          seq += 1;
+          return sessionEnvelope(
+            { generation: 1, state, installId: INSTALL_A, reasonCode },
+            { handle: 'bridge-unconfirmed', sequence: seq }
+          );
+        },
+        invalidate_worker_session: () =>
+          sessionEnvelope(
+            { generation: 99, state: 'needs_owner', reasonCode: 'login_required' },
+            { handle: '', sequence: 0 }
+          ),
+      });
+      const hub = installHubFetch({
+        // 唯一在线候选是独立 CLI B；全局 /code/status 显示在线不能代表本机已确认。
+        status: () =>
+          makeStatus({
+            online: true,
+            nodeId: CLI_NODE,
+            hostname: 'CLI-B',
+            projects: [],
+          }),
+      });
+      render(
+        <AuthProvider initialSession={desktopSession()} disableAutoWs>
+          <AuthProbe />
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const probe = await screen.findByTestId('desktop-probe');
+      await waitFor(() => expect(probe).toHaveAttribute('data-install-id', INSTALL_A));
+      expect(probe).toHaveAttribute('data-online', 'false');
+      const addButtons = await screen.findAllByRole('button', {
+        name: '添加第一个工作区',
+      });
+      for (const button of addButtons) {
+        if (!(button as HTMLButtonElement).disabled) {
+          await user.click(button);
+          break;
+        }
+      }
+      // 旧实现会打开对话框；若打开则尝试提交，仍不得产生任何新项目请求。
+      const dialog = screen.queryByRole('dialog', { name: '添加工作区' });
+      if (dialog) {
+        await user.type(
+          within(dialog).getByLabelText('项目目录路径'),
+          'D:\\work\\should-not-register'
+        );
+        const submit = within(dialog).getByRole('button', { name: '添加工作区' });
+        if (!(submit as HTMLButtonElement).disabled) {
+          await user.click(submit);
+        }
+      }
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('dialog', { name: '添加工作区' })
+        ).not.toBeInTheDocument()
+      );
+      expect(
+        screen.getAllByText(/本机待确认|本机离线/).length
+      ).toBeGreaterThan(0);
+      expect(
+        hub.calls.filter(
+          (call) =>
+            call.method === 'POST' && call.path === '/api/v1/code/projects'
+        )
+      ).toHaveLength(0);
+      expect(fake.callsFor('pick_project_directory')).toHaveLength(0);
+    }
+  );
+
+  it('桌面对话框打开后本机变为未确认：提交瞬间再次核验，禁用提交并零请求', async () => {
+    setApiBaseUrl(BASE_A);
+    const user = userEvent.setup();
+    let seq = 0;
+    const fake = installFakeTauri({
+      sync_worker_session: () => {
+        seq += 1;
+        return sessionEnvelope(
+          {
+            generation: 1,
+            state: 'online',
+            installId: INSTALL_A,
+            connectionId: CONN_A,
+            lastConfirmedAt: DATE,
+          },
+          { handle: 'bridge-switch', sequence: seq }
+        );
+      },
+      invalidate_worker_session: () =>
+        sessionEnvelope(
+          { generation: 99, state: 'needs_owner', reasonCode: 'login_required' },
+          { handle: '', sequence: 0 }
+        ),
+    });
+    const hub = installHubFetch({
+      status: () => makeStatus({ projects: [] }),
+    });
+    render(
+      <AuthProvider initialSession={desktopSession()} disableAutoWs>
+        <AuthProbe />
+        <AppContent initialPath="/code" />
+      </AuthProvider>
+    );
+    const probe = await screen.findByTestId('desktop-probe');
+    await waitFor(() => expect(probe).toHaveAttribute('data-online', 'true'));
+    const addButtons = await screen.findAllByRole('button', {
+      name: '添加第一个工作区',
+    });
+    await user.click(addButtons[0]!);
+    const dialog = await screen.findByRole('dialog', { name: '添加工作区' });
+    await user.type(
+      within(dialog).getByLabelText('项目目录路径'),
+      'D:\\work\\switch-before-submit'
+    );
+    act(() => {
+      fake.emit(WORKER_STATUS_EVENT, {
+        generation: 2,
+        state: 'revoked',
+        installId: INSTALL_A,
+        reasonCode: 'credential_revoked',
+      });
+    });
+    await waitFor(() =>
+      expect(within(dialog).getByText(/本机待确认|本机离线/)).toBeInTheDocument()
+    );
+    const submit = within(dialog).getByRole('button', { name: '添加工作区' });
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(
+      hub.calls.filter(
+        (call) => call.method === 'POST' && call.path === '/api/v1/code/projects'
+      )
+    ).toHaveLength(0);
+    expect(fake.callsFor('pick_project_directory')).toHaveLength(0);
+  });
+
+  it('纯 Web 主窗口目录授权保持无 installId 的兼容请求，且零本机代理调用', async () => {
+    setApiBaseUrl('');
+    const user = userEvent.setup();
+    const hub = installHubFetch({
+      status: () => makeStatus({ online: true, hostname: '远端桌面', projects: [] }),
+    });
+    render(
+      <AuthProvider initialSession={webSession(OWNER_USER)} disableAutoWs>
+        <AuthProbe callGetMe={false} />
+        <AppContent initialPath="/code" />
+      </AuthProvider>
+    );
+    const probe = await screen.findByTestId('desktop-probe');
+    expect(probe).toHaveAttribute('data-supported', 'false');
+    const addButtons = await screen.findAllByRole('button', {
+      name: '添加第一个工作区',
+    });
+    await user.click(addButtons[0]!);
+    const dialog = await screen.findByRole('dialog', { name: '添加工作区' });
+    expect(
+      within(dialog).queryByRole('button', { name: /浏览/ })
+    ).not.toBeInTheDocument();
+    await user.type(
+      within(dialog).getByLabelText('项目目录路径'),
+      'D:\\work\\web-compat'
+    );
+    await user.click(within(dialog).getByRole('button', { name: '添加工作区' }));
+    await waitFor(() =>
+      expect(
+        hub.calls.filter(
+          (call) =>
+            call.method === 'POST' && call.path === '/api/v1/code/projects'
+        )
+      ).toHaveLength(1)
+    );
+    const projectPost = hub.calls.find(
+      (call) => call.method === 'POST' && call.path === '/api/v1/code/projects'
+    )!;
+    expect(projectPost.body).toEqual({
+      name: 'web-compat',
+      absPath: 'D:\\work\\web-compat',
     });
   });
 

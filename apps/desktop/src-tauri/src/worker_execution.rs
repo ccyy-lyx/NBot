@@ -625,10 +625,41 @@ pub fn ledger_finalize_stop(
     observed_started: &HashSet<String>,
     now_iso: &str,
 ) -> Result<usize, StorageError> {
+    ledger_finalize_stop_with_proof(
+        store,
+        partition,
+        worker_home,
+        install_id,
+        connection_id,
+        observed_started,
+        true,
+        now_iso,
+    )
+}
+
+/// 带原 Job 归零证明的停止收口。
+///
+/// 只有 `zero_confirmed == true` 才允许写 `stop_zero_at` 与可上报结果；
+/// 若仍缺原 Job 归零证据，则只把活动条目保留在 `stopping` 并记录 `unknown`，
+/// 不写归零时间、不产出可提交证据，等待后续可核验时再行收口（绝不伪造已停或重复执行）。
+pub fn ledger_finalize_stop_with_proof(
+    store: &StopLedgerStore,
+    partition: &PartitionStorage,
+    worker_home: &Path,
+    install_id: &str,
+    connection_id: &str,
+    observed_started: &HashSet<String>,
+    zero_confirmed: bool,
+    now_iso: &str,
+) -> Result<usize, StorageError> {
     if connection_id.is_empty() {
         return Ok(0);
     }
-    let receipt_view = read_worker_receipts(worker_home, install_id);
+    let receipt_view = if zero_confirmed {
+        read_worker_receipts(worker_home, install_id)
+    } else {
+        None
+    };
     let result = store.mutate(partition, |record| {
         let mut finalized = 0usize;
         for entry in record.entries.iter_mut() {
@@ -636,6 +667,21 @@ pub fn ledger_finalize_stop(
                 || entry.connection_id != connection_id
                 || !entry.is_active_for_stop()
             {
+                continue;
+            }
+            if !zero_confirmed {
+                // 缺原 Job 归零证明：只保留恢复入口与未知事实，绝不写停止时间或证据摘要。
+                if entry.stop_intent_at.is_none() {
+                    entry.stop_intent_at = Some(now_iso.to_string());
+                }
+                entry.phase = "stopping".to_string();
+                entry.stop_zero_at = None;
+                entry.outcome = Some("unknown".to_string());
+                entry.outcome_basis = Some("insufficient_evidence".to_string());
+                entry.evidence_digest = None;
+                entry.last_error = Some("stop_zero_unconfirmed".to_string());
+                entry.updated_at = now_iso.to_string();
+                finalized += 1;
                 continue;
             }
             let observed = entry.started_at.is_some() || observed_started.contains(&entry.run_id);
@@ -663,12 +709,15 @@ pub fn ledger_finalize_stop(
             entry.outcome = Some(outcome.to_string());
             entry.outcome_basis = Some(basis.to_string());
             entry.evidence_digest = Some(compute_evidence_digest(entry));
+            entry.last_error = None;
             entry.updated_at = now_iso.to_string();
             finalized += 1;
         }
         Ok(finalized)
     })?;
-    let _ = write_pending_stop_marker(store, partition, worker_home);
+    if zero_confirmed {
+        let _ = write_pending_stop_marker(store, partition, worker_home);
+    }
     Ok(result)
 }
 

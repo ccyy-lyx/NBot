@@ -17,7 +17,7 @@ use crate::worker_job::{
 pub mod worker_execution;
 
 use self::worker_execution::{
-    confirmed_pipe_notice, ledger_accept_job, ledger_begin_stop, ledger_finalize_stop,
+    confirmed_pipe_notice, ledger_accept_job, ledger_begin_stop, ledger_finalize_stop_with_proof,
     ledger_mark_finished, ledger_mark_started, reconcile_stop_evidence_entry,
     write_pending_stop_marker, ExecutionClock, LedgerAcceptInput, PermitAction, PermitTracker,
     StopEvidenceContext, StopLedgerStore, SystemExecutionClock, PERMIT_TIMER_POLL_INTERVAL_MS,
@@ -37,7 +37,7 @@ use crate::worker_session::{
     WorkerSessionSnapshot, WorkerShellStatus,
 };
 use crate::worker_storage::{
-    random_uuid_v4, PartitionStorage, SecretCipher, WorkerStorage,
+    random_uuid_v4, PartitionStorage, SecretCipher, StorageError, WorkerStorage,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -188,6 +188,20 @@ struct ActiveWorker {
     execution: Mutex<WorkerExecutionRuntime>,
 }
 
+/// 待恢复的停工收口记录：停工阶段账本落盘失败时保留原条目与停止事实，
+/// 待锁释放或重连（重新注册）后按同一停止事实重放收口，绝不伪造已停或重复执行。
+#[derive(Clone)]
+struct PendingStopRecovery {
+    partition: PartitionStorage,
+    install_id: String,
+    connection_id: String,
+    reason: String,
+    intent_persisted: bool,
+    zero_confirmed: bool,
+    observed_started: HashSet<String>,
+    attempts: u32,
+}
+
 /// 执行许可观察口（诊断/测试）：记录当前连接代、首许可/最后获准请求/本机截止与晚到帧计数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionObservation {
@@ -262,6 +276,8 @@ struct SupervisorInner {
     execution_clock: Mutex<Arc<dyn ExecutionClock>>,
     /// 分区级停工账本存取（串行读改写，失败不宣告已停）。
     stop_ledger: StopLedgerStore,
+    /// 停工阶段落盘失败后保留的待恢复收口记录（按分区隔离，等待重试/重连收口）。
+    pending_stop_recoveries: Mutex<Vec<PendingStopRecovery>>,
     /// 防止补证线程并发重入。
     stop_evidence_running: AtomicBool,
 }
@@ -321,6 +337,7 @@ impl WorkerSupervisor {
             strict_bundle_override: Mutex::new(None),
             execution_clock: Mutex::new(Arc::new(SystemExecutionClock::new())),
             stop_ledger: StopLedgerStore::new(),
+            pending_stop_recoveries: Mutex::new(Vec::new()),
             stop_evidence_running: AtomicBool::new(false),
         };
         Self {
@@ -438,6 +455,15 @@ impl WorkerSupervisor {
         if let Ok(mut slot) = self.inner.execution_clock.lock() {
             *slot = clock;
         }
+    }
+
+    /// 测试/诊断观察口：当前仍在等待恢复收口的停工记录数（落盘失败后保留的恢复入口）。
+    pub fn pending_stop_recovery_count(&self) -> usize {
+        self.inner
+            .pending_stop_recoveries
+            .lock()
+            .map(|guard| guard.len())
+            .unwrap_or(0)
     }
 
     /// 测试/诊断观察口：当前托管 Worker 的执行许可状态（连接代、首许可/最后获准请求/本机截止、晚到帧计数）。
@@ -765,6 +791,24 @@ pub fn resolve_bundled_worker_launch(
     })
 }
 
+/// 停工账本写入的有界重试：先吸收短暂共享冲突（原子替换层另有退避），
+/// 仍失败则保留原条目并交由待恢复记录在重连/重试时重新收口，绝不吞掉错误或伪造已停。
+fn retry_stop_ledger<T>(mut op: impl FnMut() -> Result<T, StorageError>) -> Result<T, StorageError> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attempt >= 1 {
+                    return Err(error);
+                }
+                attempt += 1;
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+}
+
 impl SupervisorInner {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SupervisorState> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -942,7 +986,8 @@ impl SupervisorInner {
     }
 
     /// 停止一个已从状态中取出的托管 Worker：封执行门 → 落盘停工意图 → 终止 Job 进程树并等待归零 →
-    /// 仅在真实活动进程归零后写停止事实；最后关闭管道读句柄（读线程随进程退出自行收尾）。
+    /// 仅在真实活动进程归零后写停止事实；落盘失败时保留原账本与停止事实，等待有界重试或重连重新收口。
+    /// 最后关闭管道读句柄（读线程随进程退出自行收尾）。
     fn stop_taken_worker(&self, worker: &Arc<ActiveWorker>, reason: &str) {
         worker.terminal.store(true, Ordering::SeqCst);
         let partition = self.partition_for(&worker.fence);
@@ -961,40 +1006,233 @@ impl SupervisorInner {
                 execution.observed_started.clone(),
             )
         };
-        let mut intent_persisted = true;
+        let mut intent_persisted = false;
         if !connection_id.is_empty() {
             let now = now_utc_iso();
-            if ledger_begin_stop(
-                &self.stop_ledger,
-                &partition,
-                &worker.install_id,
-                &connection_id,
-                reason,
-                &now,
-            )
-            .is_err()
-            {
-                intent_persisted = false;
-            }
+            intent_persisted = retry_stop_ledger(|| {
+                ledger_begin_stop(
+                    &self.stop_ledger,
+                    &partition,
+                    &worker.install_id,
+                    &connection_id,
+                    reason,
+                    &now,
+                )
+            })
+            .is_ok();
         }
         // 先封私有管道写端，再终止 Job 内整棵进程树并等待活动进程归零；只影响本 Job。
         worker.writer.close();
         let _ = worker.managed.terminate_and_wait(Duration::from_secs(5));
-        let zero = worker.managed.active_processes().map(|count| count == 0).unwrap_or(false);
-        if intent_persisted && zero && !connection_id.is_empty() {
+        let zero = worker
+            .managed
+            .active_processes()
+            .map(|count| count == 0)
+            .unwrap_or(false);
+        if !connection_id.is_empty() {
             let now = now_utc_iso();
-            let _ = ledger_finalize_stop(
-                &self.stop_ledger,
+            let finalized = self.complete_stop_finalize(
                 &partition,
                 &worker.worker_home,
                 &worker.install_id,
                 &connection_id,
+                reason,
+                intent_persisted,
+                zero,
                 &observed_started,
                 &now,
             );
+            match finalized {
+                Ok(()) => self.remove_pending_stop_recovery(
+                    &partition,
+                    &worker.install_id,
+                    &connection_id,
+                ),
+                Err(_) => {
+                    // 账本落盘失败：保留原条目与本次停止事实（含是否已确认归零），等待锁释放/重连后重放。
+                    self.remember_pending_stop_recovery(PendingStopRecovery {
+                        partition: partition.clone(),
+                        install_id: worker.install_id.clone(),
+                        connection_id: connection_id.clone(),
+                        reason: reason.to_string(),
+                        intent_persisted,
+                        zero_confirmed: zero,
+                        observed_started: observed_started.clone(),
+                        attempts: 1,
+                    });
+                }
+            }
         }
         // 读线程句柄保留在 ActiveWorker 中，随 Arc 释放自动分离；其后续票据写入因代际不符被拒绝。
         let _ = worker.reader_handle.lock().map(|mut slot| slot.take());
+    }
+
+    /// 完成一次停工收口：意图未落盘时先补写意图，再在真实归零证明下写入停止事实；
+    /// 任一步失败都返回错误，由调用方保留待恢复记录，绝不伪造已停。
+    fn complete_stop_finalize(
+        &self,
+        partition: &PartitionStorage,
+        worker_home: &Path,
+        install_id: &str,
+        connection_id: &str,
+        reason: &str,
+        intent_persisted: bool,
+        zero_confirmed: bool,
+        observed_started: &HashSet<String>,
+        now_iso: &str,
+    ) -> Result<(), StorageError> {
+        if connection_id.is_empty() {
+            return Ok(());
+        }
+        if !intent_persisted {
+            retry_stop_ledger(|| {
+                ledger_begin_stop(
+                    &self.stop_ledger,
+                    partition,
+                    install_id,
+                    connection_id,
+                    reason,
+                    now_iso,
+                )
+            })?;
+        }
+        retry_stop_ledger(|| {
+            ledger_finalize_stop_with_proof(
+                &self.stop_ledger,
+                partition,
+                worker_home,
+                install_id,
+                connection_id,
+                observed_started,
+                zero_confirmed,
+                now_iso,
+            )
+        })?;
+        Ok(())
+    }
+
+    fn remember_pending_stop_recovery(&self, record: PendingStopRecovery) {
+        let mut guard = self
+            .pending_stop_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|item| {
+            item.partition.dir() == record.partition.dir()
+                && item.install_id == record.install_id
+                && item.connection_id == record.connection_id
+        }) {
+            *existing = record;
+        } else {
+            guard.push(record);
+        }
+    }
+
+    fn remove_pending_stop_recovery(
+        &self,
+        partition: &PartitionStorage,
+        install_id: &str,
+        connection_id: &str,
+    ) {
+        let mut guard = self
+            .pending_stop_recoveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|item| {
+            !(item.partition.dir() == partition.dir()
+                && item.install_id == install_id
+                && item.connection_id == connection_id)
+        });
+    }
+
+    /// 重连注册后的重新收口：先重放本分区待恢复记录（保留原归零证据与观察到的开始事实），
+    /// 再把旧连接遗留且已无归零证明的活动条目显式收敛为 unknown（绝不伪造已停或产生可上报证据）。
+    fn recover_pending_stop_state(
+        &self,
+        partition: &PartitionStorage,
+        install_id: &str,
+        current_connection_id: Option<&str>,
+        now_iso: &str,
+    ) {
+        let pending: Vec<PendingStopRecovery> = {
+            let guard = self
+                .pending_stop_recoveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .filter(|item| item.partition.dir() == partition.dir() && item.install_id == install_id)
+                .cloned()
+                .collect()
+        };
+        let protected_connections: HashSet<String> = pending
+            .iter()
+            .map(|item| item.connection_id.clone())
+            .collect();
+        for record in pending {
+            let worker_home = record.partition.worker_home();
+            let outcome = self.complete_stop_finalize(
+                &record.partition,
+                &worker_home,
+                &record.install_id,
+                &record.connection_id,
+                &record.reason,
+                record.intent_persisted,
+                record.zero_confirmed,
+                &record.observed_started,
+                now_iso,
+            );
+            if outcome.is_ok() {
+                self.remove_pending_stop_recovery(
+                    &record.partition,
+                    &record.install_id,
+                    &record.connection_id,
+                );
+            } else {
+                let mut guard = self
+                    .pending_stop_recoveries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(item) = guard.iter_mut().find(|item| {
+                    item.partition.dir() == record.partition.dir()
+                        && item.install_id == record.install_id
+                        && item.connection_id == record.connection_id
+                }) {
+                    item.attempts = item.attempts.saturating_add(1);
+                }
+            }
+        }
+        let Some(current_connection) = current_connection_id else {
+            return;
+        };
+        let Ok(snapshot) = retry_stop_ledger(|| self.stop_ledger.snapshot(partition)) else {
+            return;
+        };
+        for entry in snapshot.entries.iter().filter(|entry| {
+            entry.install_id == install_id
+                && entry.connection_id != current_connection
+                && !protected_connections.contains(&entry.connection_id)
+                && entry.is_active_for_stop()
+        }) {
+            // 已显式留在 unknown 且无归零时间的旧条目保持原样，不重复改写。
+            if entry.stop_zero_at.is_none()
+                && entry.outcome.as_deref() == Some("unknown")
+                && entry.last_error.as_deref() == Some("stop_zero_unconfirmed")
+            {
+                continue;
+            }
+            let _ = retry_stop_ledger(|| {
+                ledger_finalize_stop_with_proof(
+                    &self.stop_ledger,
+                    partition,
+                    &partition.worker_home(),
+                    install_id,
+                    &entry.connection_id,
+                    &HashSet::new(),
+                    false,
+                    now_iso,
+                )
+            });
+        }
     }
 
     /// 当前单调时钟读数（毫秒）；只读取注入的单调钟，从不比较墙上时间。
@@ -1337,7 +1575,21 @@ impl SupervisorInner {
             return;
         };
         let partition = self.partition_for(&current_fence);
-        let record = match self.stop_ledger.snapshot(&partition) {
+        let current_connection_id = self.current_worker(worker_id).and_then(|worker| {
+            worker
+                .execution
+                .lock()
+                .ok()
+                .and_then(|execution| execution.permit.connection_id().map(str::to_string))
+        });
+        // 先重放停工阶段落盘失败留下的待恢复条目，再筛选待补证条目统一提交。
+        self.recover_pending_stop_state(
+            &partition,
+            &install_id,
+            current_connection_id.as_deref(),
+            &now_utc_iso(),
+        );
+        let record = match retry_stop_ledger(|| self.stop_ledger.snapshot(&partition)) {
             Ok(record) => record,
             Err(_) => return,
         };

@@ -97,7 +97,7 @@ describe('S14 Tauri 2 桌面端桥接、原生目录授权与 Rust 薄壳规范�
     expect(status?.state).toBe('running');
     expect(status?.pid).toBe(43210);
 
-    const createAuthorizedProject = vi.fn(async (req: { name: string; absPath: string }) => ({
+    const createAuthorizedProject = vi.fn(async (req: { name: string; absPath: string; installId?: string }) => ({
       id: 'proj-new-1',
       workerNodeId: 'node-1',
       name: req.name,
@@ -106,25 +106,32 @@ describe('S14 Tauri 2 桌面端桥接、原生目录授权与 Rust 薄壳规范�
       createdAt: new Date().toISOString(),
     }));
     const fakeApi = { createAuthorizedProject } as unknown as NBotApiClient;
+    const authorizedTarget = { installId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' };
 
-    // 确认选中目录 -> 自动注册到云端白名单
-    const created = await pickAndAuthorizeProject(fakeApi);
+    // 桌面本机目录授权必须携带已确认本机 installId；缺失目标时在打开选择器前中止
+    await expect(pickAndAuthorizeProject(fakeApi)).rejects.toThrow(/本机待确认/);
+    expect(
+      invokeMock.mock.calls.some(([cmd]) => cmd === 'pick_project_directory')
+    ).toBe(false);
+    expect(createAuthorizedProject).not.toHaveBeenCalled();
+
+    // 确认选中目录 -> 携带完整 installId 自动注册到云端白名单
+    const created = await pickAndAuthorizeProject(fakeApi, authorizedTarget);
     expect(created?.name).toBe('demo-repo');
     expect(createAuthorizedProject).toHaveBeenCalledWith({
       name: 'demo-repo',
       absPath: 'D:\\repos\\demo-repo',
+      installId: authorizedTarget.installId,
     });
 
     // 用户取消弹窗 -> 安全返回 null，绝不误调注册接口
     nextPicked = null;
-    const cancelled = await pickAndAuthorizeProject(fakeApi);
+    const cancelled = await pickAndAuthorizeProject(fakeApi, authorizedTarget);
     expect(cancelled).toBeNull();
     expect(createAuthorizedProject).toHaveBeenCalledTimes(1);
 
-    // 桌面端浮层展示「本机代理边车」运行状态与「选择并授权本地项目目录」原生按钮，且空态授权失败清晰可见
-    const onAuthSpy = vi.fn(async () => {
-      throw new Error('simulated auth failure');
-    });
+    // 桌面端浮层展示「本机代理边车」运行状态与「重启代理」；未确认本机身份时禁止授权目录并明确提示
+    const onAuthSpy = vi.fn(async () => undefined);
     render(
       createElement(WorkerStatusPopover, {
         status: emptyProjectsStatus,
@@ -137,12 +144,11 @@ describe('S14 Tauri 2 桌面端桥接、原生目录授权与 Rust 薄壳规范�
     );
     expect(await screen.findByText(/本机代理边车：运行中/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /重启代理/ })).toBeInTheDocument();
-
-    const pickBtn = screen.getByRole('button', { name: /选择并授权本地项目目录/ });
-    expect(pickBtn).toBeInTheDocument();
-    await user.click(pickBtn);
-    expect(onAuthSpy).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText(/授权本地项目目录失败/)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/本机待确认/);
+    expect(
+      screen.queryByRole('button', { name: /选择并授权本地项目目录/ })
+    ).not.toBeInTheDocument();
+    expect(onAuthSpy).not.toHaveBeenCalled();
   });
 
   // 场景 3：静态核对 Tauri 2 配置、图标资产与 Rust 薄壳边界（无聊天/记忆/ACP 业务逻辑）

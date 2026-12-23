@@ -10,18 +10,25 @@ import {
   extractFolderDisplayName,
   isTauriDesktop,
   pickProjectDirectory,
+  type LocalDirectoryTargetState,
 } from '../lib/desktopBridge';
 
 export interface AddWorkspaceDialogProps {
   open: boolean;
   onClose: () => void;
   onSubmit: (body: AuthorizedProjectCreateReq) => Promise<void>;
+  /**
+   * 桌面本机目录授权目标状态：blocked 时禁止浏览/提交并展示「本机待确认/离线」；
+   * 纯 Web/手机远程入口为 remote，保持原行为不变。
+   */
+  localDirectoryTarget?: LocalDirectoryTargetState;
 }
 
 export function AddWorkspaceDialog({
   open,
   onClose,
   onSubmit,
+  localDirectoryTarget,
 }: AddWorkspaceDialogProps) {
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
@@ -52,8 +59,23 @@ export function AddWorkspaceDialog({
 
   if (!open) return null;
 
+  const blockedLocalDirectory =
+    localDirectoryTarget?.kind === 'blocked'
+      ? localDirectoryTarget
+      : localDirectoryTarget === undefined && desktopEnv
+        ? {
+            kind: 'blocked' as const,
+            message:
+              '本机待确认：请先完成本机配对并等待中枢确认后再授权本地目录',
+          }
+        : null;
+
   const handleBrowse = async () => {
     if (browsing) return;
+    if (blockedLocalDirectory) {
+      setError(blockedLocalDirectory.message);
+      return;
+    }
     setBrowsing(true);
     setError(null);
     try {
@@ -70,6 +92,11 @@ export function AddWorkspaceDialog({
   };
 
   const handleSubmit = async () => {
+    // 桌面本机目录在未确认/离线时禁止提交，绝不退回无选择器请求。
+    if (blockedLocalDirectory) {
+      setError(blockedLocalDirectory.message);
+      return;
+    }
     const trimmedPath = path.trim();
     if (!trimmedPath) {
       setError('请填写本地项目目录的绝对路径');
@@ -132,6 +159,20 @@ export function AddWorkspaceDialog({
           </button>
         </div>
 
+        {blockedLocalDirectory && (
+          <div
+            role="status"
+            className="rounded-2xl border px-3 py-2 text-[11px] leading-relaxed"
+            style={{
+              backgroundColor: 'var(--warn-bg)',
+              color: 'var(--warn-text)',
+              borderColor: 'var(--warn-border)',
+            }}
+          >
+            {blockedLocalDirectory.message}
+          </div>
+        )}
+
         <label className="flex flex-col gap-1.5">
           <span className="text-[11px] font-semibold">项目目录</span>
           <div
@@ -159,7 +200,7 @@ export function AddWorkspaceDialog({
             {desktopEnv && (
               <button
                 type="button"
-                disabled={saving || browsing}
+                disabled={saving || browsing || Boolean(blockedLocalDirectory)}
                 onClick={() => void handleBrowse()}
                 className="shrink-0 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-40"
                 style={{
@@ -236,7 +277,7 @@ export function AddWorkspaceDialog({
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || Boolean(blockedLocalDirectory)}
             onClick={() => void handleSubmit()}
             className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-40"
             style={{

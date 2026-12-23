@@ -2310,4 +2310,86 @@ describe('S11 主人设备列表、定向停用与明确重配等待', () => {
       installId: S11_INSTALL_B,
     });
   });
+
+  it.each([
+    ['pairing', 'pairing_pending'],
+    ['revoked', 'credential_revoked'],
+    ['offline', 'connection_lost'],
+  ] as const)(
+    '桌面浮层本机未确认（%s）且 CLI B 在线时：无授权入口、零目录请求并提示本机待确认/离线',
+    async (state, reasonCode) => {
+      setApiBaseUrl(BASE_A);
+      const fake = installFakeTauri({
+        sync_worker_session: () =>
+          wireEnvelope(
+            {
+              generation: 2,
+              state,
+              installId: S11_INSTALL_B,
+              reasonCode,
+            },
+            { handle: 'bridge-unconfirmed', sequence: 1 }
+          ),
+      });
+      const fetcher = installHttpFetcher({
+        workerDevices: () => ({
+          items: [
+            s11Device({
+              installId: S11_INSTALL_A,
+              workerNodeId: S11_NODE_A,
+              hostname: 'CLI-B 对照',
+              revision: 1,
+            }),
+          ],
+        }),
+        hub: () => workspaceStatus({ online: true, hostname: 'CLI-B', projects: [] }),
+      });
+      const onAuthorizeLocalDir = vi.fn(async () => undefined);
+      renderOwnerPopover({ onAuthorizeLocalDir });
+      await waitFor(() =>
+        expect(fake.callsFor('sync_worker_session')).toHaveLength(1)
+      );
+      await openPopover();
+      await waitFor(() =>
+        expect(
+          screen.getAllByText(/本机待确认|本机离线/).length
+        ).toBeGreaterThan(0)
+      );
+      expect(
+        screen.queryByRole('button', { name: /选择并授权本地项目目录|授权新目录/ })
+      ).not.toBeInTheDocument();
+      expect(onAuthorizeLocalDir).not.toHaveBeenCalled();
+      expect(
+        fetcher.requests.filter((request) => request.path === '/api/v1/code/projects')
+      ).toHaveLength(0);
+      expect(fake.callsFor('pick_project_directory')).toHaveLength(0);
+    }
+  );
+
+  it('桌面浮层在无法确定本机身份时禁止授权本地目录并提示本机待确认/离线', async () => {
+    setApiBaseUrl(BASE_A);
+    const fake = installFakeTauri({});
+    const onAuthorizeLocalDir = vi.fn(async () => undefined);
+    render(
+      <WorkerStatusPopover
+        status={workspaceStatus({ online: true, projects: [] })}
+        onCreateSession={async () => undefined}
+        onAuthorizeLocalDir={onAuthorizeLocalDir}
+      />
+    );
+    await openPopover();
+    await waitFor(() =>
+      expect(
+        screen.getAllByText(/本机待确认|本机离线/).length
+      ).toBeGreaterThan(0)
+    );
+    const authorizeButton = screen.queryByRole('button', {
+      name: /选择并授权本地项目目录|授权新目录/,
+    });
+    if (authorizeButton) {
+      await userEvent.setup().click(authorizeButton);
+    }
+    expect(onAuthorizeLocalDir).not.toHaveBeenCalled();
+    expect(fake.callsFor('pick_project_directory')).toHaveLength(0);
+  });
 });

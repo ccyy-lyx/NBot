@@ -27,10 +27,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use worker_supervisor::worker_execution::{
     build_stop_evidence_submission_text, compute_evidence_digest, ledger_accept_job,
-    ledger_begin_stop, ledger_finalize_stop, ledger_mark_finished, ledger_mark_started,
-    reconcile_pending_stop_evidence, reconcile_stop_evidence_entry, ExecutionClock,
-    LedgerAcceptInput, PermitAction, PermitTracker, StopEvidenceContext, StopEvidenceStep,
-    StopLedgerStore, EXECUTION_PERMIT_TTL_MS,
+    ledger_begin_stop, ledger_finalize_stop, ledger_finalize_stop_with_proof,
+    ledger_mark_finished, ledger_mark_started, reconcile_pending_stop_evidence,
+    reconcile_stop_evidence_entry, ExecutionClock, LedgerAcceptInput, PermitAction, PermitTracker,
+    StopEvidenceContext, StopEvidenceStep, StopLedgerStore, EXECUTION_PERMIT_TTL_MS,
 };
 use worker_job::resolve_executable;
 use worker_pairing::{HubTransport, HttpRequest, HttpResponse, PairingHooks, TransportError};
@@ -80,6 +80,8 @@ const RUN_CONNECTION_LOST: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4";
 const RUN_IDENTITY_SWITCH: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5";
 const RUN_NEGATIVE: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee6";
 const RUN_PERSIST_FAILED: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee7";
+const RUN_FINALIZE_FAIL: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee8";
+const RUN_ZERO_UNCONFIRMED: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee9";
 const CHALLENGE_1: &str = "00000000-0000-4000-8000-0000000000a1";
 const CHALLENGE_2: &str = "00000000-0000-4000-8000-0000000000a2";
 const CHALLENGE_X: &str = "00000000-0000-4000-8000-0000000000af";
@@ -267,6 +269,34 @@ impl SecretCipher for ToggleFailCipher {
             return Err(StorageError::new(
                 StorageErrorKind::DpapiProtect,
                 "fixture toggle protect failure",
+            ));
+        }
+        DpapiCipher.protect(plaintext, entropy)
+    }
+
+    fn unprotect(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> {
+        DpapiCipher.unprotect(ciphertext, entropy)
+    }
+}
+
+/// 仅按载荷阶段文本触发失败：用于区分「停工意图（stopping）」与「最终停止事实（stopped）」落盘失败。
+struct PhaseFailCipher {
+    fail_token: Arc<Mutex<Option<String>>>,
+}
+
+impl SecretCipher for PhaseFailCipher {
+    fn protect(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, StorageError> {
+        let blocked = self
+            .fail_token
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(|token| String::from_utf8_lossy(plaintext).contains(&token))
+            .unwrap_or(false);
+        if blocked {
+            return Err(StorageError::new(
+                StorageErrorKind::Io,
+                "fixture transient sharing conflict on ledger phase",
             ));
         }
         DpapiCipher.protect(plaintext, entropy)
@@ -655,6 +685,78 @@ fn ledger_write_failure_keeps_previous_state_and_never_reports_stopped() {
     assert_eq!(after_finalize.entries[0].phase, "accepted");
     assert!(after_finalize.entries[0].outcome.is_none());
     assert!(after_finalize.entries[0].stop_zero_at.is_none());
+}
+
+#[test]
+fn ledger_finalize_without_zero_proof_keeps_unknown_and_never_claims_stopped() {
+    let dir = TestDir::new("ledger-zero-missing");
+    let storage = WorkerStorage::new(dir.join("storage"));
+    let partition = storage.partition(HUB_BASE, OWNER_ID);
+    let store = StopLedgerStore::new();
+    let install = uuid_n(0x1021);
+    let conn = uuid_n(0x1022);
+    let worker_home = partition.worker_home();
+    let iso = "2026-12-22T00:00:00Z";
+
+    accept_entry(&store, &partition, &install, &conn, RECEIPT_STORE_ID, SESSION_A, "msg-zero-missing", "1", RUN_ZERO_UNCONFIRMED, iso);
+    ledger_begin_stop(&store, &partition, &install, &conn, "connection_lost", iso).unwrap();
+
+    // 缺原 Job 归零证明：只记 unknown 并保留活动条目，绝不写停止时间、证据摘要或可上报结果。
+    let finalized = ledger_finalize_stop_with_proof(
+        &store,
+        &partition,
+        &worker_home,
+        &install,
+        &conn,
+        &HashSet::new(),
+        false,
+        "2026-12-22T00:00:01Z",
+    )
+    .unwrap();
+    assert_eq!(finalized, 1);
+    let unknown = store
+        .snapshot(&partition)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.run_id == RUN_ZERO_UNCONFIRMED)
+        .expect("entry");
+    assert_eq!(unknown.phase, "stopping");
+    assert_eq!(unknown.outcome.as_deref(), Some("unknown"));
+    assert_eq!(unknown.outcome_basis.as_deref(), Some("insufficient_evidence"));
+    assert_eq!(unknown.last_error.as_deref(), Some("stop_zero_unconfirmed"));
+    assert!(unknown.stop_zero_at.is_none());
+    assert!(unknown.evidence_digest.is_none());
+    assert!(!unknown.needs_evidence());
+    assert_eq!(pending_marker_sessions(&partition), Vec::<String>::new());
+
+    // 后续补获真实归零证明（同一原键）仍可收口为 interrupted，不强制重复执行。
+    let observed: HashSet<String> = [RUN_ZERO_UNCONFIRMED.to_string()].into_iter().collect();
+    let finalized = ledger_finalize_stop_with_proof(
+        &store,
+        &partition,
+        &worker_home,
+        &install,
+        &conn,
+        &observed,
+        true,
+        "2026-12-22T00:00:02Z",
+    )
+    .unwrap();
+    assert_eq!(finalized, 1);
+    let stopped = store
+        .snapshot(&partition)
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.run_id == RUN_ZERO_UNCONFIRMED)
+        .expect("entry");
+    assert_eq!(stopped.phase, "stopped");
+    assert_eq!(stopped.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(stopped.outcome_basis.as_deref(), Some("executed_and_stopped"));
+    assert!(stopped.stop_zero_at.is_some());
+    assert!(stopped.needs_evidence());
+    assert_eq!(stopped.last_error, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -2130,13 +2232,120 @@ fn supervisor_identity_switch_stops_old_job_and_new_owner_sid_reconciles_evidenc
 }
 
 // ---------------------------------------------------------------------------
-// 场景 4：账本/停止事实落盘失败不得冒充已停
+// 场景 4：停工落盘短暂失败后经重连恢复原条目；持续失败时保持未知、不冒充已停
 // ---------------------------------------------------------------------------
+
+#[test]
+fn supervisor_persistent_stop_persist_failure_keeps_entry_unknown_without_evidence() {
+    let hub = Arc::new(ExecHub::new());
+    let fail_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some(
+        "\"phase\":\"accepted\"".to_string(),
+    )));
+    let cipher: Arc<dyn SecretCipher> = Arc::new(PhaseFailCipher {
+        fail_token: Arc::clone(&fail_token),
+    });
+    let harness = ExecHarness::new("persist-fail", Arc::clone(&hub), Some(cipher), true, 1_000);
+    hub.add_identity(TOKEN_OWNER, OWNER_ID, SID, DATA_EPOCH);
+    hub.set_expected_outcome("msg-persist-failed", "interrupted");
+    let (install_id, _key) = harness.preseed(OWNER_ID, DATA_EPOCH, &fixture_43('c', 7), 7);
+    let partition = harness.partition(OWNER_ID);
+
+    harness.sync(OWNER_ID, SID, DATA_EPOCH, TOKEN_OWNER);
+    let conn1 = harness.register_next(0, &install_id, 1);
+    let pid1 = harness.last_pid();
+    handshake(&harness, pid1, &conn1, 1, CHALLENGE_1, 1_500);
+
+    // 1) 执行前登记落盘失败：job.ack 必须为 false，账本零条目（不得以未落盘登记放行执行）。
+    harness.emit(&job_accepted(RUN_PERSIST_FAILED, SESSION_A, "msg-persist-failed", "1", "1"));
+    let rejected_ack = harness.wait_shell(
+        pid1,
+        LEDGER_TIMEOUT,
+        |msg| {
+            msg["type"] == json!("job.ack")
+                && msg["runId"] == json!(RUN_PERSIST_FAILED)
+        },
+        "落盘失败时的登记回执",
+    );
+    assert_eq!(rejected_ack["ok"], json!(false));
+    assert!(partition.load_stop_ledger().unwrap().entries.is_empty());
+
+    // 2) 恢复登记与开始执行；随后令停工意图落盘持续失败（含重连后的恢复尝试）。
+    *fail_token.lock().unwrap() = None;
+    harness.emit(&job_accepted(RUN_PERSIST_FAILED, SESSION_A, "msg-persist-failed", "1", "1"));
+    let ok_ack = harness.wait_shell(
+        pid1,
+        LEDGER_TIMEOUT,
+        |msg| {
+            msg["type"] == json!("job.ack")
+                && msg["runId"] == json!(RUN_PERSIST_FAILED)
+                && msg["ok"] == json!(true)
+        },
+        "恢复后的登记回执",
+    );
+    assert_eq!(ok_ack["ok"], json!(true));
+    harness.emit(&json!({"type": "job.started", "runId": RUN_PERSIST_FAILED}));
+    wait_ledger_entry(
+        &partition,
+        RUN_PERSIST_FAILED,
+        LEDGER_TIMEOUT,
+        |entry| entry.phase == "started" && entry.started_at.is_some(),
+        "恢复后的开始执行证明",
+    );
+
+    *fail_token.lock().unwrap() = Some("\"phase\":\"stopping\"".to_string());
+    harness.emit(&json!({"type": "worker.unregistered"}));
+    assert!(
+        wait_until(LEDGER_TIMEOUT, || !process_alive(pid1)),
+        "即使账本落盘失败也必须先终止旧 Job 进程树"
+    );
+    let entry = ledger_entry(&partition, RUN_PERSIST_FAILED).expect("entry");
+    assert_eq!(entry.phase, "started");
+    assert!(entry.stop_intent_at.is_none());
+    assert!(entry.stop_zero_at.is_none());
+    assert!(entry.outcome.is_none());
+    assert!(entry.outcome_basis.is_none());
+    assert_eq!(entry.confirmation, "unconfirmed");
+    assert!(!entry.needs_evidence());
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            harness.supervisor.pending_stop_recovery_count() == 1
+        }),
+        "停工意图落盘失败应保留待恢复记录"
+    );
+
+    // 3) 落盘故障持续期间重连：仍保持未知，不出现虚假已停或可上报证据。
+    let conn2 = harness.register_next(1, &install_id, 1);
+    let pid2 = harness.last_pid();
+    assert_ne!(conn2, conn1);
+    thread::sleep(Duration::from_millis(400));
+    let still = ledger_entry(&partition, RUN_PERSIST_FAILED).expect("entry");
+    assert_eq!(still.phase, "started");
+    assert!(still.stop_intent_at.is_none());
+    assert!(still.stop_zero_at.is_none());
+    assert!(still.outcome.is_none());
+    assert!(!still.needs_evidence());
+    assert_eq!(harness.supervisor.pending_stop_recovery_count(), 1);
+    assert_eq!(hub.stop_challenge_requests(), 0);
+    assert_eq!(hub.stop_submits(), 0);
+    assert_eq!(hub.verified_signatures(), 0);
+    assert_eq!(pending_marker_sessions(&partition), Vec::<String>::new());
+    assert_eq!(harness.starts().len(), 2);
+    assert_eq!(
+        harness
+            .shell_messages(pid2)
+            .iter()
+            .filter(|msg| msg["type"] == json!("job.ack"))
+            .count(),
+        0,
+        "持久失败期间不得重新派发或重跑旧任务"
+    );
+}
 
 #[test]
 fn supervisor_failed_ledger_persist_blocks_registration_and_never_claims_stopped() {
     let hub = Arc::new(ExecHub::new());
     hub.add_identity(TOKEN_OWNER, OWNER_ID, SID, DATA_EPOCH);
+    hub.set_expected_outcome("msg-persist-failed", "interrupted");
     let dir = TestDir::new("persist-fail");
     let storage_root = dir.join("storage");
     let state_dir = dir.join("worker-state");
@@ -2249,7 +2458,6 @@ fn supervisor_failed_ledger_persist_blocks_registration_and_never_claims_stopped
     harness_view.emit(&json!({"type": "worker.unregistered"}));
     let killed = wait_until(LEDGER_TIMEOUT, || !process_alive(pid1));
     assert!(killed, "即使账本落盘失败也必须先终止旧 Job 进程树");
-    flag.store(false, Ordering::SeqCst);
 
     // 3) 停工落盘失败：Job 已停，但账本绝不出现 stopped/outcome/stop_zero_at（不冒充已停）。
     let entry = ledger_entry(&partition, RUN_PERSIST_FAILED).expect("entry");
@@ -2260,19 +2468,208 @@ fn supervisor_failed_ledger_persist_blocks_registration_and_never_claims_stopped
     assert!(entry.outcome_basis.is_none());
     assert_eq!(entry.confirmation, "unconfirmed");
     assert!(!entry.needs_evidence());
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            supervisor.pending_stop_recovery_count() == 1
+        }),
+        "停工阶段落盘失败应保留待恢复收口记录，供锁释放/重连重放"
+    );
 
-    // 4) 重启上线后：因未形成有效停止事实，不得向中枢补交任何停工证据。
+    // 4) 释放短暂落盘故障并重连：原条目经重新收口恢复为 interrupted 并补证；旧任务绝不重跑。
+    flag.store(false, Ordering::SeqCst);
     let conn2 = harness_view.register_next(1, &install_id, 1);
+    let pid2 = harness_view.last_pid();
     assert_ne!(conn2, conn1);
-    thread::sleep(Duration::from_millis(250));
+    let confirmed = wait_until(LEDGER_TIMEOUT, || {
+        hub.verified_signatures() >= 1
+            && ledger_entry(&partition, RUN_PERSIST_FAILED)
+                .map(|e| e.confirmation == "confirmed")
+                .unwrap_or(false)
+    });
+    assert!(
+        confirmed,
+        "短暂落盘失败释放后重连应恢复原条目并完成补证：verified={} challenges={} submits={} entry={:?}",
+        hub.verified_signatures(),
+        hub.stop_challenge_requests(),
+        hub.stop_submits(),
+        ledger_entry(&partition, RUN_PERSIST_FAILED)
+    );
+    assert_eq!(hub.stop_challenge_requests(), 1);
+    assert_eq!(hub.stop_submits(), 1);
+    assert_eq!(hub.watermark_persisted_at_submit(), Some(true));
+    let entry = ledger_entry(&partition, RUN_PERSIST_FAILED).expect("entry");
+    assert_eq!(entry.phase, "stopped");
+    assert_eq!(entry.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(entry.outcome_basis.as_deref(), Some("executed_and_stopped"));
+    assert_eq!(entry.stop_reason.as_deref(), Some("connection_lost"));
+    assert!(entry.stop_intent_at.is_some());
+    assert!(entry.stop_zero_at.is_some());
+    assert_eq!(entry.confirmation, "confirmed");
+    assert_eq!(entry.stop_watermark, "7");
+    assert_eq!(entry.hub_stop_epoch.as_deref(), Some("7"));
+    assert_eq!(entry.last_error, None);
+    assert_eq!(hub.receipts().len(), 1);
+    assert_eq!(hub.receipts()[0]["outcome"], json!("interrupted"));
+    assert_eq!(hub.receipts()[0]["clientMsgId"], json!("msg-persist-failed"));
+    assert_eq!(harness_view.starts().len(), 2, "只应新起一份重连 Worker，不得重跑旧任务");
+    let pid2_messages = |view: &HarnessView| -> Vec<Value> {
+        view.shell_lines()
+            .into_iter()
+            .filter(|line| line.get("pid").and_then(Value::as_u64) == Some(u64::from(pid2)))
+            .filter_map(|line| line.get("msg").cloned())
+            .collect()
+    };
+    assert!(
+        wait_until(LEDGER_TIMEOUT, || {
+            let messages = pid2_messages(&harness_view);
+            messages.iter().any(|msg| msg["type"] == json!("stop.pending"))
+                && messages.iter().any(|msg| msg["type"] == json!("stop.confirmed"))
+        }),
+        "重连 Worker 应收到待补证清单与停工确认：{:?}",
+        pid2_messages(&harness_view)
+    );
+    let pid2_messages = pid2_messages(&harness_view);
+    assert_eq!(
+        pid2_messages.iter().filter(|msg| msg["type"] == json!("job.ack")).count(),
+        0,
+        "恢复补证不得重新派发/执行旧任务"
+    );
+    wait_pending_marker_cleared(&partition, "释放落盘故障重连补证后");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            supervisor.pending_stop_recovery_count() == 0
+        }),
+        "恢复收口成功后应清空待恢复记录"
+    );
+    supervisor.shutdown();
+}
+
+#[test]
+fn supervisor_stop_finalize_failure_keeps_unknown_until_reconnect_after_release() {
+    let hub = Arc::new(ExecHub::new());
+    let fail_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cipher: Arc<dyn SecretCipher> = Arc::new(PhaseFailCipher {
+        fail_token: Arc::clone(&fail_token),
+    });
+    let harness = ExecHarness::new("finalize-fail", Arc::clone(&hub), Some(cipher), true, 1_000);
+    hub.add_identity(TOKEN_OWNER, OWNER_ID, SID, DATA_EPOCH);
+    hub.set_expected_outcome("msg-finalize-fail", "interrupted");
+    let (install_id, _key) = harness.preseed(OWNER_ID, DATA_EPOCH, &fixture_43('c', 8), 7);
+    let partition = harness.partition(OWNER_ID);
+
+    harness.sync(OWNER_ID, SID, DATA_EPOCH, TOKEN_OWNER);
+    let conn1 = harness.register_next(0, &install_id, 1);
+    let pid1 = harness.last_pid();
+    let child1 = harness.child_of(pid1);
+    handshake(&harness, pid1, &conn1, 1, CHALLENGE_1, 1_500);
+    harness.emit(&job_accepted(RUN_FINALIZE_FAIL, SESSION_A, "msg-finalize-fail", "1", "1"));
+    harness.wait_shell(
+        pid1,
+        LEDGER_TIMEOUT,
+        |msg| {
+            msg["type"] == json!("job.ack")
+                && msg["runId"] == json!(RUN_FINALIZE_FAIL)
+                && msg["ok"] == json!(true)
+        },
+        "登记回执",
+    );
+    harness.emit(&json!({"type": "job.started", "runId": RUN_FINALIZE_FAIL}));
+    wait_ledger_entry(
+        &partition,
+        RUN_FINALIZE_FAIL,
+        LEDGER_TIMEOUT,
+        |entry| entry.phase == "started" && entry.started_at.is_some(),
+        "开始执行证明",
+    );
+
+    // 仅最终停止事实（phase=stopped）落盘失败：停工意图（phase=stopping）仍成功持久。
+    *fail_token.lock().unwrap() = Some("\"phase\":\"stopped\"".to_string());
+    harness.emit(&json!({"type": "worker.unregistered"}));
+    assert!(
+        wait_until(LEDGER_TIMEOUT, || !process_alive(pid1) && !process_alive(child1)),
+        "停工必须终止整棵 Job 进程树"
+    );
+    let stopping = wait_ledger_entry(
+        &partition,
+        RUN_FINALIZE_FAIL,
+        LEDGER_TIMEOUT,
+        |entry| entry.phase == "stopping" && entry.stop_intent_at.is_some(),
+        "停工意图已落盘",
+    );
+    assert!(stopping.stop_zero_at.is_none(), "停止事实未落盘前不得写归零时间");
+    assert!(stopping.outcome.is_none(), "停止事实未落盘前不得写结果");
+    assert!(!stopping.needs_evidence());
+
+    // 故障持续期间重连：仍保持未知，不产生虚假已停或可上报证据。
+    let conn2 = harness.register_next(1, &install_id, 1);
+    let pid2 = harness.last_pid();
+    assert_ne!(conn2, conn1);
+    thread::sleep(Duration::from_millis(400));
+    let still = ledger_entry(&partition, RUN_FINALIZE_FAIL).expect("entry");
+    assert_eq!(still.phase, "stopping");
+    assert!(still.stop_zero_at.is_none());
+    assert!(still.outcome.is_none());
+    assert!(!still.needs_evidence());
     assert_eq!(hub.stop_challenge_requests(), 0);
     assert_eq!(hub.stop_submits(), 0);
     assert_eq!(hub.verified_signatures(), 0);
     assert_eq!(pending_marker_sessions(&partition), Vec::<String>::new());
-    assert!(ledger_entry(&partition, RUN_PERSIST_FAILED)
-        .map(|e| e.phase == "started" && e.outcome.is_none())
-        .unwrap_or(false));
-    supervisor.shutdown();
+    assert_eq!(
+        harness.supervisor.pending_stop_recovery_count(),
+        1,
+        "最终停止事实持续落盘失败时应保留待恢复记录且不丢失原条目"
+    );
+
+    // 释放故障后再次重连：原条目可核验收口为 interrupted 并补证，绝不重跑旧任务。
+    *fail_token.lock().unwrap() = None;
+    harness.emit(&json!({"type": "worker.unregistered"}));
+    assert!(wait_until(LEDGER_TIMEOUT, || !process_alive(pid2)), "第二次重连前旧 Worker 应停止");
+    let conn3 = harness.register_next(2, &install_id, 1);
+    let pid3 = harness.last_pid();
+    assert_ne!(conn3, conn2);
+    let confirmed = wait_until(LEDGER_TIMEOUT, || {
+        hub.verified_signatures() >= 1
+            && ledger_entry(&partition, RUN_FINALIZE_FAIL)
+                .map(|entry| entry.confirmation == "confirmed")
+                .unwrap_or(false)
+    });
+    assert!(
+        confirmed,
+        "释放最终停止事实落盘故障后重连应恢复原条目并补证：verified={} challenges={} entry={:?}",
+        hub.verified_signatures(),
+        hub.stop_challenge_requests(),
+        ledger_entry(&partition, RUN_FINALIZE_FAIL)
+    );
+    let entry = ledger_entry(&partition, RUN_FINALIZE_FAIL).unwrap();
+    assert_eq!(entry.phase, "stopped");
+    assert_eq!(entry.outcome.as_deref(), Some("interrupted"));
+    assert_eq!(entry.outcome_basis.as_deref(), Some("executed_and_stopped"));
+    assert!(entry.stop_zero_at.is_some());
+    assert_eq!(entry.confirmation, "confirmed");
+    assert_eq!(entry.stop_watermark, "7");
+    assert_eq!(entry.hub_stop_epoch.as_deref(), Some("7"));
+    assert_eq!(entry.last_error, None);
+    assert_eq!(hub.stop_challenge_requests(), 1);
+    assert_eq!(hub.stop_submits(), 1);
+    assert_eq!(hub.receipts().len(), 1);
+    assert_eq!(hub.receipts()[0]["outcome"], json!("interrupted"));
+    assert_eq!(harness.starts().len(), 3, "只应新起重连 Worker，不得重复执行旧任务");
+    assert_eq!(
+        harness
+            .shell_messages(pid3)
+            .iter()
+            .filter(|msg| msg["type"] == json!("job.ack") && msg["runId"] == json!(RUN_FINALIZE_FAIL))
+            .count(),
+        0,
+        "恢复补证不得重新派发/执行旧任务"
+    );
+    wait_pending_marker_cleared(&partition, "释放最终落盘故障重连补证后");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            harness.supervisor.pending_stop_recovery_count() == 0
+        }),
+        "最终停止事实恢复收口成功后应清空待恢复记录"
+    );
 }
 
 /// 与 ExecHarness 相同的管道操作视图（用于自定义密码器/状态收集器的场景）。

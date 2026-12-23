@@ -113,6 +113,10 @@ import {
   type NBotApiClient,
   type QueueRequestIdentity,
 } from './lib/api';
+import {
+  isTauriDesktop,
+  resolveLocalDirectoryTarget,
+} from './lib/desktopBridge';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import {
   attentionGenerationKey as buildAttentionGenerationKey,
@@ -355,6 +359,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
     isOwnerRole && desktopWorker.supported && desktopWorker.localOnline
       ? desktopWorker.status?.installId ?? null
       : null;
+  // S11 回修：提交瞬间通过最新桌面视图再次核验本机身份，绝不使用旧闭包或退回无选择器请求。
+  const desktopWorkerRef = useRef(desktopWorker);
+  desktopWorkerRef.current = desktopWorker;
+  const resolveCurrentDirectoryTarget = useCallback(
+    () => resolveLocalDirectoryTarget(desktopWorkerRef.current, isTauriDesktop()),
+    []
+  );
+  const localDirectoryTarget = resolveLocalDirectoryTarget(
+    desktopWorker,
+    isTauriDesktop()
+  );
   const prevUserIdRef = useRef<string | null>(userId);
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
@@ -1581,6 +1596,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       }
       const projects = codeStatus?.projects ?? [];
       if (projects.length === 0) {
+        const directoryTarget = resolveCurrentDirectoryTarget();
+        if (directoryTarget.kind === 'blocked') {
+          showToast('本机待确认或离线', directoryTarget.message);
+          return;
+        }
         setAddWorkspaceOpen(true);
         showToast('请先添加工作区', '授权一个本地项目目录后即可新建 Code 会话');
         return;
@@ -1597,7 +1617,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftOpen(true);
       navigate('/code');
     },
-    [codeStatus, isOwnerRole, navigate, showToast, leaveAttentionVisit]
+    [
+      codeStatus,
+      isOwnerRole,
+      navigate,
+      showToast,
+      leaveAttentionVisit,
+      resolveCurrentDirectoryTarget,
+    ]
   );
 
   const handleSelectCodeSession = useCallback(
@@ -1773,19 +1800,32 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   /** S2：添加工作区同样依赖主力电脑在线，离线时统一拦截并说明原因 */
   const handleOpenAddWorkspace = useCallback(() => {
+    // S11 回修：桌面本机目录入口在未确认/离线/身份不明时禁止打开，并明确提示本机待确认/离线。
+    const directoryTarget = resolveCurrentDirectoryTarget();
+    if (directoryTarget.kind === 'blocked') {
+      showToast('本机待确认或离线', directoryTarget.message);
+      return;
+    }
     if (!codeStatus?.online) {
       showToast('主力电脑离线', '连接后才能添加工作区或新建会话');
       return;
     }
     setAddWorkspaceOpen(true);
-  }, [codeStatus, showToast]);
+  }, [codeStatus, resolveCurrentDirectoryTarget, showToast]);
 
   const handleAddWorkspace = useCallback(
     async (body: AuthorizedProjectCreateReq) => {
-      // S11：桌面主窗口授权本地目录时显式指向当前已确认本机；无本机目标（Web/手机）保持原请求。
+      // S11 回修：实际提交瞬间再次核验当前本机身份；未确认/离线时抛错中止，绝不退回无选择器请求。
+      // 纯 Web/手机远程入口为 remote，保持原请求不变。
+      const directoryTarget = resolveCurrentDirectoryTarget();
+      if (directoryTarget.kind === 'blocked') {
+        throw new Error(directoryTarget.message);
+      }
       const created = await api.createAuthorizedProject({
         ...body,
-        ...(localWorkerInstallId ? { installId: localWorkerInstallId } : {}),
+        ...(directoryTarget.kind === 'ready'
+          ? { installId: directoryTarget.installId }
+          : {}),
       });
       setAddWorkspaceOpen(false);
       await refreshCodeWorkspace();
@@ -1798,7 +1838,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
       navigate('/code');
       showToast('已添加工作区', `${created.name} · ${created.absPath}`);
     },
-    [api, localWorkerInstallId, navigate, refreshCodeWorkspace, showToast, leaveAttentionVisit]
+    [
+      api,
+      resolveCurrentDirectoryTarget,
+      navigate,
+      refreshCodeWorkspace,
+      showToast,
+      leaveAttentionVisit,
+    ]
   );
 
   const clearProjectDeleteFollowup = useCallback((projectId: string) => {
@@ -6367,6 +6414,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           open={addWorkspaceOpen}
           onClose={() => setAddWorkspaceOpen(false)}
           onSubmit={handleAddWorkspace}
+          localDirectoryTarget={localDirectoryTarget}
         />
       )}
       <ToastHost toast={toast} onDismiss={dismissToast} />
