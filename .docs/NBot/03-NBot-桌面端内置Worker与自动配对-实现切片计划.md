@@ -86,13 +86,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M2 / S6–S12` 开发与自测完成（含 S12 DR-06 捕获并修复 `workerHub.ts` 冻结漏发 `code.attention.changed`）；待 M2 独立双轴 standard 审查 |
-| 当前验收状态 | `进行中`（M1 已收口，M2 待双轴独立审查；`codeAttentionVisits` S20 既存 PG16 `readMs < 2500` 耗时抖动与双真实 Windows/签名外部前提一并送审透明评估） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100`；M2 待双轴预检锁定 |
-| 当前关联审查报告状态 | M1 双轴第 1 轮已收口（`../desktop-bundled-worker-review/审查/模块审查/M1.md`）；M2 双轴待派发；阶段 2 第 5 轮设计审查已通过 |
-| 本轮改动摘要与人工前置 | M2 代码区间 `c1bdb4f1..fb2f7e94`（55 文件），候选 NSIS `1a9d7a7e…`（`NotSigned`）；真实双 Windows PC/受信签名留 M3/S15/V5 |
+| 最近停机模块与切片 | `M2 / S6–S12` 第 1 轮回修完成（后端 `60ed1308` + Rust/Web `73a818ed`），待 M2 第 2 轮独立双轴定向复审 |
+| 当前验收状态 | `进行中`（M1 已收口；M2 第 1 轮 5 项代码缺陷已全部红→绿修复并备齐提测清单，待第 2 轮复审） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 指纹 `fc0685ea…`；M2 第 1 轮指纹 `9ab932a5…`，第 2 轮待复审锁定 |
+| 当前关联审查报告状态 | M1 双轴第 1 轮已收口（`M1.md`）；M2 第 1 轮分稿 `M2-axis1.md`、`M2-axis2.md`（均不通过），待第 2 轮复审 |
+| 本轮改动摘要与人工前置 | M2 代码区间 `c1bdb4f1..73a818ed`（含 R1 后端 8 文件与 Rust/Web 11 文件）；候选 NSIS `1a9d7a7e…`（`NotSigned`，待 M3/S15 重编与双实机/签名 V5） |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | M2 双轴 `standard` 独立审查（轴 1、轴 2 两个干净会话并行），通过后推进 `M3 / S13` |
+| 下一轮续跑入口 | M2 第 2 轮双轴定向复审（核销 `M2-ENG-01/03/04`、`M2-SPEC-01/ENG-02`、`M2-SPEC-02`、`M2-SPEC-03/ENG-06` 与 S20 基线对照），通过后进 `M3 / S13` |
 | 更新日期 | 2026-12-23 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
@@ -101,6 +101,14 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | --- | --- | --- | --- | --- | --- |
 | E-M1-01 | `ENG-01` | M1 §2.3 逐仓基线与审查索引 | 主管补证登记（计 0 次实质回修） | 已登记 M1 起点 `697eec828bcada5a8ee836d8da18325d844377ca`、HEAD `f0305992dfb49a6f77b2b3a030f58d23a4ce8bab`、52 路径、`dirty={}`、指纹 `fc0685ea…` 与 `M1.md` / `最新提测.md` 索引 | `../desktop-bundled-worker-review/审查/模块审查/M1.md` |
 | E-M1-02 | `ENG-02` | M1/S5 发行签名与干净 Windows VM 实机安装链（V4/V5） | 按 `auto-review-v2` 风险策略 §1.2 登记外部前提延期（原轴 2 待核实结论保留，不宣称 release_ready） | **范围**：NSIS `-setup.exe` 与 `nbot-desktop.exe` 代码签名、Defender/SmartScreen、双真实 Windows 实机首装/登录配对/篡改修复/升级卸载。**依据**：开发机无受信代码签名证书与干净双实机 VM，已通过清单/SHA-256/清 PATH 自包含/8 条篡改负例与 Rust 44/44（S5 证据）。**责任人**：主人提供签名证书与实机环境，主管统筹 `NBot实施工程师`。**修复/验证时机**：`M3 / S14–S15`（V5）。**验证办法**：按 `03` V4/V5 实跑签名校验与双实机黄金样例 G1–G3；未完成前严禁标 `release_ready=true`。 | `../desktop-bundled-worker-review/evidence/M1/S5/README.md`、`M1-axis2.md` |
+| E-M2-01 | `M2-ENG-01` | `workerHub.ts:2206` 桌面退出/许可失效冻结匹配 | 第 1 轮实质回修（`60ed1308`） | 拆分提交者失权与目标桌面失权；红→绿证实网页提交给 A 的任务在 A 退出/许可到期后正确冻结并可补证，B 连续工作不受影响 | `../desktop-bundled-worker-review/evidence/M2/R1-be/README.md` |
+| E-M2-02 | `M2-SPEC-01` / `M2-ENG-02` | `workerHub.ts` 设备票桌面连接许可门 | 第 1 轮实质回修（`60ed1308`） | 强制所有设备票桌面连接持有本代已确认 `executionPermit` 才开放 `canDispatch`/派发/可执行 RPC；旧无许可仅允许连接/查询，CLI 正对照保持；PG16 7 文件 81/81 全过 | `../desktop-bundled-worker-review/evidence/M2/R1-be/README.md` |
+| E-M2-03 | `M2-ENG-03` | `workerHub.ts` 同节点部分冻结提交后广播 | 第 1 轮实质回修（`60ed1308`） | 逐笔保全已提交快照并在退出/`finally` 发布；PG16 触发器红→绿证实第 2 会话回滚时第 1 会话 4 条广播仍发出，失效端仅收退出帧 | `../desktop-bundled-worker-review/evidence/M2/R1-be/README.md` |
+| E-M2-04 | `M2-ENG-04` | `worker_supervisor.rs` / `worker_execution.rs` 停工落盘失败恢复 | 第 1 轮实质回修（`73a818ed`） | 新增 `ledger_finalize_stop_with_proof` 与 `PendingStopRecovery`，有界重试/重连重放，缺归零证据置 `unknown` 不伪造已停；Rust `cargo test --locked` 69/69 | `../desktop-bundled-worker-review/evidence/M2/R1-fe/README.md` |
+| E-M2-05 | `M2-SPEC-02` | `App.tsx` / `AddWorkspaceDialog.tsx` / `desktopBridge.ts` 本机目录防回落 | 第 1 轮实质回修（`73a818ed`） | 桌面缺确定本机 `installId` 时主窗口与浮层均失败关闭并二次核验，零项目请求/零目录选择器；定向 56/56、Web 全量 75/782 全过 | `../desktop-bundled-worker-review/evidence/M2/R1-fe/README.md` |
+| E-M2-06 | `M2-SPEC-04` / `M2-ENG-05` | `codeAttentionVisits.integration.test.ts:2228` S20 PG16 耗时 | 同环境对照证据（计 0 次代码回修，待第 2 轮复核） | 同机同 PG16.13 基线 `c1bdb4f1` 正式 run2 达 `3493ms`（FAIL）、诊断 `3424ms`（FAIL）；候选 `60ed1308` 正式 run3/4 为 `1190ms`/`644ms`（PASS）；`attention` 源码/测试零 diff，未放宽阈值 | `../desktop-bundled-worker-review/evidence/M2/R1-be/s20/` |
+| E-M2-07 | `M2-SPEC-03` / `M2-ENG-06` | 仓外 `审查/最新提测.md` M2 逐路径对账 | 主管补证（计 0 次实质回修） | 即将按最新 `preflight.py` 全路径清单刷新并验证 `delivery_matched=true` | `../desktop-bundled-worker-review/审查/最新提测.md` |
+| E-M2-08 | `M2-SPEC-05` / `M2-ENG-07` | M2 候选双真实 Windows 实机 G1–G3 与签名 | 沿用 `E-M1-02` 外部前提（保留原待核实，留 M3/S15/V5） | 本机无受信发布签名证书与两台物理 Windows PC；自动化矩阵、候选 `1a9d7a7e…` 自包含验证已存证，未标 `release_ready=true` | `../desktop-bundled-worker-review/evidence/M2/S12/README.md` |
 
 ### 2.3 模块基线与审查索引
 
@@ -109,7 +117,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | 模块 | 仓库 | 起始提交 | 起始工作区 | 开始时间 | 结束时间 | 审查索引与轮次 | 结论与指纹 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | 干净 | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
-| M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T02:44-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（待第 1 轮审查，代码终点 `fb2f7e94`） | 待 M2 双轴 `standard` 独立审查回填 |
+| M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T05:59-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（第 1 轮均不通过；第 2 轮待复审，代码终点 `73a818ed`） | 第 1 轮指纹 `9ab932a5…`；R1 回修 `60ed1308`+`73a818ed` 后待第 2 轮复审 |
 
 ### 2.4 质量和耗时记录
 
