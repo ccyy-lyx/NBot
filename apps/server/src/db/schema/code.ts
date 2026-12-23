@@ -857,3 +857,73 @@ export const workerDeviceLoginGenerations = pgTable('worker_device_login_generat
   uniqueIndex('uq_worker_device_login_generations_active').on(table.installId)
     .where(sql`${table.retiredAt} IS NULL`),
 ]);
+
+
+/** 停工证据一次性挑战（0058/S9）：绑定 active 安装、当前桌面 sid、原公钥指纹与目标输入/停止版本。 */
+export const workerDeviceStopEvidenceChallenges = pgTable('worker_device_stop_evidence_challenges', {
+  challengeId: uuid('challenge_id').primaryKey(),
+  installId: uuid('install_id')
+    .notNull()
+    .references(() => workerDeviceBindings.installId, { onDelete: 'cascade' }),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sid: uuid('sid').notNull(),
+  dataEpoch: uuid('data_epoch').notNull(),
+  receiptStoreId: uuid('receipt_store_id').notNull(),
+  sessionId: uuid('session_id').notNull().references(() => codeSessions.id, { onDelete: 'cascade' }),
+  clientMsgId: varchar('client_msg_id', { length: 64 }).notNull(),
+  dispatchSeq: bigint('dispatch_seq', { mode: 'number' }).notNull(),
+  runId: varchar('run_id', { length: 128 }).notNull(),
+  stopEpoch: bigint('stop_epoch', { mode: 'number' }).notNull(),
+  expectedRevision: integer('expected_revision').notNull(),
+  nonce: bytea('nonce').notNull(),
+  publicKeyFingerprint: bytea('public_key_fingerprint').notNull(),
+  context: jsonb('context').notNull(),
+  signingBytes: bytea('signing_bytes').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  invalidatedAt: timestamp('invalidated_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  index('idx_worker_device_stop_evidence_challenges_install').on(
+    table.installId,
+    table.sessionId,
+    table.clientMsgId,
+    table.createdAt
+  ),
+]);
+
+/** 原安装签名的停工回执（0058/S9）：按 (session_id, client_msg_id, dispatch_seq) 唯一封口，只保留摘要。 */
+export const workerDeviceStopEvidenceReceipts = pgTable('worker_device_stop_evidence_receipts', {
+  receiptId: uuid('receipt_id').primaryKey(),
+  challengeId: uuid('challenge_id')
+    .notNull()
+    .unique()
+    .references(() => workerDeviceStopEvidenceChallenges.challengeId, { onDelete: 'restrict' }),
+  installId: uuid('install_id')
+    .notNull()
+    .references(() => workerDeviceBindings.installId, { onDelete: 'cascade' }),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sessionId: uuid('session_id').notNull().references(() => codeSessions.id, { onDelete: 'cascade' }),
+  clientMsgId: varchar('client_msg_id', { length: 64 }).notNull(),
+  dispatchSeq: bigint('dispatch_seq', { mode: 'number' }).notNull(),
+  runId: varchar('run_id', { length: 128 }).notNull(),
+  receiptStoreId: uuid('receipt_store_id').notNull(),
+  stopEpoch: bigint('stop_epoch', { mode: 'number' }).notNull(),
+  stopWatermark: bigint('stop_watermark', { mode: 'number' }).notNull(),
+  outcome: text('outcome').notNull(),
+  evidenceDigest: bytea('evidence_digest').notNull(),
+  submittedSid: uuid('submitted_sid').notNull(),
+  expectedRevision: integer('expected_revision').notNull(),
+  appliedAt: timestamp('applied_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  unique('worker_device_stop_evidence_receipts_input_key').on(
+    table.sessionId,
+    table.clientMsgId,
+    table.dispatchSeq
+  ),
+  index('idx_worker_device_stop_evidence_receipts_install').on(
+    table.installId,
+    table.sessionId,
+    table.clientMsgId
+  ),
+]);

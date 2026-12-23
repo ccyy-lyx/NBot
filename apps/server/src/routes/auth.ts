@@ -43,11 +43,17 @@ interface InviteRow {
   revoked_at: Date | string | null;
 }
 
+export interface AuthRouteOptions {
+  /** S9：退登事务提交后立即清理该会话对应的设备连接与旧登录代活动会话。 */
+  onSessionRevoked?: (input: { userId: string; sid: string; reason: string }) => Promise<void> | void;
+}
+
 export function registerAuthRoutes(
   app: FastifyInstance,
   dbContext: DbContext,
   guards: AuthGuards,
-  signingSecret: string
+  signingSecret: string,
+  options?: AuthRouteOptions
 ): void {
   // 公开接口：检查系统是否已完成主人首启初始化
   app.get('/api/v1/auth/status', async () => {
@@ -473,10 +479,28 @@ export function registerAuthRoutes(
     const body = RefreshTokenReqSchema.safeParse(request.body);
     if (body.success) {
       const hash = sha256Hex(body.data.refreshToken);
-      await dbContext.query(
-        `UPDATE user_sessions SET revoked_at = NOW() WHERE refresh_hash = $1 AND revoked_at IS NULL`,
+      const revokedRows = await dbContext.query<{ id: string; user_id: string }>(
+        `UPDATE user_sessions SET revoked_at = NOW()
+          WHERE refresh_hash = $1 AND revoked_at IS NULL
+          RETURNING id::text AS id, user_id::text AS user_id`,
         [hash]
       );
+      const revoked = revokedRows[0];
+      if (revoked && options?.onSessionRevoked) {
+        try {
+          await options.onSessionRevoked({
+            userId: revoked.user_id,
+            sid: revoked.id,
+            reason: 'logout',
+          });
+        } catch (error) {
+          // 会话已吊销；设备清理失败在下次鉴权或重连复验时收敛，并记录脱敏原因。
+          app.log.warn(
+            { err: error instanceof Error ? error.message : String(error) },
+            '退出登录后设备授权清理失败'
+          );
+        }
+      }
     }
     return createSuccess({ loggedOut: true });
   });

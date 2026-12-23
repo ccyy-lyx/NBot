@@ -29,6 +29,12 @@ import {
   sanitizeWorkerDeviceHostname,
   WORKER_DEVICE_ERROR_CODES,
   WORKER_DEVICE_TICKET_HEADER,
+  WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL,
+  WORKER_EXECUTION_PERMIT_TTL_MS,
+  WORKER_EXECUTION_PERMIT_RENEW_MS,
+  WORKER_PERMIT_FRAMES,
+  WorkerPermitRequestSchema,
+  WorkerPermitConfirmSchema,
   type ChatReadTarget,
   type CodeAgentCapabilitiesDto,
   type CodeAgentActivityDto,
@@ -87,6 +93,7 @@ import {
   readOwnershipRow,
   recordLoginGenerationForHelloTx,
   validateOwnedDispatchTx,
+  verifyDeviceExecutionPermitEligibility,
 } from '../services/workerDeviceDispatch.js';
 import type { ClientHub } from './clientHub.js';
 
@@ -113,6 +120,47 @@ const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
   '因开发电脑离线已中断，请检查本地改动后决定是否重试';
 /** 设备连接在当前进程内的派发/登录上下文（仅登记后有效，不影响 CLI 单槽在线语义） */
+interface DevicePermitPending {
+  challengeId: string;
+  sequence: number;
+  issuedAtMs: number;
+  deadlineMs: number;
+  granted: boolean;
+}
+
+interface DevicePermitConfirmed {
+  challengeId: string;
+  sequence: number;
+  confirmedAtMs: number;
+  validUntilMs: number;
+}
+
+interface DevicePermitState {
+  pending: DevicePermitPending | null;
+  confirmed: DevicePermitConfirmed | null;
+  /** 上次挑战发出时刻（单调毫秒） */
+  lastChallengeAtMs: number;
+  /** 下一次续期挑战的最早时刻；未确认时为空 */
+  nextRenewAtMs: number | null;
+  firstConfirmed: boolean;
+  renewalScheduled: boolean;
+  cleanupScheduled: boolean;
+  timers: Set<ReturnType<typeof setTimeout>>;
+}
+
+function createDevicePermitState(): DevicePermitState {
+  return {
+    pending: null,
+    confirmed: null,
+    lastChallengeAtMs: 0,
+    nextRenewAtMs: null,
+    firstConfirmed: false,
+    renewalScheduled: false,
+    cleanupScheduled: false,
+    timers: new Set(),
+  };
+}
+
 interface DeviceSocketMeta {
   installId: string;
   nodeId: string;
@@ -127,6 +175,16 @@ interface DeviceSocketMeta {
   /** S7：本连接代际的授权目录与代际号；撤权/增量授权/清理只认可同一连接代。 */
   authorizationGeneration: number;
   authorizedDirs: string[];
+  /** S9：签发票时的数据代、权限代与执行许可状态 */
+  dataEpoch: string;
+  permissionGeneration: string;
+  socket: WebSocket;
+  permitCapable: boolean;
+  reconciled: boolean;
+  revoking: boolean;
+  permitDead: boolean;
+  permitSequence: number | null;
+  permit: DevicePermitState;
 }
 
 /** S7：按节点解析出的完整连接上下文（CLI 或桌面设备），含授权代际与就绪标志。 */
@@ -795,6 +853,8 @@ export class WorkerHub {
   /** S6：按节点索引的已登记设备安装与连接上下文 */
   private readonly deviceInstallByNode = new Map<string, string>();
   private readonly deviceSocketMeta = new WeakMap<WebSocket, DeviceSocketMeta>();
+  /** S9：每安装单调递增的执行许可序号（跨连接代不重置，旧序号回包不会命中新挑战） */
+  private readonly devicePermitSequenceByInstall = new Map<string, number>();
   /** S7：设备节点尚未确认的目录增量授权，按节点保留待重连/周期补偿。 */
   private readonly pendingDeviceDirectoryGrants = new Map<string, Set<string>>();
   private readonly flushingDeviceDirectoryGrants = new Set<string>();
@@ -1418,6 +1478,16 @@ export class WorkerHub {
           this.rejectOutdatedWorker(socket, payload.authorizationSync);
           return;
         }
+        // S9：执行许可协议能力声明（可选字段，缺省表示旧设备连接，保持既有派发兼容）。
+        const declaredPermit = payload.executionPermit ?? payload.permitProtocol;
+        if (declaredPermit !== undefined && declaredPermit !== WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL) {
+          reject(
+            WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_PERMIT_UNSUPPORTED,
+            '桌面端执行许可协议版本不受支持，请升级后重连'
+          );
+          return;
+        }
+        const permitCapable = declaredPermit === WORKER_DEVICE_EXECUTION_PERMIT_PROTOCOL;
         if (typeof payload.token === 'string' && payload.token.trim()) {
           reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED, '桌面连接不得混用旧 Worker 令牌');
           return;
@@ -1507,6 +1577,15 @@ export class WorkerHub {
                 ready: false,
                 authorizationGeneration: 0,
                 authorizedDirs: [...nodeResult.authorizedDirs],
+                dataEpoch: ticketRecord.dataEpoch,
+                permissionGeneration: ticketRecord.permissionGeneration,
+                socket: deviceSocket,
+                permitCapable,
+                reconciled: !permitCapable,
+                revoking: false,
+                permitDead: false,
+                permitSequence: null,
+                permit: createDevicePermitState(),
               };
               this.deviceSocketMeta.set(deviceSocket, socketMeta);
               try {
@@ -1548,32 +1627,37 @@ export class WorkerHub {
                 }
               }
               phase = 'registered';
-              // S7：新连接登记后对该节点重放待确认目录授权、撤权与停止（无待办时零 RPC 帧）。
-              void this.retryProjectRevocations().catch((error: unknown) => {
-                this.logger.warn(
-                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                  '设备 Worker 登记后待办重放失败'
-                );
-              });
-              void this.retryNodeDispatchStops([nodeResult.nodeId]).catch((error: unknown) => {
-                this.logger.warn(
-                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                  '设备 Worker 登记后停止重放失败'
-                );
-              });
-              void Promise.resolve(this.hooks.onWorkerNodeOnline?.(nodeResult.nodeId)).catch((error: unknown) => {
-                this.logger.warn(
-                  { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                  '设备 Worker 上线恢复对账失败'
-                );
-              });
-              // 等价于 CLI 上线后的派发就绪通知：设备登记确认后扫描空闲队列（按节点解析连接）。
-              void Promise.resolve(this.hooks.onWorkerDispatchReady?.()).catch((error: unknown) => {
-                this.logger.warn(
-                  { installId: ticketRecord.installId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
-                  '设备 Worker 上线后队列补派失败'
-                );
-              });
+              if (socketMeta.permitCapable) {
+                // S9：先完成撤权/停止/目录对账再发出首份执行许可挑战；派发与可执行 RPC 在确认前保持关闭。
+                this.trackWork(this.reconcileAndStartDevicePermit(socketMeta));
+              } else {
+                // S7：旧设备连接登记后对该节点重放待确认目录授权、撤权与停止（无待办时零 RPC 帧）。
+                void this.retryProjectRevocations().catch((error: unknown) => {
+                  this.logger.warn(
+                    { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                    '设备 Worker 登记后待办重放失败'
+                  );
+                });
+                void this.retryNodeDispatchStops([nodeResult.nodeId]).catch((error: unknown) => {
+                  this.logger.warn(
+                    { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                    '设备 Worker 登记后停止重放失败'
+                  );
+                });
+                void Promise.resolve(this.hooks.onWorkerNodeOnline?.(nodeResult.nodeId)).catch((error: unknown) => {
+                  this.logger.warn(
+                    { nodeId: nodeResult.nodeId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                    '设备 Worker 上线恢复对账失败'
+                  );
+                });
+                // 等价于 CLI 上线后的派发就绪通知：旧设备连接登记确认后扫描空闲队列（按节点解析连接）。
+                void Promise.resolve(this.hooks.onWorkerDispatchReady?.()).catch((error: unknown) => {
+                  this.logger.warn(
+                    { installId: ticketRecord.installId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+                    '设备 Worker 上线后队列补派失败'
+                  );
+                });
+              }
             } catch (error) {
               reservation.release();
               if (error instanceof WorkerDeviceHelloRejection) {
@@ -1603,6 +1687,20 @@ export class WorkerHub {
         socket as unknown as WorkerDeviceSocket
       );
       if (!current) return;
+      // S9：执行许可协议帧（挑战回执请求/确认）不走业务节点门队列，由独立处理函数逐项复验连接代与许可状态。
+      if (
+        (msg.type === WORKER_PERMIT_FRAMES.request || msg.type === WORKER_PERMIT_FRAMES.confirm) &&
+        msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload)
+      ) {
+        const permitMeta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
+        if (!permitMeta?.permitCapable || !permitMeta.ready) return;
+        this.trackWork(
+          msg.type === WORKER_PERMIT_FRAMES.request
+            ? this.handleDevicePermitRequest(socket as unknown as WebSocket, permitMeta, current, msg.payload)
+            : this.handleDevicePermitConfirm(socket as unknown as WebSocket, permitMeta, current, msg.payload)
+        );
+        return;
+      }
       // S7：设备 RPC 回包只接受所属连接、同一连接代与同一授权代的待决请求；旧连接回包直接丢弃。
       if (msg.type === 'rpc.response' && typeof msg.reqId === 'string') {
         const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
@@ -1662,6 +1760,11 @@ export class WorkerHub {
           socket as unknown as WorkerDeviceSocket
         );
         if (!touched) return;
+        const hbMeta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
+        if (hbMeta?.permitCapable) {
+          this.evaluateDevicePermit(hbMeta);
+          if (hbMeta.permitDead) return;
+        }
         this.trackWork(this.handleDeviceWorkerHeartbeat(touched, devicePayload));
         return;
       }
@@ -1669,6 +1772,11 @@ export class WorkerHub {
       const inboundType = msg.type;
       const meta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
       if (!meta?.ready || meta.installId !== current.installId || meta.connectionId !== current.connectionId) return;
+      if (meta.revoking || meta.permitDead) return;
+      if (meta.permitCapable) {
+        this.evaluateDevicePermit(meta);
+        if (meta.permitDead || meta.revoking) return;
+      }
       const live = this.deviceConnections.getLiveConnection(current.installId);
       if (!live || live !== current) return;
       this.trackWork(
@@ -1690,6 +1798,8 @@ export class WorkerHub {
       clearTimeout(authTimer);
       if (phase === 'rejected') return;
       // 只有该 socket 仍是当前连接时才移除，迟到旧 close 不影响新连接或邻机。
+      const closingMeta = this.deviceSocketMeta.get(socket as unknown as WebSocket);
+      if (closingMeta) this.clearDevicePermitTimers(closingMeta);
       const removed = this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
       this.deviceSocketMeta.delete(socket as unknown as WebSocket);
       this.rejectPendingRpcsForSocket(socket as unknown as WebSocket, 'device_socket_closed');
@@ -2032,8 +2142,807 @@ export class WorkerHub {
     };
   }
 
-  /** S7：解析单个设备节点的当前活连接与授权上下文；历史心跳或替换连接一律返回 null。 */
-  private captureDeviceNodeConnection(nodeId: string): WorkerNodeConnection | null {
+  /**
+   * S9：冻结指定设备节点上仍活动的会话（调用方必须已持有该节点的授权门）。
+   * 通过停止版本 + interrupted_offline + legacy_dispatch_fenced_at 封住旧会话与重派；
+   * 保留原正文和键，待原安装通过 stop-evidence 补交匹配事实后按同键解门。
+   */
+  private async freezeDeviceNodeSessionsLocked(
+    nodeId: string,
+    reason: string,
+    options?: { sid?: string | null }
+  ): Promise<number> {
+    const sid = options?.sid ?? null;
+    const candidates = await this.dbContext.query<{ id: string }>(
+      `SELECT DISTINCT s.id::text AS id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE p.worker_node_id = $1::uuid AND s.archived_at IS NULL
+          AND (s.status IN ('running', 'waiting_approval', 'waiting_question', 'waiting_subagent')
+               OR s.active_dispatch_seq IS NOT NULL
+               OR s.active_run_id IS NOT NULL
+               OR s.active_dispatch_client_msg_id IS NOT NULL)
+        ORDER BY s.id::text`,
+      [nodeId]
+    );
+    let frozen = 0;
+    for (const { id } of candidates) {
+      const changed = await withCodeSessionDispatch(this.dbContext, id, () =>
+        this.dbContext.withTransaction(async (tx) => {
+          const slot = await lockCodeDispatchSlot(tx, id);
+          if (!slot || slot.worker_node_id !== nodeId || slot.archived_at) return false;
+          await reconcileStaleWaitingStateTx(tx, slot);
+          const stillActive =
+            slot.status === 'running' ||
+            slot.status === 'waiting_approval' ||
+            slot.status === 'waiting_question' ||
+            slot.status === 'waiting_subagent' ||
+            slot.active_dispatch_seq !== null ||
+            slot.active_run_id !== null ||
+            slot.active_dispatch_client_msg_id !== null;
+          if (!stillActive) return false;
+          let activeInput: Awaited<ReturnType<typeof readCodeDispatchInput>> | undefined;
+          if (slot.active_dispatch_client_msg_id) {
+            activeInput = await readCodeDispatchInput(
+              tx,
+              id,
+              slot.active_dispatch_client_msg_id
+            );
+          }
+          if (sid && activeInput?.origin_sid !== sid) return false;
+          const stopEpoch = stopping(slot)
+            ? codeStopEpoch(slot)
+            : String(BigInt(codeStopEpoch(slot)) + 1n);
+          const stopRunId =
+            slot.dispatch_stop_run_id ??
+            slot.active_run_id ??
+            activeInput?.dispatch_run_id ??
+            null;
+          if (slot.active_dispatch_client_msg_id && stopRunId) {
+            await tx.query(
+              `UPDATE code_messages
+                  SET dispatch_run_id = COALESCE(dispatch_run_id, $3)
+                WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+              [id, slot.active_dispatch_client_msg_id, stopRunId]
+            );
+          }
+          await closeActiveCodeDispatch(tx, id, 'interrupted');
+          await tx.query(
+            `UPDATE code_sessions
+                SET status = 'interrupted_offline',
+                    dispatch_stop_epoch = $2::bigint,
+                    dispatch_stop_run_id = $3,
+                    legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+                    recovery_status = CASE
+                      WHEN external_session_ref IS NOT NULL AND recovery_status = 'none'
+                        THEN 'pending' ELSE recovery_status END,
+                    recovery_batch = recovery_batch + 1,
+                    updated_at = NOW()
+              WHERE id = $1::uuid`,
+            [id, stopEpoch, stopRunId]
+          );
+          const approvals = await tx.query<{ id: string }>(
+            `UPDATE code_approvals a
+                SET status = 'interrupted_offline', decided_at = NOW()
+               FROM code_sessions s
+              WHERE a.code_session_id = $1::uuid AND s.id = a.code_session_id
+                AND a.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL
+                     OR a.created_at > s.attention_archived_through_at)
+              RETURNING a.id`,
+            [id]
+          );
+          const questions = await tx.query<{ id: string }>(
+            `UPDATE code_questions q
+                SET status = 'closed', closed_reason = $2, answered_at = NOW()
+               FROM code_sessions s
+              WHERE q.code_session_id = $1::uuid AND s.id = q.code_session_id
+                AND q.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL
+                     OR q.created_at > s.attention_archived_through_at)
+              RETURNING q.id`,
+            [id, '设备授权已失效，提问失效']
+          );
+          await withAttentionWriteBatch(tx, async () => {
+            await settlePendingAttention(
+              tx,
+              id,
+              {
+                approvalIds: approvals.map(({ id: approvalId }) => approvalId),
+                questionIds: questions.map(({ id: questionId }) => questionId),
+              },
+              'source_invalid'
+            );
+            await recordRunAttention(tx, id, 'disconnected', {
+              dispatchSeq: slot.active_dispatch_seq,
+              runId: slot.active_run_id,
+            });
+          });
+          return true;
+        })
+      );
+      if (changed) frozen += 1;
+    }
+    void reason;
+    return frozen;
+  }
+
+  /** S9：撤销事务提交前关闭该安装的派发/许可门，阻止同节点并发派发滑入。 */
+  public beforeDeviceRevoke(installId: string): void {
+    const live = this.deviceConnections.getLiveConnection(installId);
+    if (!live) return;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (meta && meta.installId === installId) {
+      meta.revoking = true;
+      this.clearDevicePermitTimers(meta);
+    }
+  }
+
+  /** S9：撤销事务失败回滚时恢复内存门控（若许可仍在有效期重新挂期限计时）。 */
+  public abortDeviceRevoke(installId: string): void {
+    const live = this.deviceConnections.getLiveConnection(installId);
+    if (!live) return;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (!meta || meta.installId !== installId || meta.permitDead) return;
+    meta.revoking = false;
+    if (!meta.permitCapable) return;
+    const now = this.deviceConnections.nowMs();
+    if (meta.permit.confirmed) {
+      const remaining = meta.permit.confirmed.validUntilMs - now;
+      if (remaining > 0) {
+        this.schedulePermitTimer(meta, remaining, () => {
+          if (this.isDeviceMetaCurrent(meta)) this.evaluateDevicePermit(meta);
+        });
+      }
+    }
+    this.evaluateDevicePermit(meta);
+  }
+
+  /**
+   * S9：撤销提交后在同一节点门下立即断开指定安装连接并冻结该节点活动会话；
+   * 邻机与 CLI 连接不在目标集合，不受影响。调用方已持有节点授权门。
+   */
+  public async completeDeviceRevoke(input: {
+    installId: string;
+    nodeId: string | null;
+    ownerId: string;
+    reason: string;
+  }): Promise<void> {
+    if (this.closed) return;
+    const live = this.deviceConnections.getLiveConnection(input.installId);
+    if (live) {
+      const socket = live.socket as unknown as WebSocket;
+      const meta = this.deviceSocketMeta.get(socket);
+      if (meta && meta.installId === input.installId) {
+        meta.revoking = true;
+        meta.ready = false;
+        this.clearDevicePermitState(meta);
+        this.deviceSocketMeta.delete(socket);
+      }
+      this.rejectPendingRpcsForSocket(socket, input.reason);
+      this.deviceConnections.removeSocket(live.socket);
+      if (this.deviceInstallByNode.get(live.nodeId) === input.installId) {
+        this.deviceInstallByNode.delete(live.nodeId);
+      }
+      try {
+        socket.close(4001, 'DEVICE_REVOKED');
+      } catch {
+        // 忽略
+      }
+    }
+    const nodeId = input.nodeId ?? live?.nodeId ?? null;
+    if (nodeId) {
+      await this.freezeDeviceNodeSessionsLocked(nodeId, input.reason);
+    }
+  }
+
+  /**
+   * S9：角色降级/停用/移除（owner 级）或退出登录（sid 级）使设备授权失效。
+   * 立即关闭匹配的活连接、清除许可状态并冻结对应节点上仍活动的旧会话；其他安装/节点/CLI 不受影响。
+   */
+  public async invalidateDeviceAuthorization(input: {
+    ownerId: string;
+    sid?: string | null;
+    reason: string;
+  }): Promise<{ closedConnections: number; interruptedSessions: number }> {
+    if (this.closed) return { closedConnections: 0, interruptedSessions: 0 };
+    const sid = input.sid ?? null;
+    const targets = new Map<string, { installId: string; nodeId: string | null }>();
+    try {
+      const rows = await this.dbContext.query<{ install_id: string; node_id: string | null }>(
+        `SELECT b.install_id::text AS install_id, b.node_id::text AS node_id
+           FROM worker_device_bindings b
+          WHERE b.owner_id = $1::uuid
+            AND ($2::uuid IS NULL OR EXISTS (
+              SELECT 1 FROM worker_device_login_generations g
+               WHERE g.install_id = b.install_id AND g.sid = $2::uuid
+            ))`,
+        [input.ownerId, sid]
+      );
+      for (const row of rows) {
+        targets.set(row.install_id, { installId: row.install_id, nodeId: row.node_id });
+      }
+    } catch (error) {
+      this.logger.warn(
+        { err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '设备授权失效目标查询失败'
+      );
+    }
+    for (const [nodeId, installId] of this.deviceInstallByNode) {
+      const live = this.deviceConnections.getLiveConnection(installId);
+      if (live && live.ownerId === input.ownerId && (!sid || live.sid === sid)) {
+        targets.set(installId, { installId, nodeId: live.nodeId ?? nodeId });
+      }
+    }
+    let closedConnections = 0;
+    let interruptedSessions = 0;
+    for (const target of targets.values()) {
+      if (!target.nodeId) continue;
+      const nodeId = target.nodeId;
+      await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+        const live = this.deviceConnections.getLiveConnection(target.installId);
+        if (
+          live &&
+          live.nodeId === nodeId &&
+          live.ownerId === input.ownerId &&
+          (!sid || live.sid === sid)
+        ) {
+          const socket = live.socket as unknown as WebSocket;
+          const meta = this.deviceSocketMeta.get(socket);
+          if (meta && meta.installId === target.installId) {
+            meta.revoking = true;
+            meta.ready = false;
+            this.clearDevicePermitState(meta);
+            this.deviceSocketMeta.delete(socket);
+          }
+          this.rejectPendingRpcsForSocket(socket, input.reason);
+          this.deviceConnections.removeSocket(live.socket);
+          if (this.deviceInstallByNode.get(nodeId) === target.installId) {
+            this.deviceInstallByNode.delete(nodeId);
+          }
+          try {
+            socket.close(4001, 'AUTH_REVOKED');
+          } catch {
+            // 忽略
+          }
+          closedConnections += 1;
+        }
+        const frozen = await this.freezeDeviceNodeSessionsLocked(
+          nodeId,
+          input.reason,
+          sid ? { sid } : undefined
+        );
+        interruptedSessions += frozen;
+      });
+    }
+    return { closedConnections, interruptedSessions };
+  }
+
+  /** S9：设备连接当前是否仍登记为同一活连接。 */
+  private isDeviceMetaCurrent(meta: DeviceSocketMeta): boolean {
+    if (this.closed) return false;
+    const live = this.deviceConnections.getLiveConnection(meta.installId);
+    return Boolean(
+      live &&
+        live.nodeId === meta.nodeId &&
+        live.connectionId === meta.connectionId &&
+        (live.socket as unknown as WebSocket) === meta.socket &&
+        this.deviceSocketMeta.get(meta.socket) === meta
+    );
+  }
+
+  /** S9：安全停止与对账/目录同步帧不受执行许可门阻挡，其余可执行控制帧必须持有效许可。 */
+  private controlFrameAllowedWithoutPermit(type: string): boolean {
+    return [
+      'code.abort_session',
+      'projects.add_dir',
+      'projects.revoke',
+      'projects.sync_dirs',
+      'code.rules.sync',
+    ].includes(type);
+  }
+
+  /** S9：需要执行许可的可执行 RPC 白名单外一律等待本代许可确认；控制/对账类 RPC 始终允许。 */
+  private rpcMethodRequiresExecutionPermit(method: string): boolean {
+    const controlMethods = new Set([
+      'projects.add_dir',
+      'projects.revoke',
+      'projects.sync_dirs',
+      'workflow.state',
+      'code.capabilities',
+      'code.claude_manifest_refresh',
+      'worktree.status',
+    ]);
+    return !controlMethods.has(method);
+  }
+
+  private clearDevicePermitTimers(meta: DeviceSocketMeta): void {
+    for (const timer of meta.permit.timers) clearTimeout(timer);
+    meta.permit.timers.clear();
+  }
+
+  private clearDevicePermitState(meta: DeviceSocketMeta): void {
+    this.clearDevicePermitTimers(meta);
+    meta.permit.pending = null;
+    meta.permit.confirmed = null;
+    meta.permit.nextRenewAtMs = null;
+  }
+
+  private schedulePermitTimer(meta: DeviceSocketMeta, delayMs: number, fn: () => void): void {
+    if (this.closed) return;
+    const timer = setTimeout(() => {
+      meta.permit.timers.delete(timer);
+      fn();
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    meta.permit.timers.add(timer);
+  }
+
+  /**
+   * S9：同步评估当前执行许可期限（不比较墙上时间；等于截止即过期）。
+   * 首份许可/续期未在期限内确认、或已确认许可到期未续期，立即废弃本代并清理连接、冻结该节点旧会话。
+   */
+  private evaluateDevicePermit(meta: DeviceSocketMeta): void {
+    if (!meta.permitCapable || this.closed || meta.permitDead || meta.revoking) return;
+    if (!this.isDeviceMetaCurrent(meta)) return;
+    const now = this.deviceConnections.nowMs();
+    const state = meta.permit;
+    if (state.pending && now >= state.pending.deadlineMs) {
+      state.pending = null;
+      if (!state.confirmed || now >= state.confirmed.validUntilMs) {
+        this.expireDevicePermit(meta, 'deadline');
+        return;
+      }
+    }
+    if (state.confirmed && now >= state.confirmed.validUntilMs) {
+      this.expireDevicePermit(meta, 'deadline');
+      return;
+    }
+    if (
+      state.confirmed &&
+      !state.pending &&
+      state.nextRenewAtMs !== null &&
+      now >= state.nextRenewAtMs &&
+      !state.renewalScheduled
+    ) {
+      state.renewalScheduled = true;
+      setImmediate(() => {
+        state.renewalScheduled = false;
+        if (this.isDeviceMetaCurrent(meta) && !meta.permitDead && !meta.revoking) {
+          this.trackWork(this.beginDevicePermitChallenge(meta));
+        }
+      });
+    }
+  }
+
+  private expireDevicePermit(meta: DeviceSocketMeta, reason: string): void {
+    if (meta.permitDead) return;
+    meta.permitDead = true;
+    meta.ready = false;
+    meta.permitSequence = null;
+    this.clearDevicePermitState(meta);
+    const socket = meta.socket;
+    this.deviceSocketMeta.delete(socket);
+    const live = this.deviceConnections.getLiveConnection(meta.installId);
+    if (
+      live &&
+      live.connectionId === meta.connectionId &&
+      (live.socket as unknown as WorkerDeviceSocket) === (socket as unknown as WorkerDeviceSocket)
+    ) {
+      this.rejectPendingRpcsForSocket(socket, `device_permit_${reason}`);
+      this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+      if (this.deviceInstallByNode.get(meta.nodeId) === meta.installId) {
+        this.deviceInstallByNode.delete(meta.nodeId);
+      }
+      try {
+        socket.close(4001, 'DEVICE_PERMIT_EXPIRED');
+      } catch {
+        // 忽略
+      }
+    }
+    if (!meta.permit.cleanupScheduled) {
+      meta.permit.cleanupScheduled = true;
+      const nodeId = meta.nodeId;
+      const sid = meta.sid;
+      setImmediate(() => {
+        this.trackWork(this.freezeAfterPermitLoss(nodeId, sid, reason));
+      });
+    }
+  }
+
+  private async freezeAfterPermitLoss(nodeId: string, sid: string, reason: string): Promise<void> {
+    if (this.closed) return;
+    try {
+      await withCodeNodeAuthorization(this.dbContext, nodeId, () =>
+        this.freezeDeviceNodeSessionsLocked(nodeId, `permit_${reason}`, { sid })
+      );
+    } catch (error) {
+      this.logger.warn(
+        {
+          nodeId,
+          err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        },
+        '执行许可失效后冻结设备会话失败'
+      );
+    }
+  }
+
+  /** S9：同步判断声明许可协议的连接是否持有本连接代已确认且未过期的执行许可。 */
+  private isPermitGateOpen(meta: DeviceSocketMeta, live?: WorkerDeviceLiveConnection): boolean {
+    if (!meta.permitCapable) return true;
+    if (this.closed || !meta.ready || meta.revoking || meta.permitDead || !meta.reconciled) {
+      return false;
+    }
+    const current = live ?? this.deviceConnections.getLiveConnection(meta.installId);
+    if (
+      !current ||
+      current.connectionId !== meta.connectionId ||
+      current.nodeId !== meta.nodeId
+    ) {
+      return false;
+    }
+    const confirmed = meta.permit.confirmed;
+    if (!confirmed) return false;
+    const now = this.deviceConnections.nowMs();
+    if (now >= confirmed.validUntilMs) {
+      this.expireDevicePermit(meta, 'deadline');
+      return false;
+    }
+    return true;
+  }
+
+  /** S9：配对服务/状态查询使用的在线判定（online 只表示连接可通信，不等于可派发）。 */
+  public isDeviceConnectionUsable(
+    installId: string,
+    live: WorkerDeviceLiveConnection
+  ): boolean {
+    if (this.closed) return false;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (
+      !meta ||
+      !meta.ready ||
+      meta.installId !== installId ||
+      meta.connectionId !== live.connectionId ||
+      meta.nodeId !== live.nodeId ||
+      meta.revoking ||
+      meta.permitDead
+    ) {
+      return false;
+    }
+    if (meta.permitCapable) {
+      this.evaluateDevicePermit(meta);
+      if (meta.permitDead) return false;
+    }
+    return true;
+  }
+
+  /** S9：只有已确认有效许可、授权/目录/对账齐备的目标才可派发。 */
+  public isDeviceCanDispatch(
+    installId: string,
+    live: WorkerDeviceLiveConnection
+  ): boolean {
+    if (!this.isDeviceConnectionUsable(installId, live)) return false;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (!meta) return false;
+    if (!meta.permitCapable) return true;
+    this.evaluateDevicePermit(meta);
+    return this.isPermitGateOpen(meta, live);
+  }
+
+  /** S9：状态观察口返回当前许可序号（已确认优先，尚未确认时显示待确认挑战序号）。 */
+  public devicePermitSequence(installId: string, connectionId: string): number | null {
+    const live = this.deviceConnections.getLiveConnection(installId);
+    if (!live || live.connectionId !== connectionId) return null;
+    const meta = this.deviceSocketMeta.get(live.socket as unknown as WebSocket);
+    if (!meta || !meta.permitCapable) return null;
+    this.evaluateDevicePermit(meta);
+    if (meta.permitDead || meta.revoking) return null;
+    return meta.permit.confirmed?.sequence ?? meta.permit.pending?.sequence ?? null;
+  }
+
+  /** S9：设备登记后先完成旧轮对账/目录同步，再发出首份执行许可挑战；未完成对账绝不签发。 */
+  private async reconcileAndStartDevicePermit(meta: DeviceSocketMeta): Promise<void> {
+    if (!this.isDeviceMetaCurrent(meta) || !meta.permitCapable || meta.permitDead || meta.revoking) {
+      return;
+    }
+    try {
+      await this.retryProjectRevocations();
+      await this.retryNodeDispatchStops([meta.nodeId]);
+      await this.flushDeviceProjectDirectoryGrants(meta.nodeId);
+    } catch (error) {
+      this.logger.warn(
+        {
+          nodeId: meta.nodeId,
+          err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+        },
+        '执行许可前设备对账失败，将重试'
+      );
+    }
+    if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+    let pendingRevocations: unknown[] = [];
+    try {
+      pendingRevocations = await readProjectRevocationBatch(this.dbContext, meta.nodeId);
+    } catch {
+      pendingRevocations = [null];
+    }
+    const pendingDirs = this.pendingDeviceDirectoryGrants.get(meta.nodeId)?.size ?? 0;
+    if (pendingRevocations.length > 0 || pendingDirs > 0) {
+      if (!meta.permit.pending && !meta.permit.confirmed) {
+        this.schedulePermitTimer(meta, 1000, () => {
+          if (this.isDeviceMetaCurrent(meta)) {
+            this.trackWork(this.reconcileAndStartDevicePermit(meta));
+          }
+        });
+      }
+      return;
+    }
+    meta.reconciled = true;
+    await this.beginDevicePermitChallenge(meta);
+  }
+
+  /** S9：在节点门下复核资格并发送本序号挑战；期限锚定此刻单调时钟，后续不延长。 */
+  private async beginDevicePermitChallenge(meta: DeviceSocketMeta): Promise<void> {
+    if (
+      !this.isDeviceMetaCurrent(meta) ||
+      !meta.permitCapable ||
+      !meta.reconciled ||
+      meta.permitDead ||
+      meta.revoking
+    ) {
+      return;
+    }
+    if (meta.permit.pending) {
+      this.evaluateDevicePermit(meta);
+      if (meta.permit.pending || meta.permitDead) return;
+    }
+    await withCodeNodeAuthorization(this.dbContext, meta.nodeId, async () => {
+      if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+      if ((this.pendingDeviceDirectoryGrants.get(meta.nodeId)?.size ?? 0) > 0) return;
+      const eligibility = await verifyDeviceExecutionPermitEligibility(this.dbContext, {
+        installId: meta.installId,
+        ownerId: meta.ownerId,
+        sid: meta.sid,
+        dataEpoch: meta.dataEpoch,
+        permissionGeneration: meta.permissionGeneration,
+        revision: meta.revision,
+        nodeId: meta.nodeId,
+        loginGeneration: meta.loginGeneration,
+      });
+      if (!eligibility.ok) {
+        this.expireDevicePermit(meta, `eligibility_${eligibility.reason}`);
+        return;
+      }
+      const now = this.deviceConnections.nowMs();
+      if (meta.permit.confirmed && now >= meta.permit.confirmed.validUntilMs) {
+        this.expireDevicePermit(meta, 'deadline');
+        return;
+      }
+      if (meta.permit.pending) return;
+      const sequence = (this.devicePermitSequenceByInstall.get(meta.installId) ?? 0) + 1;
+      this.devicePermitSequenceByInstall.set(meta.installId, sequence);
+      const challengeId = crypto.randomUUID();
+      const deadlineMs = now + WORKER_EXECUTION_PERMIT_TTL_MS;
+      meta.permit.pending = {
+        challengeId,
+        sequence,
+        issuedAtMs: now,
+        deadlineMs,
+        granted: false,
+      };
+      meta.permit.lastChallengeAtMs = now;
+      try {
+        meta.socket.send(
+          JSON.stringify({
+            type: WORKER_PERMIT_FRAMES.challenge,
+            payload: {
+              connectionId: meta.connectionId,
+              sequence,
+              challengeId,
+              expiresInMs: WORKER_EXECUTION_PERMIT_TTL_MS,
+            },
+          })
+        );
+      } catch {
+        this.expireDevicePermit(meta, 'send_failed');
+        return;
+      }
+      this.schedulePermitTimer(meta, Math.max(0, deadlineMs - now), () => {
+        if (this.isDeviceMetaCurrent(meta)) this.evaluateDevicePermit(meta);
+      });
+    });
+  }
+
+  /** S9：设备回传许可请求；仅当匹配当前连接代、挑战与序号且未到期时才在节点门下授予。 */
+  private async handleDevicePermitRequest(
+    socket: WebSocket,
+    meta: DeviceSocketMeta,
+    current: WorkerDeviceLiveConnection,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+    const parsed = WorkerPermitRequestSchema.safeParse(payload);
+    if (!parsed.success) return;
+    const request = parsed.data;
+    if (request.connectionId !== meta.connectionId || request.connectionId !== current.connectionId) {
+      return;
+    }
+    this.evaluateDevicePermit(meta);
+    if (meta.permitDead || meta.revoking || meta.permitDead) return;
+    const pending = meta.permit.pending;
+    if (
+      !pending ||
+      pending.challengeId !== request.challengeId ||
+      pending.sequence !== request.sequence
+    ) {
+      return;
+    }
+    await withCodeNodeAuthorization(this.dbContext, meta.nodeId, async () => {
+      if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+      const live = this.deviceConnections.getLiveConnection(meta.installId);
+      if (!live || live.connectionId !== meta.connectionId) return;
+      const pendingNow = meta.permit.pending;
+      if (
+        !pendingNow ||
+        pendingNow.challengeId !== request.challengeId ||
+        pendingNow.sequence !== request.sequence
+      ) {
+        return;
+      }
+      if (this.deviceConnections.nowMs() >= pendingNow.deadlineMs) {
+        this.evaluateDevicePermit(meta);
+        return;
+      }
+      const eligibility = await verifyDeviceExecutionPermitEligibility(this.dbContext, {
+        installId: meta.installId,
+        ownerId: meta.ownerId,
+        sid: meta.sid,
+        dataEpoch: meta.dataEpoch,
+        permissionGeneration: meta.permissionGeneration,
+        revision: meta.revision,
+        nodeId: meta.nodeId,
+        loginGeneration: meta.loginGeneration,
+      });
+      if (!eligibility.ok) {
+        this.expireDevicePermit(meta, `eligibility_${eligibility.reason}`);
+        return;
+      }
+      if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+      const remaining = pendingNow.deadlineMs - this.deviceConnections.nowMs();
+      if (remaining <= 0) {
+        this.evaluateDevicePermit(meta);
+        return;
+      }
+      pendingNow.granted = true;
+      try {
+        meta.socket.send(
+          JSON.stringify({
+            type: WORKER_PERMIT_FRAMES.granted,
+            payload: {
+              connectionId: meta.connectionId,
+              sequence: request.sequence,
+              challengeId: request.challengeId,
+              expiresInMs: remaining,
+            },
+          })
+        );
+      } catch {
+        this.expireDevicePermit(meta, 'send_failed');
+      }
+    });
+  }
+
+  /** S9：壳回确认后本代许可才生效；不延长挑战发出时锚定的 Hub 期限，到期/迟到确认一律拒绝。 */
+  private async handleDevicePermitConfirm(
+    socket: WebSocket,
+    meta: DeviceSocketMeta,
+    current: WorkerDeviceLiveConnection,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+    const parsed = WorkerPermitConfirmSchema.safeParse(payload);
+    if (!parsed.success) return;
+    const confirm = parsed.data;
+    if (confirm.connectionId !== meta.connectionId || confirm.connectionId !== current.connectionId) {
+      return;
+    }
+    this.evaluateDevicePermit(meta);
+    if (meta.permitDead || meta.revoking) return;
+    let firstConfirmed = false;
+    await withCodeNodeAuthorization(this.dbContext, meta.nodeId, async () => {
+      if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+      const now = this.deviceConnections.nowMs();
+      const pendingNow = meta.permit.pending;
+      if (
+        !pendingNow ||
+        !pendingNow.granted ||
+        pendingNow.challengeId !== confirm.challengeId ||
+        pendingNow.sequence !== confirm.sequence
+      ) {
+        return;
+      }
+      if (now >= pendingNow.deadlineMs) {
+        this.evaluateDevicePermit(meta);
+        return;
+      }
+      const eligibility = await verifyDeviceExecutionPermitEligibility(this.dbContext, {
+        installId: meta.installId,
+        ownerId: meta.ownerId,
+        sid: meta.sid,
+        dataEpoch: meta.dataEpoch,
+        permissionGeneration: meta.permissionGeneration,
+        revision: meta.revision,
+        nodeId: meta.nodeId,
+        loginGeneration: meta.loginGeneration,
+      });
+      if (!eligibility.ok) {
+        this.expireDevicePermit(meta, `eligibility_${eligibility.reason}`);
+        return;
+      }
+      if (!this.isDeviceMetaCurrent(meta) || meta.permitDead || meta.revoking) return;
+      const confirmedNow = this.deviceConnections.nowMs();
+      if (confirmedNow >= pendingNow.deadlineMs) {
+        this.evaluateDevicePermit(meta);
+        return;
+      }
+      const wasFirst = !meta.permit.firstConfirmed;
+      meta.permit.confirmed = {
+        challengeId: confirm.challengeId,
+        sequence: confirm.sequence,
+        confirmedAtMs: confirmedNow,
+        validUntilMs: pendingNow.deadlineMs,
+      };
+      meta.permit.pending = null;
+      meta.permit.firstConfirmed = true;
+      meta.permit.nextRenewAtMs = confirmedNow + WORKER_EXECUTION_PERMIT_RENEW_MS;
+      meta.permit.renewalScheduled = false;
+      meta.permitSequence = confirm.sequence;
+      firstConfirmed = wasFirst;
+      this.schedulePermitTimer(meta, Math.max(0, pendingNow.deadlineMs - confirmedNow), () => {
+        if (this.isDeviceMetaCurrent(meta)) this.evaluateDevicePermit(meta);
+      });
+      this.schedulePermitTimer(meta, WORKER_EXECUTION_PERMIT_RENEW_MS, () => {
+        if (this.isDeviceMetaCurrent(meta)) this.evaluateDevicePermit(meta);
+      });
+    });
+    if (firstConfirmed && this.isDeviceMetaCurrent(meta)) {
+      // 首份许可确认后才做旧轮恢复对账并开放派发；在节点门外触发，避免重入同一串行门。
+      this.trackWork(
+        (async () => {
+          try {
+            await Promise.resolve(this.hooks.onWorkerNodeOnline?.(meta.nodeId));
+          } catch (error) {
+            this.logger.warn(
+              {
+                nodeId: meta.nodeId,
+                err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+              },
+              '设备 Worker 首次许可确认后恢复对账失败'
+            );
+          }
+          try {
+            await Promise.resolve(this.hooks.onWorkerDispatchReady?.());
+          } catch (error) {
+            this.logger.warn(
+              {
+                installId: meta.installId,
+                err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+              },
+              '设备 Worker 首次许可确认后队列补派失败'
+            );
+          }
+        })()
+      );
+    }
+  }
+
+  /**
+   * S7/S9：解析单个设备节点的当前活连接与授权上下文；历史心跳、替换连接、撤销中或执行许可失效的连接一律返回 null。
+   * options.requirePermit 为真时，声明支持执行许可的设备必须持有本代已确认且未过期的许可才返回。
+   */
+  private captureDeviceNodeConnection(
+    nodeId: string,
+    options?: { requirePermit?: boolean }
+  ): WorkerNodeConnection | null {
     if (this.closed) return null;
     const installId = this.deviceInstallByNode.get(nodeId);
     if (!installId) return null;
@@ -2042,7 +2951,12 @@ export class WorkerHub {
     const socket = live.socket as unknown as WebSocket;
     const meta = this.deviceSocketMeta.get(socket);
     if (!meta || !meta.ready || meta.installId !== installId || meta.nodeId !== nodeId ||
-        meta.connectionId !== live.connectionId) return null;
+        meta.connectionId !== live.connectionId || meta.revoking || meta.permitDead) return null;
+    if (meta.permitCapable) {
+      this.evaluateDevicePermit(meta);
+      if (meta.permitDead || meta.revoking) return null;
+      if (options?.requirePermit && !this.isPermitGateOpen(meta, live)) return null;
+    }
     const current = this.deviceConnections.getLiveConnection(installId);
     if (!current || current.connectionId !== live.connectionId) return null;
     return {
@@ -2070,7 +2984,7 @@ export class WorkerHub {
   public captureCodeDispatchConnectionForNode(nodeId: string): WorkerNodeConnection | null {
     const cli = this.captureCodeDispatchConnection();
     if (cli && cli.nodeId === nodeId) return cli;
-    return this.captureDeviceNodeConnection(nodeId);
+    return this.captureDeviceNodeConnection(nodeId, { requirePermit: true });
   }
 
   /** S7：按目标节点解析控制连接（允许 CLI 对账期间使用已登记连接；设备要求登记就绪）。 */
@@ -2097,12 +3011,12 @@ export class WorkerHub {
     const ids = new Set<string>();
     if (this.nodeId && this.isQueueDispatchReady()) ids.add(this.nodeId);
     for (const nodeId of this.deviceInstallByNode.keys()) {
-      if (this.captureDeviceNodeConnection(nodeId)) ids.add(nodeId);
+      if (this.captureDeviceNodeConnection(nodeId, { requirePermit: true })) ids.add(nodeId);
     }
     return [...ids];
   }
 
-  /** 节点级运行派发就绪：CLI 仍要求完整对账/授权同步，设备要求已登记就绪。 */
+  /** 节点级运行派发就绪：CLI 仍要求完整对账/授权同步，设备要求已登记且执行许可已确认有效。 */
   public isRunDispatchReadyForNode(nodeId: string): boolean {
     const connection = this.captureCodeDispatchConnectionForNode(nodeId);
     if (!connection) return false;
@@ -2201,6 +3115,17 @@ export class WorkerHub {
     ) {
       return false;
     }
+    if (ctx.channel === 'desktop') {
+      const meta = this.deviceSocketMeta.get(socket);
+      if (!meta?.ready || meta.revoking || meta.permitDead) return false;
+      if (
+        meta.permitCapable &&
+        !this.controlFrameAllowedWithoutPermit(frame.type) &&
+        !this.isPermitGateOpen(meta)
+      ) {
+        return false;
+      }
+    }
     if (isRun) {
       const ready = ctx.channel === 'cli' ? this.isRunDispatchReady() : ctx.channel === 'desktop';
       if (!ready) return false;
@@ -2281,7 +3206,22 @@ export class WorkerHub {
     }
     if (connection.channel === 'desktop') {
       const meta = this.deviceSocketMeta.get(socket);
-      if (!meta || !meta.ready || meta.connectionId !== connection.connectionId) return false;
+      if (
+        !meta ||
+        !meta.ready ||
+        meta.revoking ||
+        meta.permitDead ||
+        meta.connectionId !== connection.connectionId
+      ) {
+        return false;
+      }
+      if (
+        meta.permitCapable &&
+        !this.controlFrameAllowedWithoutPermit(type) &&
+        !this.isPermitGateOpen(meta)
+      ) {
+        return false;
+      }
     }
     if (ctx.channel === 'cli') {
       // CLI 单槽保持旧 sendToWorker 调用面，兼容既有调用方观测与桩；节点与连接已验证为当前同一连接。
@@ -2444,6 +3384,21 @@ export class WorkerHub {
         ? this.callWorkerRpc<T>(method, params)
         : this.callWorkerRpc<T>(method, params, timeoutMs);
     }
+    const meta = this.deviceSocketMeta.get(connection.identity as WebSocket);
+    if (
+      meta?.permitCapable &&
+      this.rpcMethodRequiresExecutionPermit(method) &&
+      !this.isPermitGateOpen(meta)
+    ) {
+      return Promise.reject(
+        new AppError({
+          statusCode: 409,
+          code: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_PERMIT_REQUIRED,
+          message: `Device execution permit is unavailable for RPC ${method}`,
+          userMessage: '目标电脑尚未取得有效执行许可，请等待其上线确认后重试',
+        })
+      );
+    }
     return this.issueDeviceRpc<T>(connection, method, params, timeoutMs ?? RPC_TIMEOUT_MS);
   }
 
@@ -2478,7 +3433,7 @@ export class WorkerHub {
         ready: true,
       });
     }
-    const device = this.captureDeviceNodeConnection(nodeId);
+    const device = this.captureDeviceNodeConnection(nodeId, { requirePermit: true });
     if (!device || device.channel !== 'desktop' || !device.ready) return null;
     return Object.freeze({
       identity: device.identity as WebSocket,

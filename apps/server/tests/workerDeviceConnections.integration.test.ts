@@ -1753,6 +1753,75 @@ describe.each(MODES)('M1/S2 确认本机连接（$label）', (mode) => {
     });
     expect(await tableCount(fixture.bundle.dbContext, 'worker_nodes')).toBe(1);
   });
+  it('S9 单机撤销与 canDispatch 观察口：A 撤销后 B 仍在线可派，旧凭证拒绝且同撤幂等/过期 409', async () => {
+    const fixture = await makeFixture({ databaseUrl: await mode.createDatabaseUrl() });
+    const deviceA = await fixture.pairDevice();
+    const deviceB = await fixture.pairDevice();
+    const ticketA = await fixture.issueTicketOk(deviceA);
+    const ticketB = await fixture.issueTicketOk(deviceB);
+    const { socket: socketA } = await fixture.connectDevice(deviceA, ticketA.ticket);
+    const { socket: socketB } = await fixture.connectDevice(deviceB, ticketB.ticket);
+    const activeA = WorkerDeviceStatusSchema.parse(
+      (await fixture.getDevice(deviceA.installId)).json().data
+    );
+    expect(activeA).toMatchObject({ phase: 'active', online: true, canDispatch: true });
+    expect(activeA.permitSequence).toBeNull();
+    expect(
+      WorkerDeviceStatusSchema.parse((await fixture.getDevice(deviceB.installId)).json().data)
+    ).toMatchObject({ phase: 'active', online: true, canDispatch: true });
+
+    const revoke = await fixture.request(
+      'POST',
+      `${DEVICES_URL}/${deviceA.installId}/revoke`,
+      { expectedRevision: deviceA.revision },
+      fixture.ownerToken
+    );
+    expect(revoke.statusCode).toBe(200);
+    expect(WorkerDeviceStatusSchema.parse(revoke.json().data)).toMatchObject({
+      phase: 'revoked',
+      revision: 2,
+      online: false,
+      canDispatch: false,
+      permitSequence: null,
+    });
+    await expect(socketA.closed).resolves.toMatchObject({ code: 4001 });
+    // B 与派发通道保持在线，未被 A 的撤销波及。
+    expect(
+      WorkerDeviceStatusSchema.parse((await fixture.getDevice(deviceB.installId)).json().data)
+    ).toMatchObject({
+      phase: 'active',
+      online: true,
+      connectionId: ticketB.connectionId,
+      canDispatch: true,
+    });
+    expect(socketB.ws.readyState).toBe(WebSocket.OPEN);
+    // 同已撤代幂等；其他过期版本拒绝；家人不能撤销；旧凭证不能重新取票。
+    const repeat = await fixture.request(
+      'POST',
+      `${DEVICES_URL}/${deviceA.installId}/revoke`,
+      { expectedRevision: 1 },
+      fixture.ownerToken
+    );
+    expect(repeat.statusCode).toBe(200);
+    expect(repeat.json().data).toMatchObject({ phase: 'revoked', revision: 2 });
+    const stale = await fixture.request(
+      'POST',
+      `${DEVICES_URL}/${deviceA.installId}/revoke`,
+      { expectedRevision: 0 },
+      fixture.ownerToken
+    );
+    expect(stale.statusCode).toBe(409);
+    const family = await fixture.request(
+      'POST',
+      `${DEVICES_URL}/${deviceA.installId}/revoke`,
+      { expectedRevision: 2 },
+      fixture.familyToken
+    );
+    expect(family.statusCode).toBe(403);
+    const oldTicket = await fixture.issueTicket(deviceA);
+    expect(oldTicket.statusCode).toBe(403);
+    expect(oldTicket.json().error.code).toBe(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_REVOKED);
+  });
 });
 
 describe.skipIf(!hasPostgres)('M1/S2 PG16.13 安装号事务锁', () => {
@@ -1866,4 +1935,5 @@ describe.skipIf(!hasPostgres)('M1/S2 PG16.13 安装号事务锁', () => {
       await observer.end().catch(() => undefined);
     }
   });
+
 });

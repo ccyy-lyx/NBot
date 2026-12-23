@@ -29,6 +29,7 @@ import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerWorkerDeviceRoutes } from './routes/workerDevices.js';
 import { WorkerDeviceConnections } from './services/workerDeviceConnections.js';
+import type { WorkerDevicePairingRuntime } from './services/workerDevicePairing.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
@@ -372,8 +373,49 @@ export async function createApp(
   });
 
   // M1：挂载鉴权守卫、账号与家庭成员管理路由以及 /ws/client 实时同步通道
-  const guards = createAuthGuards(dbContext, signingSecret);
   const clientHub = new ClientHub(maintenance);
+  const workerDeviceConnections = new WorkerDeviceConnections({
+    ...(options.workerDeviceClock ? { now: options.workerDeviceClock } : {}),
+  });
+  // S9：WorkerHub 在路由之后构建；用 holder 把运行中的设备许可/撤销能力注入早先注册的守卫与路由。
+  const workerHubHolder: { current: WorkerHub | null } = { current: null };
+  const workerDeviceRuntime: WorkerDevicePairingRuntime = {
+    isDeviceConnectionUsable: (installId, live) =>
+      workerHubHolder.current?.isDeviceConnectionUsable(installId, live) ?? false,
+    isDeviceCanDispatch: (installId, live) =>
+      workerHubHolder.current?.isDeviceCanDispatch(installId, live) ?? false,
+    devicePermitSequence: (installId, connectionId) =>
+      workerHubHolder.current?.devicePermitSequence(installId, connectionId) ?? null,
+    beforeDeviceRevoke: (installId) => {
+      workerHubHolder.current?.beforeDeviceRevoke(installId);
+    },
+    abortDeviceRevoke: (installId) => {
+      workerHubHolder.current?.abortDeviceRevoke(installId);
+    },
+    completeDeviceRevoke: async (input) => {
+      await workerHubHolder.current?.completeDeviceRevoke(input);
+    },
+  };
+  const guards = createAuthGuards(dbContext, signingSecret, {
+    onAuthorizationInvalidated: async (event) => {
+      const hub = workerHubHolder.current;
+      if (!hub) return;
+      if (event.scope === 'owner') {
+        clientHub.revokeUserSockets(event.ownerId, '账号角色或登录状态已变化，请重新登录');
+        await hub.invalidateDeviceAuthorization({
+          ownerId: event.ownerId,
+          reason: event.reason,
+        });
+      } else if (event.sid) {
+        clientHub.revokeSessionSockets(event.sid, '登录会话已失效，请重新登录');
+        await hub.invalidateDeviceAuthorization({
+          ownerId: event.ownerId,
+          sid: event.sid,
+          reason: event.reason,
+        });
+      }
+    },
+  });
   const codeAttention = new CodeAttentionService(dbContext, clientHub, (sessionId, work) => withCodeSessionDispatch(dbContext, sessionId, work));
   app.addHook('preClose', async () => { await codeAttention.close(); });
   registerCodeAttentionRoutes(app, guards, codeAttention);
@@ -381,12 +423,28 @@ export async function createApp(
   const pdfDrafts = new ChatPdfDraftService(dbContext, runtimeConfig.masterKey);
   app.addHook('preClose', () => pdfDrafts.close());
 
-  registerAuthRoutes(app, dbContext, guards, signingSecret);
-  const workerDeviceConnections = new WorkerDeviceConnections({
-    ...(options.workerDeviceClock ? { now: options.workerDeviceClock } : {}),
+  registerAuthRoutes(app, dbContext, guards, signingSecret, {
+    onSessionRevoked: async ({ userId, sid, reason }) => {
+      clientHub.revokeSessionSockets(sid, '已退出登录');
+      await workerHubHolder.current?.invalidateDeviceAuthorization({
+        ownerId: userId,
+        sid,
+        reason,
+      });
+    },
   });
-  registerWorkerDeviceRoutes(app, dbContext, guards, workerDeviceConnections);
-  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
+  registerWorkerDeviceRoutes(
+    app,
+    dbContext,
+    guards,
+    workerDeviceConnections,
+    workerDeviceRuntime
+  );
+  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts, {
+    onUserAuthorizationInvalidated: async ({ ownerId, reason }) => {
+      await workerHubHolder.current?.invalidateDeviceAuthorization({ ownerId, reason });
+    },
+  });
   registerClientWsRoute(app, dbContext, clientHub, signingSecret, maintenance);
 
   // M2~M4：挂载加密模型源/路由、多助手可见性隔离、单聊流式、群聊串行编排与免费语音转文字
@@ -487,6 +545,7 @@ export async function createApp(
     maintenance,
     deviceConnections: workerDeviceConnections,
   });
+  workerHubHolder.current = workerHub;
   workerHub.registerRoute(app);
   /**
    * S8（DR-03）：解析并锁定普通聊天 `/read` 的目标。

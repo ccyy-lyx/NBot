@@ -1,6 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import {
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  sign as signEd25519,
+} from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import { ErrorCode } from '@nbot/shared';
+import {
+  ErrorCode,
+  WorkerDeviceChallengeGrantSchema,
+  WorkerDeviceIssueRespSchema,
+  WorkerDeviceRegisteredSchema,
+  WorkerDeviceTicketRespSchema,
+  buildWorkerDeviceSigningMessage,
+  decodeWorkerDeviceSigningBytes,
+  encodeWorkerDeviceSigningBytes,
+  type WorkerDeviceSigningContext,
+} from '@nbot/shared';
 import { createApp } from '../src/app.js';
 
 /** 辅助方法：建立真实 WebSocket 连接，支持首帧 auth 认证或 Bearer 请求头认证 */
@@ -389,6 +405,431 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
         [momId]
       );
       expect(momProfiles).toHaveLength(0);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('S9 角色降级与按 sid 退出：真实断设备连接、冻结旧会话，其他登录 sid 与邻机不受影响', async () => {
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: false,
+      masterKey: testMasterKey,
+      jwtSecret: testJwtSecret,
+      workerToken: `s9-worker-${randomBytes(8).toString('hex')}`,
+      enableBackupScheduler: false,
+      workerGraceMs: 120,
+    });
+    try {
+      const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
+      const wsBase = address.replace(/^http/, 'ws');
+      const request = async (
+        method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+        url: string,
+        payload?: unknown,
+        token?: string
+      ) => {
+        const res = await bundle.app.inject({
+          method,
+          url,
+          ...(payload === undefined ? {} : { payload: payload as object }),
+          headers: token ? { authorization: `Bearer ${token}` } : undefined,
+        });
+        return { statusCode: res.statusCode, json: () => res.json(), body: res.body };
+      };
+      const usernameA = `owner_a_${randomUUID().slice(0, 6)}`;
+      const passwordA = 'OwnerPass#1';
+      const setup = await request('POST', '/api/v1/auth/setup-owner', {
+        username: usernameA,
+        displayName: '主人甲',
+        password: passwordA,
+        deviceType: 'web',
+      });
+      expect(setup.statusCode).toBe(201);
+      const ownerAId = setup.json().data.user.id as string;
+      const ownerAToken = setup.json().data.accessToken as string;
+      const loginDesktop = async (username: string, password: string) => {
+        const res = await request('POST', '/api/v1/auth/login', {
+          username,
+          password,
+          deviceType: 'desktop',
+          deviceLabel: '验收桌面',
+        });
+        expect(res.statusCode).toBe(200);
+        const token = res.json().data.accessToken as string;
+        const refreshToken = res.json().data.refreshToken as string;
+        const me = await request('GET', '/api/v1/auth/me', undefined, token);
+        expect(me.statusCode).toBe(200);
+        return { token, refreshToken, sid: me.json().data.sid as string };
+      };
+      const aDesktop = await loginDesktop(usernameA, passwordA);
+
+      interface ConnectedDevice {
+        installId: string;
+        receiptStoreId: string;
+        nodeId: string;
+        ws: WebSocket;
+        frames: Array<{ type?: string; payload?: Record<string, unknown> }>;
+        closed: Promise<{ code: number; reason: string }>;
+      }
+      const pairAndConnect = async (token: string): Promise<ConnectedDevice> => {
+        const pair = generateKeyPairSync('ed25519');
+        const spki = pair.publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+        const raw = Buffer.from(spki.subarray(spki.length - 32));
+        const hostname = `验收机-${randomUUID().slice(0, 6)}`;
+        const challenge = await request(
+          'POST',
+          '/api/v1/code/worker-devices/challenges',
+          {
+            purpose: 'initial',
+            clientRequestId: randomUUID(),
+            attemptId: randomUUID(),
+            installationPublicKey: raw.toString('base64url'),
+            hostname,
+          },
+          token
+        );
+        expect(challenge.statusCode).toBe(200);
+        const grant = WorkerDeviceChallengeGrantSchema.parse(challenge.json().data);
+        const text = decodeWorkerDeviceSigningBytes(grant.signingBytes);
+        const ctx: WorkerDeviceSigningContext = JSON.parse(text);
+        expect(buildWorkerDeviceSigningMessage(ctx)).toBe(text);
+        expect(encodeWorkerDeviceSigningBytes(ctx)).toBe(grant.signingBytes);
+        const issue = await request(
+          'POST',
+          `/api/v1/code/worker-devices/${grant.installId}/issue`,
+          {
+            expectedRevision: 0,
+            attemptId: grant.attemptId,
+            intent: 'initial',
+            hostname,
+            installationProof: {
+              challengeId: grant.challengeId,
+              signature: signEd25519(
+                null,
+                Buffer.from(grant.signingBytes, 'base64url'),
+                pair.privateKey
+              ).toString('base64url'),
+            },
+          },
+          token
+        );
+        expect(issue.statusCode).toBe(201);
+        const issued = WorkerDeviceIssueRespSchema.parse(issue.json().data);
+        const ticketRes = await request(
+          'POST',
+          `/api/v1/code/worker-devices/${issued.installId}/ticket`,
+          { expectedRevision: issued.revision, credential: issued.credential },
+          token
+        );
+        expect(ticketRes.statusCode).toBe(200);
+        const ticket = WorkerDeviceTicketRespSchema.parse(ticketRes.json().data);
+        const ws = new WebSocket(`${wsBase}/ws/worker`, {
+          headers: { 'x-worker-device-ticket': ticket.ticket },
+        });
+        const frames: ConnectedDevice['frames'] = [];
+        let resolveClosed!: (value: { code: number; reason: string }) => void;
+        const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+          resolveClosed = resolve;
+        });
+        ws.on('message', (data) => {
+          try {
+            const parsed = JSON.parse(String(data)) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+              method?: string;
+              reqId?: string;
+            };
+            frames.push(parsed);
+            if (parsed.type === 'rpc.request' && parsed.method && typeof parsed.reqId === 'string') {
+              ws.send(
+                JSON.stringify({
+                  type: 'rpc.response',
+                  reqId: parsed.reqId,
+                  ok: true,
+                  data: {
+                    authorizedDirs: [],
+                    authorizationApplied: true,
+                    status: 'recovered',
+                  },
+                })
+              );
+            }
+          } catch {
+            // 忽略
+          }
+        });
+        ws.on('close', (code, reason) => resolveClosed({ code, reason: reason.toString() }));
+        ws.on('error', () => undefined);
+        await new Promise<void>((resolve, reject) => {
+          ws.once('open', () => resolve());
+          ws.once('error', reject);
+        });
+        const receiptStoreId = randomUUID();
+        ws.send(
+          JSON.stringify({
+            type: 'worker.hello',
+            payload: {
+              installId: issued.installId,
+              nodeKey: `auth-s9-${issued.installId.slice(0, 8)}`,
+              hostname,
+              platform: 'win32',
+              agents: { codex: { ready: true, version: 'mock-s9' } },
+              authorizedDirs: [],
+              authorizationSync: 3,
+              dispatchProtocol: 1,
+              receiptStoreId,
+              contextProtocol: 1,
+            },
+          })
+        );
+        const registeredFrame = await vi.waitFor(
+          () => {
+            const frame = frames.find((item) => item.type === 'worker.registered');
+            expect(frame).toBeDefined();
+            return frame!;
+          },
+          { timeout: 5000, interval: 20 }
+        );
+        const registered = WorkerDeviceRegisteredSchema.parse(registeredFrame.payload);
+        return {
+          installId: issued.installId,
+          receiptStoreId,
+          nodeId: registered.workerNodeId,
+          ws,
+          frames,
+          closed,
+        };
+      };
+      const startWork = async (
+        token: string,
+        device: ConnectedDevice,
+        clientMsgId: string,
+        runId: string
+      ) => {
+        const project = await request(
+          'POST',
+          '/api/v1/code/projects',
+          {
+            name: `auth-s9-${clientMsgId}`,
+            absPath: `/tmp/auth-s9/${clientMsgId}`,
+            installId: device.installId,
+          },
+          token
+        );
+        expect(project.statusCode).toBe(201);
+        const session = await request(
+          'POST',
+          '/api/v1/code/sessions',
+          { projectId: project.json().data.id, agentId: 'codex' },
+          token
+        );
+        expect(session.statusCode).toBe(201);
+        const sessionId = session.json().data.id as string;
+        const content = `原始正文-${clientMsgId}`;
+        const sent = await request(
+          'POST',
+          `/api/v1/code/sessions/${sessionId}/messages`,
+          { content, clientMsgId },
+          token
+        );
+        expect(sent.statusCode).toBe(201);
+        let dispatchSeq = '';
+        await vi.waitFor(
+          () => {
+            const frame = device.frames.find(
+              (item) =>
+                item.type === 'code.run_turn' && item.payload?.clientMsgId === clientMsgId
+            );
+            expect(frame).toBeDefined();
+            dispatchSeq = String(frame!.payload!.dispatchSeq);
+          },
+          { timeout: 5000, interval: 20 }
+        );
+        device.ws.send(
+          JSON.stringify({
+            type: 'code.queue_ack',
+            payload: {
+              sessionId,
+              clientMsgId,
+              runId,
+              dispatchSeq,
+              receiptStoreId: device.receiptStoreId,
+            },
+          })
+        );
+        await vi.waitFor(
+          async () => {
+            const rows = await bundle.dbContext.query<{ dispatch_run_id: string | null }>(
+              `SELECT dispatch_run_id FROM code_messages WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+              [sessionId, clientMsgId]
+            );
+            expect(rows[0]?.dispatch_run_id).toBe(runId);
+          },
+          { timeout: 5000, interval: 20 }
+        );
+        return { sessionId, clientMsgId, content, runId };
+      };
+
+      const deviceA = await pairAndConnect(aDesktop.token);
+      const workA = await startWork(aDesktop.token, deviceA, 'sid-work-a', 'run-sid-a');
+      const invite = await request(
+        'POST',
+        '/api/v1/family/invites',
+        { expiresHours: 24, maxUses: 1 },
+        ownerAToken
+      );
+      expect(invite.statusCode).toBe(201);
+      const join = await request('POST', '/api/v1/auth/join-invite', {
+        inviteCode: invite.json().data.code,
+        username: `family_b_${randomUUID().slice(0, 6)}`,
+        displayName: '家人乙',
+        password: 'FamilyPass#2',
+        deviceType: 'web',
+      });
+      expect(join.statusCode).toBe(201);
+      const familyToken = join.json().data.accessToken as string;
+
+      // 同一主人两个桌面登录各自持不同 sid；退出 sid1 只冻结并断开设备 A，
+      // 设备 B 及其运行中旧轮保持在线运行；随后模拟中枢降级角色并观察主体级收口。
+      const aDesktop2 = await loginDesktop(usernameA, passwordA);
+      expect(aDesktop.token.length).toBeGreaterThan(0);
+      expect(aDesktop2.sid).not.toBe(aDesktop.sid);
+      const deviceB = await pairAndConnect(aDesktop2.token);
+      const workB = await startWork(aDesktop2.token, deviceB, 'sid-work-b', 'run-sid-b');
+
+      const logout1 = await request('POST', '/api/v1/auth/logout', {
+        refreshToken: aDesktop.refreshToken,
+      });
+      expect(logout1.statusCode).toBe(200);
+      await expect(deviceA.closed).resolves.toMatchObject({ code: 4001 });
+      await vi.waitFor(
+        async () => {
+          const [session] = await bundle.dbContext.query<{
+            status: string;
+            stop_epoch: string;
+            ack_epoch: string;
+            stop_run_id: string | null;
+            close_reason: string | null;
+            content: string;
+          }>(
+            `SELECT s.status, s.dispatch_stop_epoch::text AS stop_epoch,
+                    COALESCE(s.dispatch_stop_ack_epoch, 0)::text AS ack_epoch,
+                    s.dispatch_stop_run_id AS stop_run_id,
+                    m.dispatch_close_reason AS close_reason, m.content
+               FROM code_sessions s JOIN code_messages m ON m.code_session_id = s.id
+              WHERE s.id = $1::uuid AND m.client_msg_id = $2`,
+            [workA.sessionId, workA.clientMsgId]
+          );
+          expect(session).toMatchObject({
+            status: 'interrupted_offline',
+            stop_epoch: '1',
+            ack_epoch: '0',
+            stop_run_id: 'run-sid-a',
+            close_reason: 'interrupted',
+            content: workA.content,
+          });
+        },
+        { timeout: 5000, interval: 20 }
+      );
+      expect(deviceB.ws.readyState).toBe(WebSocket.OPEN);
+      const [sessionBWhileOnline] = await bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1::uuid`,
+        [workB.sessionId]
+      );
+      expect(sessionBWhileOnline?.status).toBe('running');
+      const statusB = await request(
+        'GET',
+        `/api/v1/code/worker-devices/${deviceB.installId}`,
+        undefined,
+        aDesktop2.token
+      );
+      expect(statusB.statusCode).toBe(200);
+      expect(statusB.json().data).toMatchObject({ online: true, canDispatch: true });
+      expect((await request('GET', '/api/v1/auth/me', undefined, aDesktop.token)).statusCode).toBe(401);
+      expect((await request('GET', '/api/v1/auth/me', undefined, aDesktop2.token)).statusCode).toBe(200);
+      expect((await request('POST', '/api/v1/auth/refresh', { refreshToken: aDesktop.refreshToken })).statusCode).toBe(401);
+
+      // 角色降级：中枢角色事务提交（角色变更、令牌换代、旧会话吊销）；旧身份迟到派发触发主体级失效。
+      await bundle.dbContext.withTransaction(async (tx) => {
+        await tx.query(
+          `UPDATE users SET role = 'family', token_version = token_version + 1, updated_at = NOW() WHERE id = $1::uuid`,
+          [ownerAId]
+        );
+        await tx.query(
+          `UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1::uuid AND revoked_at IS NULL`,
+          [ownerAId]
+        );
+      });
+      const deviceBFrameCountBefore = deviceB.frames.length;
+      const lateSend = await request(
+        'POST',
+        `/api/v1/code/sessions/${workB.sessionId}/messages`,
+        { content: '降级后迟到正文', clientMsgId: 'role-late-1' },
+        aDesktop2.token
+      );
+      expect(lateSend.statusCode).toBe(401);
+      await expect(deviceB.closed).resolves.toMatchObject({ code: 4001 });
+      await vi.waitFor(
+        async () => {
+          const [session] = await bundle.dbContext.query<{
+            status: string;
+            stop_epoch: string;
+            ack_epoch: string;
+            stop_run_id: string | null;
+            close_reason: string | null;
+            content: string;
+          }>(
+            `SELECT s.status, s.dispatch_stop_epoch::text AS stop_epoch,
+                    COALESCE(s.dispatch_stop_ack_epoch, 0)::text AS ack_epoch,
+                    s.dispatch_stop_run_id AS stop_run_id,
+                    m.dispatch_close_reason AS close_reason, m.content
+               FROM code_sessions s JOIN code_messages m ON m.code_session_id = s.id
+              WHERE s.id = $1::uuid AND m.client_msg_id = $2`,
+            [workB.sessionId, workB.clientMsgId]
+          );
+          expect(session).toMatchObject({
+            status: 'interrupted_offline',
+            stop_epoch: '1',
+            ack_epoch: '0',
+            stop_run_id: 'run-sid-b',
+            close_reason: 'interrupted',
+            content: workB.content,
+          });
+        },
+        { timeout: 5000, interval: 20 }
+      );
+      const newFrames = deviceB.frames
+        .slice(deviceBFrameCountBefore)
+        .filter((frame) => frame.type === 'code.run_turn' || frame.type === 'code.dispatch');
+      expect(newFrames).toEqual([]);
+      const lateMessageRows = await bundle.dbContext.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM code_messages WHERE code_session_id = $1::uuid AND client_msg_id = $2`,
+        [workB.sessionId, 'role-late-1']
+      );
+      expect(lateMessageRows[0]?.cnt).toBe('0');
+      expect(
+        (
+          await bundle.dbContext.query<{ role: string }>(
+            'SELECT role FROM users WHERE id = $1::uuid',
+            [ownerAId]
+          )
+        )[0]?.role
+      ).toBe('family');
+      const ownerAAfterDemote = await request(
+        'GET',
+        '/api/v1/family/members',
+        undefined,
+        aDesktop2.token
+      );
+      expect(ownerAAfterDemote.statusCode).toBe(401);
+      const aDesktopRefresh = await request('POST', '/api/v1/auth/refresh', {
+        refreshToken: aDesktop2.refreshToken,
+      });
+      expect(aDesktopRefresh.statusCode).toBe(401);
+      const familyMe = await request('GET', '/api/v1/auth/me', undefined, familyToken);
+      expect(familyMe.statusCode).toBe(200);
+      expect(familyMe.json().data.user.role).toBe('family');
     } finally {
       await bundle.close();
     }

@@ -896,7 +896,36 @@ export async function cancelPossiblySentQueueDispatchTx(
       RETURNING id`,
     [input.queueId, input.sessionId, input.clientMsgId, reason]
   );
-  return Boolean(canceled);
+  if (!canceled) return false;
+  // S9：可能已交接的旧输入不能再只靠取消队列项结束；为原会话建立待确认停止版本，
+  // 保留正文、原键与运输证据，等待原安装通过 stop-evidence 补交匹配的停止事实后解门。
+  await tx.query(
+    `UPDATE code_sessions s
+        SET dispatch_stop_epoch = CASE
+              WHEN COALESCE(s.dispatch_stop_epoch, 0) > COALESCE(s.dispatch_stop_ack_epoch, 0)
+                THEN s.dispatch_stop_epoch
+              ELSE COALESCE(s.dispatch_stop_epoch, 0) + 1
+            END,
+            dispatch_stop_run_id = COALESCE(
+              s.dispatch_stop_run_id,
+              s.active_run_id,
+              (SELECT m.dispatch_run_id
+                 FROM code_messages m
+                WHERE m.code_session_id = s.id AND m.client_msg_id = $2
+                LIMIT 1),
+              (SELECT r.run_id
+                 FROM code_turn_runs r
+                WHERE r.code_session_id = s.id
+                  AND r.client_msg_id = $2
+                ORDER BY r.started_at DESC
+                LIMIT 1)
+            ),
+            legacy_dispatch_fenced_at = COALESCE(s.legacy_dispatch_fenced_at, NOW()),
+            updated_at = NOW()
+      WHERE s.id = $1::uuid AND s.archived_at IS NULL`,
+    [input.sessionId, input.clientMsgId]
+  );
+  return true;
 }
 
 /**
@@ -1042,4 +1071,110 @@ export async function lockDispatchSessionWithInstall(
 ): Promise<CodeDispatchSlot | undefined> {
   await lockTargetInstallBeforeSessionSlot(tx, sessionId);
   return lockCodeDispatchSlot(tx, sessionId);
+}
+
+
+/**
+ * S9：执行许可/派发前复核当前连接仍获完整授权。
+ * 仅逐项核验当前数据代、主人桌面会话（同 sid/epoch/权限代）、active 绑定版本与节点、
+ * 未退休登录代与当前连接身份；任一项不满足都不得签发或确认执行许可。
+ */
+export async function verifyDeviceExecutionPermitEligibility(
+  db: DbContext,
+  input: {
+    installId: string;
+    ownerId: string;
+    sid: string;
+    dataEpoch: string;
+    permissionGeneration: string;
+    revision: number;
+    nodeId: string;
+    loginGeneration: string;
+  }
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const [row] = await db.query<{
+    phase: string;
+    bound_at: Date | string | null;
+    node_id: string | null;
+    revision: number;
+    owner_id: string;
+    node_install_id: string | null;
+    generation: string | null;
+    generation_retired_at: Date | string | null;
+    generation_owner_id: string | null;
+    generation_sid: string | null;
+    generation_data_epoch: string | null;
+    generation_permission_generation: string | null;
+    session_device_type: string | null;
+    session_revoked_at: Date | string | null;
+    session_data_epoch: string | null;
+    user_status: string | null;
+    user_role: string | null;
+    token_version: number | string | null;
+    permission_base: string | null;
+    current_epoch: string | null;
+  }>(
+    `SELECT b.phase, b.bound_at, b.node_id::text AS node_id, b.revision, b.owner_id::text AS owner_id,
+            n.install_id::text AS node_install_id,
+            g.generation::text AS generation, g.retired_at AS generation_retired_at,
+            g.owner_id::text AS generation_owner_id, g.sid::text AS generation_sid,
+            g.data_epoch::text AS generation_data_epoch,
+            g.permission_generation AS generation_permission_generation,
+            s.device_type AS session_device_type, s.revoked_at AS session_revoked_at,
+            s.data_epoch::text AS session_data_epoch,
+            u.status AS user_status, u.role AS user_role, u.token_version,
+            ps.generation::text AS permission_base,
+            e.data_epoch::text AS current_epoch
+       FROM worker_device_bindings b
+       LEFT JOIN worker_nodes n ON n.id = b.node_id
+       LEFT JOIN worker_device_login_generations g
+         ON g.install_id = b.install_id AND g.generation = $4::bigint
+       LEFT JOIN user_sessions s ON s.id = $3::uuid AND s.user_id = b.owner_id
+       LEFT JOIN users u ON u.id = b.owner_id
+       LEFT JOIN code_attention_permission_state ps ON ps.singleton = TRUE
+       LEFT JOIN backup_restore_data_epoch e ON e.singleton
+      WHERE b.install_id = $1::uuid AND b.owner_id = $2::uuid`,
+    [input.installId, input.ownerId, input.sid, input.loginGeneration]
+  );
+  if (!row) return { ok: false, reason: 'binding_missing' };
+  if (row.owner_id !== input.ownerId || row.phase !== 'active' || row.bound_at === null) {
+    return { ok: false, reason: 'binding_changed' };
+  }
+  if (row.node_id !== input.nodeId || row.node_install_id !== input.installId) {
+    return { ok: false, reason: 'node_mismatch' };
+  }
+  if (Number(row.revision) !== input.revision) {
+    return { ok: false, reason: 'revision_changed' };
+  }
+  if (
+    row.generation === null ||
+    row.generation_retired_at !== null ||
+    row.generation_owner_id !== input.ownerId ||
+    row.generation_sid !== input.sid ||
+    row.generation_data_epoch !== input.dataEpoch ||
+    row.generation_permission_generation !== input.permissionGeneration
+  ) {
+    return { ok: false, reason: 'login_generation_changed' };
+  }
+  if (
+    row.session_device_type !== 'desktop' ||
+    row.session_revoked_at !== null ||
+    row.session_data_epoch !== input.dataEpoch
+  ) {
+    return { ok: false, reason: 'session_changed' };
+  }
+  if (row.user_status !== 'active' || row.user_role !== 'owner' || row.token_version === null) {
+    return { ok: false, reason: 'role_changed' };
+  }
+  if (!row.permission_base || !row.current_epoch || row.current_epoch !== input.dataEpoch) {
+    return { ok: false, reason: 'data_epoch_changed' };
+  }
+  const currentPermission = computePermissionGeneration(
+    row.permission_base,
+    Number(row.token_version)
+  );
+  if (currentPermission !== input.permissionGeneration) {
+    return { ok: false, reason: 'permission_generation_changed' };
+  }
+  return { ok: true };
 }

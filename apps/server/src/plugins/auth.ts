@@ -5,7 +5,7 @@
 import type { FastifyRequest } from 'fastify';
 import { ErrorCode } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
-import { AppError, forbiddenError } from '../lib/errors.js';
+import { AppError, authRevokedError, forbiddenError } from '../lib/errors.js';
 import {
   authenticateToken,
   verifyAccessToken,
@@ -24,6 +24,18 @@ export interface AuthGuards {
   requireAuth(request: FastifyRequest): Promise<void>;
   requireOwner(request: FastifyRequest): Promise<void>;
   requireOwnerDesktop(request: FastifyRequest): Promise<void>;
+}
+
+/** S9：鉴权入口发现角色/登录会话已经失效时通知设备运行时清理旧代连接与会话。 */
+export interface AuthInvalidationEvent {
+  ownerId: string;
+  sid: string | null;
+  scope: 'owner' | 'session';
+  reason: 'role_changed' | 'session_revoked';
+}
+
+export interface AuthGuardOptions {
+  onAuthorizationInvalidated?: (event: AuthInvalidationEvent) => Promise<void> | void;
 }
 
 const LEGACY_READ_PATH = /^\/api\/v1\/code\/attention\/events\/[0-9a-f-]{36}\/read$/i;
@@ -77,10 +89,19 @@ async function readCurrentDataEpoch(dbContext: DbContext): Promise<string | null
  */
 export function createAuthGuards(
   dbContext: DbContext,
-  signingSecret: string
+  signingSecret: string,
+  options?: AuthGuardOptions
 ): AuthGuards {
   // 登记收件箱协议水位签名密钥，供 HTTP/WS 出口按当前数据库上下文签发与验签。
   registerProtocolSigningSecret(dbContext, signingSecret);
+  const notifyInvalidated = async (event: AuthInvalidationEvent): Promise<void> => {
+    if (!options?.onAuthorizationInvalidated) return;
+    try {
+      await options.onAuthorizationInvalidated(event);
+    } catch {
+      // 清理通知失败不覆盖原始鉴权拒绝，下一次请求或连接复验会继续收敛。
+    }
+  };
   const requireAuth = async (request: FastifyRequest): Promise<void> => {
     const header = request.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {
@@ -116,8 +137,66 @@ export function createAuthGuards(
       // 前任代/不明代对所有主体统一走不可自动刷新拒绝；真正同代无权稍后仍由权限门返回 403。
       if (!currentEpoch || payload.ep !== currentEpoch) throw legacyDataEpochStaleError();
     }
-    // 同代主人与家人等非主人主体继续走真实会话/权限门：停用、吊销与无权保持既有 401/403。
-    request.authUser = await authenticateToken(dbContext, token, signingSecret);
+    // 先读取签名声明用于区分真实角色变化/会话吊销；不把声明当权限依据，权限以 DB 实时值为准。
+    let payload: ReturnType<typeof verifyAccessToken> | null = null;
+    try {
+      payload = verifyAccessToken(token, signingSecret);
+    } catch {
+      payload = null;
+    }
+    let user: AuthenticatedUser;
+    try {
+      // 同代主人与家人等非主人主体继续走真实会话/权限门：停用、吊销与无权保持既有 401/403。
+      user = await authenticateToken(dbContext, token, signingSecret);
+    } catch (error) {
+      if (
+        error instanceof AppError &&
+        error.code === ErrorCode.AUTH_REVOKED &&
+        payload &&
+        typeof payload.sub === 'string'
+      ) {
+        // 角色降级通常同时递增令牌版本/吊销会话；先核对实时角色，区分主体级降级与单会话吊销。
+        let scope: 'owner' | 'session' = 'session';
+        let reason: 'role_changed' | 'session_revoked' = 'session_revoked';
+        if (typeof payload.role === 'string') {
+          try {
+            const rows = await dbContext.query<{ role: string }>(
+              'SELECT role FROM users WHERE id = $1::uuid',
+              [payload.sub]
+            );
+            if (rows[0] && rows[0].role !== payload.role) {
+              scope = 'owner';
+              reason = 'role_changed';
+            }
+          } catch {
+            // 查询失败保留会话级收敛；后续连接复验与许可续租仍会复核实时角色。
+          }
+        }
+        await notifyInvalidated({
+          ownerId: payload.sub,
+          sid: typeof payload.sid === 'string' ? payload.sid : null,
+          scope,
+          reason,
+        });
+      }
+      throw error;
+    }
+    if (
+      payload &&
+      (payload.role !== user.role ||
+        (typeof payload.sid === 'string' && user.sid && payload.sid !== user.sid))
+    ) {
+      if (typeof payload.sub === 'string') {
+        await notifyInvalidated({
+          ownerId: payload.sub,
+          sid: typeof payload.sid === 'string' ? payload.sid : null,
+          scope: 'owner',
+          reason: 'role_changed',
+        });
+      }
+      throw authRevokedError('账号角色或登录会话已变化，请重新登录');
+    }
+    request.authUser = user;
   };
 
   const requireOwner = async (request: FastifyRequest): Promise<void> => {

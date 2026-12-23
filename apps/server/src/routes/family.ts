@@ -23,6 +23,14 @@ import {
 } from '../services/authService.js';
 import type { ClientHub } from '../ws/clientHub.js';
 
+export interface FamilyRouteOptions {
+  /** S9：成员角色变化/停用/移除后同步冻结该账号名下旧设备连接与活动会话。 */
+  onUserAuthorizationInvalidated?: (input: {
+    ownerId: string;
+    reason: string;
+  }) => Promise<void> | void;
+}
+
 interface InviteDbRow {
   id: string;
   code: string;
@@ -62,7 +70,8 @@ export function registerFamilyRoutes(
   guards: AuthGuards,
   clientHub: ClientHub,
   purgeHooks: UserPurgeHook[],
-  pdfDrafts: ChatPdfDraftService
+  pdfDrafts: ChatPdfDraftService,
+  options?: FamilyRouteOptions
 ): void {
   // 列出家庭邀请码（仅主人）：默认只返回当前可用；includeHistory=1 才返回历史记录
   app.get(
@@ -220,6 +229,17 @@ export function registerFamilyRoutes(
 
       pdfDrafts.abortUser(target.id);
       clientHub.revokeUserSockets(target.id, '账号已被主人停用，已下线');
+      try {
+        await options?.onUserAuthorizationInvalidated?.({
+          ownerId: target.id,
+          reason: 'account_disabled',
+        });
+      } catch (error) {
+        app.log.warn(
+          { userId: target.id, err: error instanceof Error ? error.message : String(error) },
+          '停用成员后设备授权失效清理失败'
+        );
+      }
       return createSuccess({ userId: target.id, status: 'disabled' });
     }
   );
@@ -281,6 +301,17 @@ export function registerFamilyRoutes(
       // 事务提交后立刻向目标成员所有活跃 WebSocket 推 session.revoked 并断连
       pdfDrafts.abortUser(userId);
       clientHub.revokeUserSockets(userId, '账号已被主人移除，已下线');
+      try {
+        await options?.onUserAuthorizationInvalidated?.({
+          ownerId: userId,
+          reason: 'account_removed',
+        });
+      } catch (error) {
+        app.log.warn(
+          { userId, err: error instanceof Error ? error.message : String(error) },
+          '移除成员后设备授权失效清理失败'
+        );
+      }
 
       return createSuccess({
         userId,

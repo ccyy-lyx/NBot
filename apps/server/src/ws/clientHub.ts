@@ -814,6 +814,41 @@ export class ClientHub {
     return closedCount;
   }
 
+  /**
+   * S9：单个登录会话（sid）退出/吊销时只断开绑定该 sid 的实时连接；
+   * 其他设备/浏览器会话不受影响，先推送 session.revoked 再以 4001 关闭。
+   */
+  public revokeSessionSockets(
+    sid: string,
+    reason = '登录会话已失效，请重新登录'
+  ): number {
+    const frame = this.serializeEvent<WsRevokedPayload>('session.revoked', {
+      reason,
+    });
+    let closedCount = 0;
+    for (const entry of [...this.connections]) {
+      if (!entry.sid || entry.sid !== sid) continue;
+      closedCount += 1;
+      this.connections.delete(entry);
+      if (entry.socket.readyState === 1) {
+        entry.socket.send(frame, () => {
+          try {
+            entry.socket.close(4001, 'AUTH_REVOKED');
+          } catch {
+            // 忽略已关闭连接
+          }
+        });
+      } else {
+        try {
+          entry.socket.close(4001, 'AUTH_REVOKED');
+        } catch {
+          // 忽略已关闭连接
+        }
+      }
+    }
+    return closedCount;
+  }
+
   /** 清理长时间无心跳响应的僵尸连接，防止内存泄漏 */
   private sweepIdleConnections(): void {
     const cutoff = Date.now() - CONNECTION_IDLE_TIMEOUT_MS;

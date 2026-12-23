@@ -19,10 +19,16 @@ import { ErrorCode } from '@nbot/shared';
 import { isUniqueViolationError, type DbContext, type DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import { computePermissionGeneration } from './codeAttentionProtocol.js';
+import { withCodeNodeAuthorization } from './codeDispatchState.js';
 import {
   WorkerDeviceConnections,
+  type WorkerDeviceLiveConnection,
   type WorkerDeviceTicketRecord,
 } from './workerDeviceConnections.js';
+import {
+  WorkerDeviceRevokeReqSchema,
+  type WorkerDeviceRevokeReq,
+} from '@nbot/shared';
 
 /** 与 packages/shared/src/workerDevices.ts 保持同值的协议常量（服务端以本文件为运行事实源） */
 export const WORKER_DEVICE_PROTOCOL_VERSION = 1;
@@ -231,6 +237,25 @@ export interface WorkerDeviceStatus {
   online: boolean;
   connectionId: string | null;
   lastSeenAt: string | null;
+  /** S9：只有 active 设备在许可/授权/目录/对账全齐时为真；pending 状态省略该字段保持旧响应形状 */
+  canDispatch?: boolean;
+  /** S9：当前连接代已确认的许可序号；未确认/旧通道为 null；pending 省略 */
+  permitSequence?: number | null;
+}
+
+/** S9：Hub 运行时注入的连接许可/撤销钩子（测试或独立服务不注入时退回旧在线语义） */
+export interface WorkerDevicePairingRuntime {
+  isDeviceConnectionUsable?(installId: string, live: WorkerDeviceLiveConnection): boolean;
+  isDeviceCanDispatch?(installId: string, live: WorkerDeviceLiveConnection): boolean;
+  devicePermitSequence?(installId: string, connectionId: string): number | null;
+  beforeDeviceRevoke?(installId: string): void;
+  abortDeviceRevoke?(installId: string): void;
+  completeDeviceRevoke?(input: {
+    installId: string;
+    nodeId: string | null;
+    ownerId: string;
+    reason: string;
+  }): Promise<void>;
 }
 
 export interface WorkerDeviceChallengeGrant {
@@ -488,7 +513,7 @@ function loadEd25519PublicKey(rawPublicKey: Buffer): KeyObject | null {
 }
 
 /** 按原安装公钥使用标准库 Ed25519 验签；任何异常按验签失败处理 */
-function verifyInstallationProof(
+export function verifyInstallationProof(
   rawPublicKey: Buffer,
   signingBytes: Buffer,
   signature: Buffer
@@ -678,7 +703,8 @@ function rebuildSigningBytes(row: ChallengeRow, context: SigningContext): Buffer
 export class WorkerDevicePairingService {
   constructor(
     private readonly db: DbContext,
-    private readonly connections: WorkerDeviceConnections = new WorkerDeviceConnections()
+    private readonly connections: WorkerDeviceConnections = new WorkerDeviceConnections(),
+    private readonly runtime?: WorkerDevicePairingRuntime
   ) {}
 
   /** 列出当前主人的全部设备记录（含 pending 与 revoked 墓碑），绝不含凭证或摘要 */
@@ -715,15 +741,19 @@ export class WorkerDevicePairingService {
     // 在线只认本进程内存中的当前活连接，并要求绑定未撤销且连接代/版本与绑定行一致；
     // 断线后仅用节点历史最后见到时刻解释 lastSeenAt，绝不据历史 DB 心跳补在线。
     const live = this.connections.getLiveConnection(row.install_id);
-    const online = Boolean(
+    const usable = Boolean(
       live &&
         row.phase === 'active' &&
         row.node_id !== null &&
         live.nodeId === row.node_id &&
         live.revision === row.revision &&
-        live.ownerId === row.owner_id
+        live.ownerId === row.owner_id &&
+        (this.runtime?.isDeviceConnectionUsable
+          ? this.runtime.isDeviceConnectionUsable(row.install_id, live)
+          : true)
     );
-    return {
+    const online = usable;
+    const status: WorkerDeviceStatus = {
       installId: row.install_id,
       workerNodeId: row.node_id,
       hostname: row.hostname,
@@ -737,6 +767,180 @@ export class WorkerDevicePairingService {
           ? toIso(row.node_last_seen_at)
           : null,
     };
+    // S9：pending 响应保持原字段集（兼容已发布契约）；active/revoked 明确给出可派状态与许可序号。
+    if (row.phase !== 'pending') {
+      status.canDispatch = row.phase === 'active' && online && live
+        ? (this.runtime?.isDeviceCanDispatch
+            ? this.runtime.isDeviceCanDispatch(row.install_id, live)
+            : true)
+        : false;
+      status.permitSequence = row.phase === 'active' && online && live
+        ? (this.runtime?.devicePermitSequence
+            ? this.runtime.devicePermitSequence(row.install_id, live.connectionId)
+            : null)
+        : null;
+    }
+    return status;
+  }
+
+  /**
+   * S9：POST /:installId/revoke 单机撤销。
+   * 与派发/停证共用节点授权门：事务内锁绑定清摘要、增代写 revoked，并失效未核销挑战；
+   * 提交后立即断指定安装连接、冻结该节点旧会话，邻机与 CLI 不受影响；同已撤代重复撤销幂等。
+   */
+  async revokeDevice(
+    actor: WorkerDeviceActor,
+    installId: string,
+    input: WorkerDeviceRevokeReq
+  ): Promise<WorkerDeviceStatus> {
+    assertActor(actor);
+    const proof = WorkerDeviceRevokeReqSchema.parse(input);
+    const normalizedInstallId = installId.toLowerCase();
+    const [pre] = await this.db.query<{ owner_id: string; node_id: string | null }>(
+      `SELECT owner_id::text AS owner_id, node_id::text AS node_id
+         FROM worker_device_bindings WHERE install_id = $1::uuid`,
+      [normalizedInstallId]
+    );
+    if (!pre || pre.owner_id !== actor.ownerId) throw notFoundError();
+    const run = () => this.revokeDeviceLocked(actor, normalizedInstallId, proof, pre.node_id);
+    return pre.node_id
+      ? withCodeNodeAuthorization(this.db, pre.node_id, run)
+      : run();
+  }
+
+  private async revokeDeviceLocked(
+    actor: WorkerDeviceActor,
+    installId: string,
+    proof: WorkerDeviceRevokeReq,
+    nodeId: string | null
+  ): Promise<WorkerDeviceStatus> {
+    let committed = false;
+    try {
+      this.runtime?.beforeDeviceRevoke?.(installId);
+      await this.db.withTransaction(async (tx) => {
+        // 管理撤销允许任意有效主人会话（网页/桌面）；与签发/取票一样在锁内复核实时会话与数据代。
+        const [sessionRow] = await tx.query<{
+          revoked_at: Date | string | null;
+          session_epoch: string | null;
+          status: string;
+          role: string;
+          token_version: number;
+          permission_base: string;
+        }>(
+          `SELECT s.revoked_at, s.data_epoch::text AS session_epoch,
+                  u.status, u.role, u.token_version, ps.generation::text AS permission_base
+             FROM user_sessions s
+             JOIN users u ON u.id = s.user_id
+             CROSS JOIN code_attention_permission_state ps
+            WHERE s.id = $1::uuid AND s.user_id = $2::uuid AND ps.singleton = TRUE`,
+          [actor.sid, actor.ownerId]
+        );
+        const [epochRow] = await tx.query<{ data_epoch: string }>(
+          `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
+        );
+        const permissionGeneration = sessionRow
+          ? computePermissionGeneration(sessionRow.permission_base, Number(sessionRow.token_version))
+          : null;
+        if (
+          !sessionRow ||
+          sessionRow.revoked_at !== null ||
+          sessionRow.status !== 'active' ||
+          sessionRow.role !== 'owner' ||
+          !epochRow ||
+          sessionRow.session_epoch !== epochRow.data_epoch ||
+          epochRow.data_epoch !== actor.dataEpoch ||
+          (actor.permissionGeneration && permissionGeneration !== actor.permissionGeneration)
+        ) {
+          throw pairingError(
+            401,
+            WORKER_DEVICE_PAIRING_ERRORS.PAIRING_SESSION_FORBIDDEN,
+            'Owner session changed or is stale before revoking worker device',
+            '登录状态已变化，请重新验证身份后再试'
+          );
+        }
+        const [binding] = await tx.query<BindingRow>(
+          `SELECT ${BINDING_COLUMNS}
+             FROM worker_device_bindings b
+            WHERE b.install_id = $1::uuid AND b.owner_id = $2::uuid
+            FOR UPDATE`,
+          [installId, actor.ownerId]
+        );
+        if (!binding) throw notFoundError();
+        if (binding.phase === 'revoked') {
+          // 同已撤代（当前墓碑版本或其前一版本，覆盖并发重复撤销）幂等成功；其他旧版本仍按状态变化拒绝。
+          if (
+            proof.expectedRevision !== binding.revision &&
+            proof.expectedRevision !== binding.revision - 1
+          ) {
+            throw conflictError(
+              WORKER_DEVICE_PAIRING_ERRORS.PAIRING_REVISION_CONFLICT,
+              `Binding revision mismatch for revoked device: current ${binding.revision}, got ${proof.expectedRevision}`,
+              '设备状态已变化，请刷新当前版本后重试'
+            );
+          }
+          return;
+        }
+        if (binding.revision !== proof.expectedRevision) {
+          throw conflictError(
+            WORKER_DEVICE_PAIRING_ERRORS.PAIRING_REVISION_CONFLICT,
+            `Binding revision mismatch: expected ${binding.revision}, got ${proof.expectedRevision}`,
+            '设备状态已变化，请刷新当前版本后重试'
+          );
+        }
+        const updated = await tx.query<{ revision: number }>(
+          `UPDATE worker_device_bindings b
+              SET phase = 'revoked',
+                  revision = b.revision + 1,
+                  credential_hash = NULL,
+                  changed_at = clock_timestamp()
+            WHERE b.install_id = $1::uuid
+              AND b.owner_id = $2::uuid
+              AND b.revision = $3
+              AND b.phase <> 'revoked'
+            RETURNING b.revision`,
+          [installId, actor.ownerId, binding.revision]
+        );
+        if (!updated[0]) {
+          throw conflictError(
+            WORKER_DEVICE_PAIRING_ERRORS.PAIRING_REVISION_CONFLICT,
+            'Binding changed during revoke',
+            '设备状态已变化，请刷新当前版本后重试'
+          );
+        }
+        await tx.query(
+          `UPDATE worker_device_challenges
+              SET invalidated_at = clock_timestamp()
+            WHERE install_id = $1::uuid AND invalidated_at IS NULL`,
+          [installId]
+        );
+        await tx.query(
+          `UPDATE worker_device_stop_evidence_challenges
+              SET invalidated_at = clock_timestamp()
+            WHERE install_id = $1::uuid AND invalidated_at IS NULL`,
+          [installId]
+        );
+      });
+      committed = true;
+      // 仍在节点授权门内：提交后立即断开指定安装连接并冻结其活动会话，再释放门给后续派发。
+      await this.runtime?.completeDeviceRevoke?.({
+        installId,
+        nodeId,
+        ownerId: actor.ownerId,
+        reason: 'device_revoked',
+      });
+      const [row] = await this.db.query<BindingRow>(
+        `SELECT ${BINDING_COLUMNS}, n.last_seen_at AS node_last_seen_at
+           FROM worker_device_bindings b
+           LEFT JOIN worker_nodes n ON n.id = b.node_id
+          WHERE b.install_id = $1::uuid AND b.owner_id = $2::uuid`,
+        [installId, actor.ownerId]
+      );
+      if (!row) throw notFoundError();
+      return this.toDeviceStatus(row);
+    } catch (error) {
+      if (!committed) this.runtime?.abortDeviceRevoke?.(installId);
+      throw error;
+    }
   }
 
   /**
@@ -1966,6 +2170,13 @@ export class WorkerDevicePairingService {
         '设备状态已变化，请刷新当前版本后重试'
       );
     }
+    // S9：换发后旧停止证据挑战立即失效；原安装须以新有效 sid 重新领取挑战。
+    await tx.query(
+      `UPDATE worker_device_stop_evidence_challenges
+          SET invalidated_at = clock_timestamp()
+        WHERE install_id = $1::uuid AND invalidated_at IS NULL`,
+      [installId]
+    );
     return {
       kind: 'issued',
       httpStatus: 200,

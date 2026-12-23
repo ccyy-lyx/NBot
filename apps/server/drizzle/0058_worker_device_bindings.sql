@@ -202,3 +202,67 @@ BEGIN
     );
   END IF;
 END $$;
+
+
+-- ===== M2 S9：停工证据一次性挑战与原安装签名的停止回执 =====
+-- 停证通道只对当前 active 绑定、当前主人桌面 sid 与原安装公钥开放；挑战一次核销，回执按原输入唯一封口。
+CREATE TABLE IF NOT EXISTS worker_device_stop_evidence_challenges (
+  challenge_id UUID PRIMARY KEY,
+  install_id UUID NOT NULL REFERENCES worker_device_bindings(install_id) ON DELETE CASCADE,
+  owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sid UUID NOT NULL,
+  data_epoch UUID NOT NULL,
+  receipt_store_id UUID NOT NULL,
+  session_id UUID NOT NULL REFERENCES code_sessions(id) ON DELETE CASCADE,
+  client_msg_id VARCHAR(64) NOT NULL,
+  dispatch_seq BIGINT NOT NULL CHECK (dispatch_seq >= 0),
+  run_id VARCHAR(128) NOT NULL,
+  stop_epoch BIGINT NOT NULL CHECK (stop_epoch > 0),
+  expected_revision INTEGER NOT NULL CHECK (expected_revision > 0),
+  nonce BYTEA NOT NULL,
+  public_key_fingerprint BYTEA NOT NULL,
+  context JSONB NOT NULL,
+  signing_bytes BYTEA NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  invalidated_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT worker_device_stop_evidence_challenges_nonce_len_check
+    CHECK (octet_length(nonce) = 32),
+  CONSTRAINT worker_device_stop_evidence_challenges_fingerprint_len_check
+    CHECK (octet_length(public_key_fingerprint) = 32),
+  CONSTRAINT worker_device_stop_evidence_challenges_window_check
+    CHECK (expires_at > created_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_device_stop_evidence_challenges_install
+  ON worker_device_stop_evidence_challenges(install_id, session_id, client_msg_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS worker_device_stop_evidence_receipts (
+  receipt_id UUID PRIMARY KEY,
+  challenge_id UUID NOT NULL UNIQUE
+    REFERENCES worker_device_stop_evidence_challenges(challenge_id) ON DELETE RESTRICT,
+  install_id UUID NOT NULL REFERENCES worker_device_bindings(install_id) ON DELETE CASCADE,
+  owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES code_sessions(id) ON DELETE CASCADE,
+  client_msg_id VARCHAR(64) NOT NULL,
+  dispatch_seq BIGINT NOT NULL CHECK (dispatch_seq >= 0),
+  run_id VARCHAR(128) NOT NULL,
+  receipt_store_id UUID NOT NULL,
+  stop_epoch BIGINT NOT NULL CHECK (stop_epoch > 0),
+  stop_watermark BIGINT NOT NULL CHECK (stop_watermark > 0),
+  outcome TEXT NOT NULL CHECK (outcome IN ('interrupted', 'canceled')),
+  evidence_digest BYTEA NOT NULL,
+  submitted_sid UUID NOT NULL,
+  expected_revision INTEGER NOT NULL CHECK (expected_revision > 0),
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT worker_device_stop_evidence_receipts_input_key
+    UNIQUE (session_id, client_msg_id, dispatch_seq),
+  CONSTRAINT worker_device_stop_evidence_receipts_digest_len_check
+    CHECK (octet_length(evidence_digest) = 32),
+  CONSTRAINT worker_device_stop_evidence_receipts_watermark_check
+    CHECK (stop_watermark = stop_epoch)
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_device_stop_evidence_receipts_install
+  ON worker_device_stop_evidence_receipts(install_id, session_id, client_msg_id);
