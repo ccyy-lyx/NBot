@@ -86,13 +86,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M3` 第 3 轮落实 `NBot攻坚员` 蓝图完成（`2bcb29bb`，5 文件：卸载 `PRECOMMIT`/`FINALIZE` 留重试入口、安装校验/登记提交边界与失败回滚、`nbot-reinstall` 统一探测与 `/D=` 拒绕过；新候选 NSIS `50ebc169…`）；待第 4 轮独立双轴复审 |
-| 当前验收状态 | `进行中`（待 M3 + 整体 第 4 轮复审 → 阶段 6 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人验收） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3/整体第 3 轮 `98c0d13a…`/`8b4e1424…`、第 4 轮待锁定 |
-| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 3 轮已核销 `M3-SPEC-03`，仅余卸载重试入口与升版登记/目录 2 阻塞，经攻坚落实待第 4 轮复审 |
-| 本轮改动摘要与人工前置 | 含 R3 攻坚落实 5 文件（`2bcb29bb`）与新候选 NSIS `50ebc169…`（`NotSigned`）；V5 双实机与签名留主人验收 |
+| 最近停机模块与切片 | `M3` 第 4 轮极窄双轴复审触发 **3 轮上限熔断**（`M3-ENG-02`/`M3-SPEC-06` 累计 3 轮未清，另 `M3-ENG-06`/`M3-SPEC-07` 1 处首装崩溃换目录边缘）；22/22 常规流程与全部自动化测试已过，按硬门禁停机报主人裁决 |
+| 当前验收状态 | `受阻（熔断待拍板）`（15/15 切片已完成，候选 NSIS `50ebc169…` 与 107 路径 `14/14` `MECH-SEC-01` 误报均核验；待主人决定书面接受 2 处边缘进入阶段 6，或特批第 4 轮极窄收口；`release_ready=false`） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M3 第 4 轮指纹 `3808d01a…`、整体第 4 轮指纹 `2c69fcef…`（双双 `delivery_matched=true`） |
+| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 4 轮分稿已落盘（`M3-axis1-r4.md`、`M3-axis2-r4.md`、`整体-axis1-r4.md`、`整体-axis2-r4.md`） |
+| 本轮改动摘要与人工前置 | 代码终点 `2bcb29bb`；候选 NSIS `50ebc169…`（`NotSigned`）；熔断停机待主人裁决，且 V5 双实机与签名仍待主人验收 |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | M3 + 整体 第 4 轮极窄双轴复审（核销 `M3-ENG-02/SPEC-06`、`M3-ENG-06/SPEC-07`）→ 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
+| 下一轮续跑入口 | 按主人裁决：若书面接受 2 处安装器边缘则合并报告并进入阶段 6 `NBot交付沉淀员`；若特批 1 轮则极窄修复后复审 |
 | 更新日期 | 2026-12-23 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
@@ -120,6 +120,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | E-M3-09 | `M3-ENG-06` | `tauri.conf.json` + `installer-template.nsi` + `nbot-reinstall.nsh` 非破坏性 GUI 升版 | 第 1 轮实质回修（`e62e9560`） | 替换默认 `pages/reinstall.nsh`，定制页零 `Exec`/破坏卸载，所有 GUI 升版统一经 `PREINSTALL` 备份→`POSTINSTALL` 校验或完整回滚（407 文件哈希还原）；新候选 NSIS `823b3eea…`（405 资源/8 负例） | `../desktop-bundled-worker-review/evidence/M3/R2-fe/README.md` |
 | E-M3-10 | `M3-ENG-02` / `M3-SPEC-06` | `installer-template.nsi` + `installer-hooks.nsh` + `worker_maintenance.rs` 卸载重试闭环 | 强制升级 `NBot攻坚员`（前端模式只读 `msg_70b4d377122d`）→ 第 3 轮实质回修（`2bcb29bb`，上限终结轮） | `PRECOMMITUNINSTALL` 验净并清资料（失败完整保留 `uninstall.exe` 与 Windows 卸载登记可二次原途径重试），`FINALIZEUNINSTALL` 最后删快捷方式/登记/`uninstall.exe`/空目录/锁文件并释放；22 项真实生成 Section 流程全过 | `../desktop-bundled-worker-review/evidence/M3/R3-fe/README.md` |
 | E-M3-11 | `M3-ENG-06` / `M3-SPEC-07` | `installer-template.nsi` + `nbot-reinstall.nsh` + `worker_maintenance.rs` 升版提交边界与防改目录 | 同攻坚蓝图 → 第 2 轮实质回修（`2bcb29bb`） | `SetOutPath` 后移至 `PREINSTALL` 核验后；`VERIFYINSTALL`→`PREREGISTER` 快照→`WriteUninstaller`→`POSTINSTALL` 回读 `commit-install` 或完整回滚旧文件/旧卸载器/旧登记（fresh 失败保护用户预存文件且零登记）；统一探测跳过已有安装目录页并拒静默 `/D=` 改目录；Rust `102/102`、新候选 NSIS `50ebc169…` | `../desktop-bundled-worker-review/evidence/M3/R3-fe/README.md` |
+| E-M3-12 | `M3-ENG-02` / `M3-SPEC-06` | 第 4 轮复审触发 3 轮实质回修上限熔断 | 停机登记报主人（严禁擅自派第 4 轮） | 22/22 常规占用二次重试与回滚全过；仅源码审出两处双故障边缘：① `FINALIZE` 先注销注册表再删 `uninstall.exe`，若后者恰被占用会丢系统入口；② 首次安装写登记前崩溃、重试换另一目录时未绑定原目录可能对新目录执行 `/MIR`。已挂「需要你」卡片请主人拍板 | `M3-axis1-r4.md`、`M3-axis2-r4.md` |
 
 ### 2.3 模块基线与审查索引
 
