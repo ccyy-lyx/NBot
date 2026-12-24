@@ -423,7 +423,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 fn run_maintenance_prestop_watcher(supervisor: WorkerSupervisor, app: AppHandle) {
     use std::time::Duration;
     use worker_maintenance::{
-        default_local_app_data, maintenance_root, read_prestop_request,
+        default_local_app_data, maintenance_lock_held, maintenance_root, read_prestop_request,
         write_prestop_receipt, PreStopReceipt,
     };
     let root = maintenance_root(&default_local_app_data());
@@ -431,6 +431,12 @@ fn run_maintenance_prestop_watcher(supervisor: WorkerSupervisor, app: AppHandle)
     loop {
         match read_prestop_request(&root) {
             Ok(Some(request)) if handled.as_deref() != Some(request.maintenance_id.as_str()) => {
+                // 只有安装器仍实际持有同用户维护锁时才响应预停，避免安装器异常退出后的残留请求让旧壳误退。
+                if !maintenance_lock_held(&root) {
+                    handled = Some(request.maintenance_id.clone());
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
                 handled = Some(request.maintenance_id.clone());
                 supervisor.shutdown();
                 // 只采信 stop_taken_worker 在真实终止 Job 后核对的 active_processes 归零结果。
@@ -450,13 +456,35 @@ fn run_maintenance_prestop_watcher(supervisor: WorkerSupervisor, app: AppHandle)
                 if job_zero && written {
                     // 回执已落盘且托管子孙归零，主动请求正常退出，便于安装器核验旧壳 PID 已结束。
                     app.exit(0);
+                    break;
                 }
-                // 子孙未归零或回执写入失败：保留壳运行与失败事实，安装器会因校验不通过而中止替换。
-                break;
+                // 子孙未归零或回执写入失败：保留壳运行与失败事实，安装器会因校验不通过而中止替换；
+                // 看护线程继续运行，以便后续重试的安装器仍能收到真实回执。
             }
             _ => {
                 std::thread::sleep(Duration::from_millis(200));
             }
+        }
+    }
+}
+
+/// 启动门禁被阻断时向用户显示通俗提示（仅抑制弹窗的环境变量不影响阻断与退出码）。
+fn report_shell_startup_blocked(block: &worker_maintenance::ShellStartupBlock) {
+    let message = block.user_message();
+    eprintln!("[nbot-desktop] {message}");
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("NBOT_MAINTENANCE_GATE_SILENT").is_none() {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let caption: Vec<u16> = "NBot".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(caption.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
         }
     }
 }
@@ -472,12 +500,17 @@ fn main() {
         return;
     };
 
-    // M3/S14：单实例确认后即登记当前壳 PID 并清理陈旧预停文件，再进入 Tauri 初始化；
-    // 安装器据此判断旧壳是否在运行并写入预停请求，避免启动窗口期被误判为未运行。
-    let startup_maintenance_root =
-        worker_maintenance::maintenance_root(&worker_maintenance::default_local_app_data());
-    worker_maintenance::clear_prestop_files(&startup_maintenance_root);
-    let _ = worker_maintenance::write_shell_runtime_pid(&startup_maintenance_root);
+    // M3/S14：普通壳启动先参与同用户维护锁并校验切换记录：安装/恢复进行中、未完成记录
+    // （prepared/replacing）或损坏记录时阻断启动看护器；持锁完成校验与 PID 登记后再释放维护锁。
+    let startup_local_app_data = worker_maintenance::default_local_app_data();
+    let startup_guard = match worker_maintenance::prepare_shell_startup(&startup_local_app_data) {
+        Ok(guard) => guard,
+        Err(blocked) => {
+            report_shell_startup_blocked(&blocked);
+            std::process::exit(2);
+        }
+    };
+    drop(startup_guard);
 
     let supervisor = WorkerSupervisor::new();
     let supervisor_for_tray = supervisor.clone();

@@ -26,11 +26,13 @@ use std::thread;
 use std::time::Duration;
 use worker_maintenance::{
     acquire_maintenance_lock, build_resource_set, desktop_storage_root, is_process_alive,
-    prepare_update_switch, purge_desktop_product_data, read_prestop_request, read_prestop_receipt,
-    read_resource_set, read_switch_record, recover_interrupted_update, replace_with_rollback,
-    validate_prestop_receipt, verify_and_record_update,
+    maintenance_lock_held, prepare_private_root, prepare_shell_startup, prepare_update_switch,
+    purge_desktop_product_data, read_prestop_request, read_prestop_receipt, read_resource_set,
+    read_switch_record, recover_interrupted_update, replace_with_rollback,
+    validate_prestop_receipt, validate_switch_state_for_recovery, verify_and_record_update,
     verify_resource_set, write_prestop_receipt, write_prestop_request, MaintenanceErrorKind,
-    MaintenanceMode, PreStopReceipt, PreStopRequest, SwitchState, UNINSTALL_PROMPT_TEXT,
+    MaintenanceMode, PreStopReceipt, PreStopRequest, ShellStartupBlockKind, SwitchState,
+    UNINSTALL_PROMPT_TEXT,
 };
 use worker_pairing::{
     HubTransport, HttpRequest, HttpResponse, PairingErrorKind, PairingHooks, PairingRuntime,
@@ -1150,4 +1152,220 @@ fn offline_uninstall_purges_only_desktop_product_data_and_keeps_independent_cli(
     // 幂等：重复卸载清理不报错。
     let again = purge_desktop_product_data(&local_app_data).unwrap();
     assert!(!again.removed_existed);
+}
+
+#[test]
+fn maintenance_lock_held_reports_external_holder() {
+    let dir = TestDir::new("lock-held");
+    let maint = dir.path().join("maintenance");
+    assert!(!maintenance_lock_held(&maint));
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    assert!(maintenance_lock_held(&maint));
+    drop(lock);
+    assert!(!maintenance_lock_held(&maint));
+}
+
+#[test]
+fn shell_startup_gate_blocks_busy_incomplete_corrupt_and_allows_after_complete_recovery() {
+    let dir = TestDir::new("shell-gate");
+    let local = dir.path().join("LocalAppData");
+    let install = dir.path().join("install");
+    let maint = worker_maintenance::maintenance_root(&local);
+    make_install(&install, "0.1.0", "old");
+    let before = build_resource_set(&install, "0.1.0").unwrap();
+
+    // 1) 维护锁占用：阻断启动且不登记 PID。
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let blocked = prepare_shell_startup(&local).expect_err("lock busy must block startup");
+    assert_eq!(blocked.kind, ShellStartupBlockKind::MaintenanceInProgress);
+    assert!(!maint.join("shell-runtime.pid").exists());
+    drop(lock);
+
+    // 2) prepared / replacing / 损坏状态：均阻断启动看护器。
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(201);
+    prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    drop(lock);
+    let state_path = maint.join("switch-state.ini");
+    let prepared_text = fs::read_to_string(&state_path).unwrap();
+    assert!(prepared_text.contains("state=prepared"));
+    assert_eq!(
+        prepare_shell_startup(&local).unwrap_err().kind,
+        ShellStartupBlockKind::IncompleteSwitch
+    );
+    assert!(!maint.join("shell-runtime.pid").exists());
+
+    fs::write(&state_path, prepared_text.replace("state=prepared", "state=replacing")).unwrap();
+    assert_eq!(
+        prepare_shell_startup(&local).unwrap_err().kind,
+        ShellStartupBlockKind::IncompleteSwitch
+    );
+
+    fs::write(&state_path, "maintenanceId=broken\nstate=prepared\n").unwrap();
+    assert_eq!(
+        prepare_shell_startup(&local).unwrap_err().kind,
+        ShellStartupBlockKind::CorruptSwitchState
+    );
+
+    // 3) 恢复完整旧版本后放行：清理陈旧预停文件、登记当前 PID，持锁期间保持互斥。
+    fs::write(&state_path, &prepared_text).unwrap();
+    fs::write(install.join("nbot-desktop.exe"), b"partial-new").unwrap();
+    fs::remove_file(install.join("worker/worker.mjs")).unwrap();
+    fs::write(install.join("worker/half-new.bin"), b"half").unwrap();
+    write_file(&maint.join("prestop-request.ini"), b"maintenanceId=stale\n");
+    write_file(&maint.join("prestop-receipt.ini"), b"maintenanceId=stale\n");
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let recovered = recover_interrupted_update(&lock, &maint, &install)
+        .unwrap()
+        .expect("prepared switch record recovered");
+    assert_eq!(recovered.state, SwitchState::RolledBack);
+    verify_resource_set(&install, &before).unwrap();
+    assert!(!install.join("worker/half-new.bin").exists());
+    drop(lock);
+
+    let guard = prepare_shell_startup(&local).expect("complete recovery allows startup");
+    assert!(!maint.join("prestop-request.ini").exists());
+    assert!(!maint.join("prestop-receipt.ini").exists());
+    let pid_text = fs::read_to_string(maint.join("shell-runtime.pid")).unwrap();
+    assert_eq!(pid_text.trim(), std::process::id().to_string());
+    assert_eq!(
+        acquire_maintenance_lock(&maint).unwrap_err().kind,
+        MaintenanceErrorKind::LockBusy
+    );
+    drop(guard);
+    let reacquired = acquire_maintenance_lock(&maint).expect("startup guard released lock");
+    drop(reacquired);
+
+    // 4) committed 终态允许启动。
+    fs::write(
+        &state_path,
+        prepared_text.replace("state=prepared", "state=committed"),
+    )
+    .unwrap();
+    let guard = prepare_shell_startup(&local).expect("committed terminal state allows startup");
+    drop(guard);
+}
+
+#[test]
+fn recovery_validation_rejects_corrupt_and_unsafe_switch_paths() {
+    let dir = TestDir::new("validate-state");
+    let product = dir.path().join("com.nbot.desktop");
+    let maint = product.join("maintenance");
+    prepare_private_root(&product, &maint).unwrap();
+    assert_eq!(
+        prepare_private_root(&product, &dir.path().join("other"))
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::UnsafePath
+    );
+    let install = dir.path().join("install");
+    fs::create_dir_all(&install).unwrap();
+    assert!(validate_switch_state_for_recovery(&maint, &install)
+        .unwrap()
+        .is_none());
+
+    write_file(
+        &maint.join("switch-state.ini"),
+        b"maintenanceId=bad\nmode=update\nstate=prepared\n",
+    );
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+
+    let id = uuid_n(202);
+    let traversal = format!(
+        "maintenanceId={id}\nmode=update\nstate=prepared\noldVersion=0.1.0\nnewVersion=0.2.0\nbackupDir=..\\escape\noldResourcesFile=records\\{id}\\old-resources.json\nsnapshotMode=sha256\n"
+    );
+    fs::write(maint.join("switch-state.ini"), traversal).unwrap();
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::UnsafePath
+    );
+
+    let legacy = format!(
+        "maintenanceId={id}\nmode=update\nstate=prepared\noldVersion=0.1.0\nnewVersion=0.2.0\nbackupDir=rollback\\{id}\noldResourcesFile=\nsnapshotMode=legacy\n"
+    );
+    fs::write(maint.join("switch-state.ini"), legacy).unwrap();
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn reparse_points_are_rejected_for_startup_and_switch_paths() {
+    let dir = TestDir::new("reparse");
+    // 1) 维护目录本身是 junction → 启动门禁阻断。
+    let local = dir.path().join("LocalAppData");
+    let product = local.join("com.nbot.desktop");
+    fs::create_dir_all(&product).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let maintenance_junction = product.join("maintenance");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&maintenance_junction)
+        .arg(&elsewhere)
+        .status()
+        .expect("run mklink");
+    assert!(status.success(), "junction fixture must be created");
+    let blocked = prepare_shell_startup(&local).expect_err("junction maintenance root must be blocked");
+    assert_eq!(blocked.kind, ShellStartupBlockKind::UnsafeLayout);
+    assert!(!elsewhere.join("shell-runtime.pid").exists());
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "rmdir"])
+        .arg(&maintenance_junction)
+        .status();
+
+    // 2) 切换记录备份目录为 junction → validate_switch_state_for_recovery 拒绝。
+    let dir2 = TestDir::new("reparse-switch");
+    let product2 = dir2.path().join("com.nbot.desktop");
+    let maint2 = product2.join("maintenance");
+    prepare_private_root(&product2, &maint2).unwrap();
+    let install2 = dir2.path().join("install");
+    fs::create_dir_all(&install2).unwrap();
+    let backup_target = dir2.path().join("backup-target");
+    fs::create_dir_all(&backup_target).unwrap();
+    let rollback_junction = maint2.join("rollback");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&rollback_junction)
+        .arg(&backup_target)
+        .status()
+        .expect("run mklink rollback");
+    assert!(status.success(), "rollback junction fixture must be created");
+    let id = uuid_n(203);
+    let record = format!(
+        "maintenanceId={id}\nmode=update\nstate=prepared\noldVersion=0.1.0\nnewVersion=0.2.0\nbackupDir=rollback\\{id}\noldResourcesFile=rollback\\{id}\\old-resources.json\nsnapshotMode=sha256\n"
+    );
+    fs::write(maint2.join("switch-state.ini"), record).unwrap();
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint2, &install2)
+            .unwrap_err()
+            .kind,
+        MaintenanceErrorKind::UnsafePath
+    );
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "rmdir"])
+        .arg(&rollback_junction)
+        .status();
 }

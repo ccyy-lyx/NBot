@@ -108,13 +108,146 @@ pub fn default_local_app_data() -> PathBuf {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), MaintenanceError> {
+    reject_unsafe_existing_dir(path)?;
     fs::create_dir_all(path).map_err(|error| io_err("创建桌面维护目录失败", error))?;
+    reject_unsafe_existing_dir(path)?;
     apply_private_acl(path).map_err(|error| {
         MaintenanceError::new(
             MaintenanceErrorKind::Io,
             format!("设置桌面维护目录 ACL 失败：{:?}", error.kind),
         )
-    })
+    })?;
+    verify_private_acl(path)
+}
+
+/// 已有路径若为链接/重解析点或非目录，直接拒绝，避免沿链接创建或遍历维护目录。
+fn reject_unsafe_existing_dir(path: &Path) -> Result<(), MaintenanceError> {
+    if is_reparse_point(path)? {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "维护目录为链接或重解析点",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "维护路径不是目录",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_err("读取维护目录属性失败", error)),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_point(path: &Path) -> Result<bool, MaintenanceError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Ok(false);
+    }
+    Ok(attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_reparse_point(path: &Path) -> Result<bool, MaintenanceError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_symlink()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_err("读取路径属性失败", error)),
+    }
+}
+
+/// 私有 ACL 回读校验：保护 DACL、仅授予当前用户（或 Windows 内置别名 LA/DA），且不向 Everyone/Users/Authenticated Users 授权。
+#[cfg(target_os = "windows")]
+fn verify_private_acl(path: &Path) -> Result<(), MaintenanceError> {
+    let sid = crate::worker_storage::current_user_sid_string().map_err(|error| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::Io,
+            format!("读取当前用户 SID 失败：{:?}", error.kind),
+        )
+    })?;
+    let sddl = crate::worker_storage::read_dacl_sddl(path).map_err(|error| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::Io,
+            format!("读取维护目录 ACL 失败：{:?}", error.kind),
+        )
+    })?;
+    let grants_current_user = sddl.contains(&sid)
+        || (sid.ends_with("-500") && sddl.contains(";;;LA)"))
+        || (sid.ends_with("-512") && sddl.contains(";;;DA)"));
+    if !sddl.contains("D:P")
+        || !grants_current_user
+        || sddl.contains(";;;WD)")
+        || sddl.contains(";;;BU)")
+        || sddl.contains(";;;AU)")
+    {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "维护目录私有 ACL 校验失败",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn verify_private_acl(_path: &Path) -> Result<(), MaintenanceError> {
+    Ok(())
+}
+
+/// 创建并校验产品根与维护目录（非重解析点、仅当前用户私有 ACL），供安装器与桌面壳启动共用。
+pub fn prepare_private_root(
+    product_root: &Path,
+    maintenance_root: &Path,
+) -> Result<(), MaintenanceError> {
+    if maintenance_root != product_root.join(MAINTENANCE_DIR_NAME) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "维护目录必须位于产品根下",
+        ));
+    }
+    ensure_private_dir(product_root)?;
+    ensure_private_dir(maintenance_root)?;
+    Ok(())
+}
+
+fn reject_install_dir_reparse(install_dir: &Path) -> Result<(), MaintenanceError> {
+    if is_reparse_point(install_dir)? {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "安装目录为链接或重解析点",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_reparse_chain(root: &Path, relative: &str) -> Result<(), MaintenanceError> {
+    if is_reparse_point(root)? {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "维护目录为链接或重解析点",
+        ));
+    }
+    let mut current = root.to_path_buf();
+    for segment in relative.split('/') {
+        current.push(segment);
+        if is_reparse_point(&current)? {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::UnsafePath,
+                "维护记录路径包含链接或重解析点",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_relative(value: &str) -> Result<&str, MaintenanceError> {
@@ -142,8 +275,10 @@ fn resolve_under(root: &Path, relative: &str) -> Result<PathBuf, MaintenanceErro
             "维护记录包含不安全的相对路径",
         ));
     }
+    let safe = sanitize_relative(&normalized)?;
+    reject_reparse_chain(root, safe)?;
     let mut path = root.to_path_buf();
-    for segment in sanitize_relative(&normalized)?.split('/') {
+    for segment in safe.split('/') {
         path.push(segment);
     }
     Ok(path)
@@ -266,6 +401,151 @@ pub fn acquire_maintenance_lock(
     }
 }
 
+/// 当前是否已有其他进程持有同用户维护锁（用于旧壳预停看护判断请求是否仍有效）。
+pub fn maintenance_lock_held(maintenance_root: &Path) -> bool {
+    let path = maintenance_root.join(MAINTENANCE_LOCK_FILE);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                0xC000_0000,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        match result {
+            Ok(handle) => {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                }
+                false
+            }
+            Err(error) => {
+                let code = (error.code().0 as u32) & 0xFFFF;
+                matches!(code, 5 | 32 | 33)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// 桌面壳启动门禁阻断原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellStartupBlockKind {
+    MaintenanceInProgress,
+    IncompleteSwitch,
+    CorruptSwitchState,
+    UnsafeLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellStartupBlock {
+    pub kind: ShellStartupBlockKind,
+    pub detail: String,
+}
+
+impl ShellStartupBlock {
+    fn new(kind: ShellStartupBlockKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// 面向普通用户的通俗提示：不包含路径、记录内容或内部错误码。
+    pub fn user_message(&self) -> String {
+        match self.kind {
+            ShellStartupBlockKind::MaintenanceInProgress => {
+                "NBot 正在安装或恢复，请等待完成后再打开 NBot。".to_string()
+            }
+            ShellStartupBlockKind::IncompleteSwitch => {
+                "检测到上次 NBot 安装或恢复尚未完成，请先重新运行 NBot 安装程序完成恢复，再打开 NBot。".to_string()
+            }
+            ShellStartupBlockKind::CorruptSwitchState => {
+                "检测到损坏的 NBot 安装维护记录，已停止启动并保留现场；请重新运行 NBot 安装程序修复后再打开 NBot。".to_string()
+            }
+            ShellStartupBlockKind::UnsafeLayout => {
+                "NBot 维护目录路径不安全或私有权限校验失败，已停止启动；请重新运行 NBot 安装程序修复。".to_string()
+            }
+        }
+    }
+}
+
+/// 启动门禁通过后返回的持锁守卫：调用方在 PID 登记完成后释放，运行期不长期占用维护锁。
+#[derive(Debug)]
+pub struct ShellStartupGuard {
+    _lock: MaintenanceLock,
+}
+
+/// 普通桌面壳启动门禁：
+/// 1. 先创建/校验产品根与维护目录（非重解析点、私有 ACL）；
+/// 2. 参与同用户维护锁：安装/恢复进行中则阻断；
+/// 3. 读取切换记录：prepared/replacing 或损坏/未识别状态阻断，终态或无记录放行；
+/// 4. 持锁清理陈旧预停文件并登记当前壳 PID。
+pub fn prepare_shell_startup(
+    local_app_data_root: &Path,
+) -> Result<ShellStartupGuard, ShellStartupBlock> {
+    let product = product_root(local_app_data_root);
+    let maint = maintenance_root(local_app_data_root);
+    prepare_private_root(&product, &maint)
+        .map_err(|error| ShellStartupBlock::new(ShellStartupBlockKind::UnsafeLayout, error.detail))?;
+    let lock = match acquire_maintenance_lock(&maint) {
+        Ok(lock) => lock,
+        Err(error) if error.kind == MaintenanceErrorKind::LockBusy => {
+            return Err(ShellStartupBlock::new(
+                ShellStartupBlockKind::MaintenanceInProgress,
+                error.detail,
+            ));
+        }
+        Err(error) => {
+            return Err(ShellStartupBlock::new(
+                ShellStartupBlockKind::UnsafeLayout,
+                error.detail,
+            ));
+        }
+    };
+    match read_switch_record(&maint) {
+        Ok(None) => {}
+        Ok(Some(record)) => match record.state {
+            SwitchState::Prepared | SwitchState::Replacing => {
+                return Err(ShellStartupBlock::new(
+                    ShellStartupBlockKind::IncompleteSwitch,
+                    format!("未完成的版本切换状态：{}", record.state.as_str()),
+                ));
+            }
+            SwitchState::Committed | SwitchState::RolledBack => {}
+        },
+        Err(error) => {
+            return Err(ShellStartupBlock::new(
+                ShellStartupBlockKind::CorruptSwitchState,
+                error.detail,
+            ));
+        }
+    }
+    clear_prestop_files(&maint);
+    write_shell_runtime_pid(&maint)
+        .map_err(|error| ShellStartupBlock::new(ShellStartupBlockKind::UnsafeLayout, error.detail))?;
+    Ok(ShellStartupGuard { _lock: lock })
+}
+
 fn ensure_lock_matches(lock: &MaintenanceLock, maintenance_root: &Path) -> Result<(), MaintenanceError> {
     if lock.root() != maintenance_root {
         return Err(MaintenanceError::new(
@@ -368,6 +648,12 @@ fn copy_tree(source: &Path, target: &Path) -> Result<(), MaintenanceError> {
         .map_err(|error| io_err("读取目录条目失败", error))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        if is_reparse_point(&entry.path())? {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::UnsafePath,
+                "目录包含不支持的符号链接或重解析点",
+            ));
+        }
         let file_type = entry
             .file_type()
             .map_err(|error| io_err("读取目录条目类型失败", error))?;
@@ -396,6 +682,12 @@ fn remove_dir_contents(dir: &Path) -> Result<(), MaintenanceError> {
     {
         let entry = entry.map_err(|error| io_err("读取待清理目录条目失败", error))?;
         let path = entry.path();
+        if is_reparse_point(&path)? {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::UnsafePath,
+                "待清理目录包含不支持的符号链接或重解析点",
+            ));
+        }
         let file_type = entry
             .file_type()
             .map_err(|error| io_err("读取待清理条目类型失败", error))?;
@@ -485,6 +777,12 @@ fn collect_files(root: &Path, relative: &str, files: &mut Vec<ResourceFile>) -> 
         .map_err(|error| io_err("读取安装目录条目失败", error))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        if is_reparse_point(&entry.path())? {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::UnsafePath,
+                "安装目录包含不支持的符号链接或重解析点",
+            ));
+        }
         let file_type = entry
             .file_type()
             .map_err(|error| io_err("读取安装条目类型失败", error))?;
@@ -1019,6 +1317,123 @@ pub fn read_switch_record(maintenance_root: &Path) -> Result<Option<SwitchRecord
     Ok(Some(record))
 }
 
+fn validate_switch_record_shape(
+    maintenance_root: &Path,
+    record: &SwitchRecord,
+) -> Result<(), MaintenanceError> {
+    if record.mode == MaintenanceMode::Uninstall {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录模式无效",
+        ));
+    }
+    if record.new_version.trim().is_empty() {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录缺少新版本号",
+        ));
+    }
+    if let Some(relative) = record.backup_dir.as_deref() {
+        let resolved = resolve_under(maintenance_root, relative)?;
+        if resolved.exists() && !resolved.is_dir() {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::InvalidState,
+                "版本切换记录的旧版本备份路径不是目录",
+            ));
+        }
+    }
+    if let Some(relative) = record.old_resources_file.as_deref() {
+        let resolved = resolve_under(maintenance_root, relative)?;
+        if resolved.exists() && !resolved.is_file() {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::InvalidState,
+                "版本切换记录的旧资源集路径不是文件",
+            ));
+        }
+    }
+    if let Some(relative) = record.new_resources_file.as_deref() {
+        let _ = resolve_under(maintenance_root, relative)?;
+    }
+    match record.state {
+        SwitchState::Prepared | SwitchState::Replacing => match record.mode {
+            MaintenanceMode::Fresh => {
+                if record.backup_dir.is_some()
+                    || record.old_resources_file.is_some()
+                    || record.new_resources_file.is_some()
+                {
+                    return Err(MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "首次安装切换记录不应包含备份路径",
+                    ));
+                }
+            }
+            MaintenanceMode::Update => {
+                if record.snapshot_mode != "sha256" {
+                    return Err(MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "进行中的旧版切换记录缺少逐文件哈希快照",
+                    ));
+                }
+                let backup_relative = record.backup_dir.as_deref().ok_or_else(|| {
+                    MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "版本切换记录缺少旧版本备份路径",
+                    )
+                })?;
+                let backup_dir = resolve_under(maintenance_root, backup_relative)?;
+                if !backup_dir.is_dir() {
+                    return Err(MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "旧版本备份目录不存在",
+                    ));
+                }
+                let snapshot_relative = record.old_resources_file.as_deref().ok_or_else(|| {
+                    MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "版本切换记录缺少旧版本资源集",
+                    )
+                })?;
+                let snapshot_path = resolve_under(maintenance_root, snapshot_relative)?;
+                if !snapshot_path.is_file() {
+                    return Err(MaintenanceError::new(
+                        MaintenanceErrorKind::InvalidState,
+                        "旧版本资源快照不存在",
+                    ));
+                }
+                let _ = read_resource_set(&snapshot_path)?;
+            }
+            MaintenanceMode::Uninstall => unreachable!("已在函数开头拒绝卸载模式"),
+        },
+        SwitchState::Committed | SwitchState::RolledBack => {
+            if record.mode == MaintenanceMode::Update
+                && record.snapshot_mode != "sha256"
+                && record.snapshot_mode != "legacy"
+            {
+                return Err(MaintenanceError::new(
+                    MaintenanceErrorKind::InvalidState,
+                    "版本切换记录的快照模式无效",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 供安装钩子恢复前校验既有切换记录：缺失/终态返回 Ok；prepared/replacing 须路径安全、非重解析点且快照可读；
+/// 未识别、损坏或不安全路径一律返回错误，调用方须中止并保留现场。
+pub fn validate_switch_state_for_recovery(
+    maintenance_root: &Path,
+    install_dir: &Path,
+) -> Result<Option<SwitchRecord>, MaintenanceError> {
+    ensure_private_dir(maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
+    let Some(record) = read_switch_record(maintenance_root)? else {
+        return Ok(None);
+    };
+    validate_switch_record_shape(maintenance_root, &record)?;
+    Ok(Some(record))
+}
+
 fn append_switch_history(
     maintenance_root: &Path,
     record: &SwitchRecord,
@@ -1070,6 +1485,7 @@ pub fn prepare_update_switch(
     allow_manual_confirmation: bool,
 ) -> Result<PreparedUpdate, MaintenanceError> {
     ensure_lock_matches(lock, maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
     if !is_canonical_uuid(maintenance_id) {
         return Err(MaintenanceError::new(
             MaintenanceErrorKind::InvalidState,
@@ -1328,12 +1744,14 @@ fn recover_interrupted_update_locked(
     install_dir: &Path,
 ) -> Result<Option<SwitchRecord>, MaintenanceError> {
     ensure_lock_matches(lock, maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
     let Some(record) = read_switch_record(maintenance_root)? else {
         return Ok(None);
     };
     if !matches!(record.state, SwitchState::Prepared | SwitchState::Replacing) {
         return Ok(None);
     }
+    validate_switch_record_shape(maintenance_root, &record)?;
     let rolled = rollback_record_locked(
         maintenance_root,
         install_dir,
@@ -1476,12 +1894,44 @@ fn cli_recover(args: &[OsString]) -> Result<(), MaintenanceError> {
     Ok(())
 }
 
+fn cli_prepare_root(args: &[OsString]) -> Result<(), MaintenanceError> {
+    let product = PathBuf::from(parse_flag(args, "--product-root").ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少 --product-root")
+    })?);
+    let maintenance = PathBuf::from(parse_flag(args, "--maintenance-root").ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少 --maintenance-root")
+    })?);
+    prepare_private_root(&product, &maintenance)
+}
+
+fn cli_validate_state(args: &[OsString]) -> Result<(), MaintenanceError> {
+    let maintenance_root = PathBuf::from(parse_flag(args, "--maintenance-root").ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少 --maintenance-root")
+    })?);
+    let install_dir = PathBuf::from(parse_flag(args, "--install-dir").ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少 --install-dir")
+    })?);
+    let record = validate_switch_state_for_recovery(&maintenance_root, &install_dir)?;
+    match record {
+        Some(record) => println!(
+            "state={} mode={} maintenanceId={}",
+            record.state.as_str(),
+            record.mode.as_str(),
+            record.maintenance_id
+        ),
+        None => println!("state=none"),
+    }
+    Ok(())
+}
+
 fn run_cli(args: &[OsString]) -> i32 {
     let Some(subcommand) = args.first().map(|arg| arg.to_string_lossy().into_owned()) else {
         eprintln!("[nbot-maintenance] 缺少子命令");
         return 2;
     };
     let result = match subcommand.as_str() {
+        "prepare-root" => cli_prepare_root(args),
+        "validate-state" => cli_validate_state(args),
         "snapshot" => cli_snapshot(args),
         "verify-restore" => cli_verify_restore(args),
         "verify-and-record" => cli_verify_and_record(args),
@@ -1511,4 +1961,3 @@ pub fn try_run_cli() -> Option<i32> {
         .position(|arg| arg.to_string_lossy() == "--nbot-maintenance")?;
     Some(run_cli(&args[position + 1..]))
 }
-
