@@ -1131,14 +1131,18 @@ export function registerCodeRoutes(
   const resolveClaimTargetDevice = async (
     ownerId: string,
     installId: string,
-    db: DbContext | DbTx = dbContext
+    db: DbContext | DbTx = dbContext,
+    lockRows = false
   ): Promise<{ installId: string; nodeId: string; live: { sid: string; ownerId: string; nodeId: string } }> => {
-    const [binding] = await db.query<DeviceBindingSnapshot>(
-      `SELECT install_id::text AS install_id, owner_id::text AS owner_id, node_id::text AS node_id,
-              phase, bound_at, revision
-         FROM worker_device_bindings WHERE install_id = $1::uuid`,
-      [installId]
-    );
+    // 接管事务内以 FOR SHARE 锁住绑定行与登录行：与停用/换代/退登写入冲突，锁内复核结果保持到提交。
+    const binding = (
+      await db.query<DeviceBindingSnapshot>(
+        `SELECT install_id::text AS install_id, owner_id::text AS owner_id, node_id::text AS node_id,
+                phase, bound_at, revision
+           FROM worker_device_bindings WHERE install_id = $1::uuid${lockRows ? ' FOR SHARE' : ''}`,
+        [installId]
+      )
+    )[0];
     if (!binding || binding.owner_id !== ownerId) {
       throw new AppError({
         statusCode: 404,
@@ -1180,7 +1184,7 @@ export function registerCodeRoutes(
     }
     // 目标设备当前登录会话必须未撤销（revoked_at IS NULL），避免撤权瞬间仍被用于接管目录。
     const [session] = await db.query<{ revoked_at: Date | string | null }>(
-      `SELECT revoked_at FROM user_sessions WHERE id = $1::uuid AND user_id = $2::uuid`,
+      `SELECT revoked_at FROM user_sessions WHERE id = $1::uuid AND user_id = $2::uuid${lockRows ? ' FOR SHARE' : ''}`,
       [live.sid, ownerId]
     );
     if (!session || session.revoked_at !== null) {
@@ -1192,6 +1196,38 @@ export function registerCodeRoutes(
       });
     }
     return { installId, nodeId: binding.node_id, live: { sid: live.sid, ownerId: live.ownerId, nodeId: live.nodeId } };
+  };
+
+  /**
+   * 接管事务提交后的目录授权：调用方已持有目标节点授权门；在第二个短事务内用 FOR SHARE 复核目标登录、
+   * 设备绑定与活连接，仍有效时在锁内同步发出 projects.add_dir（锁持有到本事务结束，退登/停用/换代写入须等待）。
+   * 若提交到补发之间目标已失效（例如退登事务已在等锁），返回 false 并跳过补发，绝不向已过期/撤销连接下发授权帧。
+   */
+  const grantVerifiedClaimDirectory = async (input: {
+    ownerId: string;
+    installId: string;
+    nodeId: string;
+    absPath: string;
+  }): Promise<boolean> => {
+    try {
+      await dbContext.withTransaction(async (tx) => {
+        const target = await resolveClaimTargetDevice(input.ownerId, input.installId, tx, true);
+        if (target.nodeId !== input.nodeId) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop device binding changed',
+            userMessage: '这台电脑的配对状态已变化，请刷新后重试',
+          });
+        }
+        // 桌面设备分支在本次调用内同步完成 socket 写帧；锁持有到提交，撤销写入无法插进复核与发帧之间。
+        await workerHub.grantProjectDirectory(input.nodeId, input.absPath);
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof AppError && (error.statusCode === 404 || error.statusCode === 409)) return false;
+      throw error;
+    }
   };
 
   /** 遗留 CLI 节点判定：该节点没有任何设备绑定行（含已撤销墓碑），才允许被桌面设备接管。 */
@@ -1219,16 +1255,7 @@ export function registerCodeRoutes(
   }): Promise<{ row: ProjectRow; previousNodeId: string; alreadyOwned: boolean }> =>
     withCodeNodeAuthorization(dbContext, input.targetNodeId, async () => {
       const result = await dbContext.withTransaction(async (tx) => {
-        // 事务内重新核验绑定、活连接与登录会话，避免校验后到写入前的撤权/换代被沿用。
-        const target = await resolveClaimTargetDevice(input.ownerId, input.installId, tx);
-        if (target.nodeId !== input.targetNodeId) {
-          throw new AppError({
-            statusCode: 409,
-            code: ErrorCode.WORKER_OFFLINE,
-            message: 'Target desktop device binding changed',
-            userMessage: '这台电脑的配对状态已变化，请刷新后重试',
-          });
-        }
+        // 先锁项目行，再在锁内复核目标登录会话、设备绑定与活连接，避免读取后到提交前的撤销/换代被沿用。
         const [project] = await tx.query<ProjectRow & Record<string, unknown>>(
           `SELECT id, worker_node_id, name, abs_path, created_at
              FROM authorized_projects WHERE id = $1::uuid FOR UPDATE`,
@@ -1240,6 +1267,15 @@ export function registerCodeRoutes(
             code: ErrorCode.NOT_FOUND,
             message: `Authorized project ${input.projectId} not found`,
             userMessage: '未找到该授权项目目录',
+          });
+        }
+        const target = await resolveClaimTargetDevice(input.ownerId, input.installId, tx, true);
+        if (target.nodeId !== input.targetNodeId) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop device binding changed',
+            userMessage: '这台电脑的配对状态已变化，请刷新后重试',
           });
         }
         const previousNodeId = project.worker_node_id;
@@ -1255,6 +1291,9 @@ export function registerCodeRoutes(
             userMessage: '该目录已授权给另一台已配对的电脑，不能由这台电脑接管',
           });
         }
+        // 与旧 CLI 重连握手写入 worker_nodes 串行：旧节点行 FOR SHARE 持有到提交，
+        // 使并发重连的授权快照在提交后读取权威归属，不沿用已改绑给桌面设备的目录。
+        await tx.query('SELECT id FROM worker_nodes WHERE id = $1::uuid FOR SHARE', [previousNodeId]);
         // 严格条件 2：旧命令行节点仍在线连接时拒绝接管，避免同一工作区同时被两台电脑使用。
         if (isTargetNodeOnline(workerHub, previousNodeId)) {
           throw new AppError({
@@ -1285,7 +1324,12 @@ export function registerCodeRoutes(
         );
         return { row: updated, previousNodeId, alreadyOwned: false };
       });
-      await workerHub.grantProjectDirectory(input.targetNodeId, result.row.abs_path);
+      await grantVerifiedClaimDirectory({
+        ownerId: input.ownerId,
+        installId: input.installId,
+        nodeId: input.targetNodeId,
+        absPath: result.row.abs_path,
+      });
       return result;
     });
 
@@ -1621,13 +1665,16 @@ export function registerCodeRoutes(
                   message: 'Project directory already authorized on another node',
                   userMessage: '该目录已授权给另一台电脑，不能移到这台电脑' });
               }
+              // 与旧 CLI 重连握手写入 worker_nodes 串行：旧节点行 FOR SHARE 持有到提交，
+              // 使并发重连的授权快照在提交后读取权威归属，不沿用已改绑给桌面设备的目录。
+              await tx.query('SELECT id FROM worker_nodes WHERE id = $1::uuid FOR SHARE', [existing.worker_node_id]);
               if (isTargetNodeOnline(workerHub, existing.worker_node_id)) {
                 throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
                   message: 'Legacy CLI project directory is still online',
                   userMessage: '原命令行电脑仍在线，请先断开旧命令行后再试' });
               }
-              // 目标设备必须真实在线且登录未撤销，方可提示或执行接管。
-              const target = await resolveClaimTargetDevice(ownerId, rawInstallId, tx);
+              // 目标设备必须真实在线且登录未撤销，方可提示或执行接管；锁内复核覆盖等待项目行锁期间的撤销或换代。
+              const target = await resolveClaimTargetDevice(ownerId, rawInstallId, tx, true);
               if (target.nodeId !== nodeId) {
                 throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
                   message: 'Target desktop device binding changed', userMessage: '这台电脑的配对状态已变化，请刷新后重试' });
@@ -1662,7 +1709,17 @@ export function registerCodeRoutes(
             return { kind: 'project' as const, row: inserted, created: true as const };
           });
           if (result.kind === 'claimable') return result;
-          await workerHub.grantProjectDirectory(nodeId, result.row.abs_path);
+          if (!result.created) {
+            // 已存在路径（接管或幂等重复）：提交后在节点门内复核目标授权再补发目录授权。
+            await grantVerifiedClaimDirectory({
+              ownerId,
+              installId: rawInstallId,
+              nodeId,
+              absPath: result.row.abs_path,
+            });
+          } else {
+            await workerHub.grantProjectDirectory(nodeId, result.row.abs_path);
+          }
           return result;
         });
         if (outcome.kind === 'claimable') {
@@ -1781,10 +1838,15 @@ export function registerCodeRoutes(
       // 先核验目标设备归属当前主人、已激活且活连接在线，再判定项目是否可接管。
       const target = await resolveClaimTargetDevice(ownerId, installId);
       if (project.worker_node_id === target.nodeId) {
-        // 已归这台电脑：幂等返回并补发目录授权，不改动任何数据行。
-        await withCodeNodeAuthorization(dbContext, target.nodeId, () =>
-          workerHub.grantProjectDirectory(target.nodeId, project.abs_path)
-        );
+        // 已归这台电脑：在节点授权门内锁内复核目标授权后再补发目录授权，不改动任何数据行。
+        await withCodeNodeAuthorization(dbContext, target.nodeId, async () => {
+          await grantVerifiedClaimDirectory({
+            ownerId,
+            installId,
+            nodeId: target.nodeId,
+            absPath: project.abs_path,
+          });
+        });
         return createSuccess(await toClaimedProjectDto(project));
       }
       const claimed = await claimLegacyProjectForDevice({

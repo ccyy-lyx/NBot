@@ -12,6 +12,7 @@ import { generateKeyPairSync, randomBytes, randomUUID, sign as signEd25519, type
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import pg from 'pg';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -52,8 +53,17 @@ type WireFrame = {
 interface DeviceSocket {
   ws: WebSocket;
   frames: WireFrame[];
+  /** 本次连接已在本地应用的授权目录（模拟 Worker PathGuard）；未成功回执前不加入。 */
+  authorizedDirs: string[];
   send(type: string, payload: Record<string, unknown>): void;
   sendRpcResponse(reqId: string, data: unknown): void;
+}
+
+interface DeviceConnectOptions {
+  receiptStoreId?: string;
+  helloAuthorizedDirs?: string[];
+  /** 模拟设备端对 projects.add_dir 的处理：apply=应用并回执，ignore=收到不回执，fail=回执授权失败且不应用。 */
+  addDirPolicy?: (absPath: string, context: { reqId: string; attempt: number }) => 'apply' | 'ignore' | 'fail';
 }
 
 interface DeviceConn {
@@ -65,24 +75,52 @@ interface CliConn {
   ws: WebSocket;
   frames: WireFrame[];
   nodeId: string;
+  /** 旧命令行 Worker 当前生效的授权目录（sync_dirs 以权威快照整体替换，add_dir 增量追加）。 */
+  dirs: string[];
 }
 
 interface ClaimFixture {
   bundle: ServerBundle;
   db: ServerBundle['dbContext'];
   home: string;
+  databaseUrl: string;
   ownerId: string;
   ownerToken: string;
   desktopToken: string;
+  desktopRefreshToken: string;
   request(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: unknown, token?: string): Promise<any>;
   createFamily(): Promise<{ id: string; token: string }>;
   pairDevice(hostname?: string): Promise<PairedDevice>;
   issueTicket(device: PairedDevice): Promise<{ ticket: string; connectionId: string }>;
-  connectDevice(device: PairedDevice, ticket: string, receiptStoreId?: string): Promise<DeviceConn>;
+  connectDevice(device: PairedDevice, ticket: string, receiptStoreId?: string, options?: DeviceConnectOptions): Promise<DeviceConn>;
   connectCli(installId: string, hostname?: string): Promise<CliConn>;
   waitCliOffline(): Promise<void>;
   waitDeviceOffline(nodeId: string): Promise<void>;
   cleanup(): Promise<void>;
+}
+
+type ClaimEntry = 'claim' | 'claimLegacy';
+
+interface PgBarrier {
+  client: pg.Client;
+  pid: number;
+  released: boolean;
+  release(): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface LockWaiterSample {
+  pid: number;
+  query: string;
+  queryStart: string | null;
+  blockers: number[];
+  waitEvent: string | null;
+  locks: Array<{ locktype: string; relation: string | null; mode: string; granted: boolean }>;
+}
+
+interface ClaimHubInternals {
+  pendingDeviceDirectoryGrants: Map<string, Set<string>>;
+  pendingRpcs: Map<string, unknown>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -181,6 +219,7 @@ async function createClaimFixture(): Promise<ClaimFixture> {
     });
     expect(login.statusCode).toBe(200);
     const desktopToken = login.json().data.accessToken as string;
+    const desktopRefreshToken = login.json().data.refreshToken as string;
 
     const createFamily: ClaimFixture['createFamily'] = async () => {
       const invite = await request('POST', '/api/v1/family/invites', { expiresHours: 24, maxUses: 1 }, ownerToken);
@@ -242,10 +281,16 @@ async function createClaimFixture(): Promise<ClaimFixture> {
     const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
     const wsUrl = `${address.replace(/^http/, 'ws')}/ws/worker`;
 
-    const connectDevice: ClaimFixture['connectDevice'] = async (device, ticket, receiptStoreId = randomUUID()) => {
+    const connectDevice: ClaimFixture['connectDevice'] = async (device, ticket, receiptStoreIdOrOptions, maybeOptions) => {
+      const options: DeviceConnectOptions =
+        typeof receiptStoreIdOrOptions === 'string'
+          ? { ...(maybeOptions ?? {}), receiptStoreId: receiptStoreIdOrOptions }
+          : { ...(receiptStoreIdOrOptions ?? maybeOptions ?? {}) };
+      const receiptStoreId = options.receiptStoreId ?? randomUUID();
       const ws = new WebSocket(wsUrl, { headers: { [WORKER_DEVICE_TICKET_HEADER]: ticket } });
       const frames: WireFrame[] = [];
-      const authorizedDirs: string[] = [];
+      const authorizedDirs: string[] = [...(options.helloAuthorizedDirs ?? [])];
+      const addDirAttempts = new Map<string, number>();
       sockets.push({ ws });
       ws.on('message', (raw) => {
         try {
@@ -272,12 +317,26 @@ async function createClaimFixture(): Promise<ClaimFixture> {
               },
             }));
           }
-          // 目录授权 RPC 是真实 Worker 必答项：自动确认并回传当前已知目录，保证接管后目录同步可验证。
+          // 目录授权 RPC 是真实 Worker 必答项：按策略应用并回执当前已知目录，保证接管后目录同步可验证。
           if (parsed.type === 'rpc.request' && typeof parsed.reqId === 'string') {
             const params = parsed.params ?? {};
-            if (parsed.method === 'projects.add_dir' && typeof params.absPath === 'string' &&
-                !authorizedDirs.includes(params.absPath)) {
-              authorizedDirs.push(params.absPath);
+            if (parsed.method === 'projects.add_dir' && typeof params.absPath === 'string') {
+              const absPath = params.absPath;
+              const attempt = (addDirAttempts.get(absPath) ?? 0) + 1;
+              addDirAttempts.set(absPath, attempt);
+              const policy = options.addDirPolicy?.(absPath, { reqId: parsed.reqId, attempt }) ?? 'apply';
+              if (policy === 'ignore') return;
+              if (policy === 'fail') {
+                ws.send(JSON.stringify({
+                  type: 'rpc.response',
+                  reqId: parsed.reqId,
+                  ok: false,
+                  error: 'authorization_failed',
+                  data: { authorizedDirs: [...authorizedDirs] },
+                }));
+                return;
+              }
+              if (!authorizedDirs.includes(absPath)) authorizedDirs.push(absPath);
             }
             const dirs = parsed.method === 'projects.sync_dirs' && Array.isArray(params.authorizedDirs)
               ? params.authorizedDirs.filter((dir): dir is string => typeof dir === 'string')
@@ -301,6 +360,7 @@ async function createClaimFixture(): Promise<ClaimFixture> {
       const socket: DeviceSocket = {
         ws,
         frames,
+        authorizedDirs,
         send(type, payload) {
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type, payload }));
         },
@@ -314,7 +374,7 @@ async function createClaimFixture(): Promise<ClaimFixture> {
         hostname: device.hostname,
         platform: 'win32',
         agents: { codex: { ready: true, version: 'mock-claim' } },
-        authorizedDirs: [],
+        authorizedDirs: [...authorizedDirs],
         authorizationSync: 3,
         dispatchProtocol: 1,
         receiptStoreId,
@@ -346,8 +406,9 @@ async function createClaimFixture(): Promise<ClaimFixture> {
           if (ws.readyState !== WebSocket.OPEN || !parsed.method || !parsed.reqId) return;
           const params = parsed.params ?? {};
           if (parsed.method === 'projects.sync_dirs' && Array.isArray(params.authorizedDirs)) {
+            // 全量授权快照与真实 Worker 一致：整体替换当前授权目录，不保留已清理目录。
             const dirs = params.authorizedDirs.filter((dir): dir is string => typeof dir === 'string');
-            for (const dir of dirs) if (!cliDirs.includes(dir)) cliDirs.push(dir);
+            cliDirs.splice(0, cliDirs.length, ...dirs);
           } else if (parsed.method === 'projects.add_dir' && typeof params.absPath === 'string' &&
               !cliDirs.includes(params.absPath)) {
             cliDirs.push(params.absPath);
@@ -385,7 +446,7 @@ async function createClaimFixture(): Promise<ClaimFixture> {
         expect(workerHub.isOnline()).toBe(true);
         expect(workerHub.captureCodeDispatchConnection()).not.toBeNull();
       }, { timeout: 5000, interval: 20 });
-      return { ws, frames, nodeId: workerHub.captureCodeDispatchConnection()!.nodeId };
+      return { ws, frames, nodeId: workerHub.captureCodeDispatchConnection()!.nodeId, dirs: cliDirs };
     };
 
     const waitCliOffline: ClaimFixture['waitCliOffline'] = async () => {
@@ -406,9 +467,11 @@ async function createClaimFixture(): Promise<ClaimFixture> {
       bundle,
       db,
       home,
+      databaseUrl,
       ownerId,
       ownerToken,
       desktopToken,
+      desktopRefreshToken,
       request,
       createFamily,
       pairDevice,
@@ -484,6 +547,586 @@ async function createLegacyProject(
   expect(res.statusCode, res.body).toBe(201);
   expect(res.json().data.workerNodeId).toBe(cli.nodeId);
   return res.json().data as { id: string; workerNodeId: string };
+}
+
+function addDirFrames(socket: DeviceSocket, absPath: string): WireFrame[] {
+  return socket.frames.filter(
+    (frame) => frame.type === 'rpc.request' && frame.method === 'projects.add_dir' && frame.params?.absPath === absPath
+  );
+}
+
+function hubInternals(f: ClaimFixture): ClaimHubInternals {
+  return f.bundle.workerHub as unknown as ClaimHubInternals;
+}
+
+function pendingDirectoryGrants(f: ClaimFixture, nodeId: string): string[] {
+  return [...(hubInternals(f).pendingDeviceDirectoryGrants.get(nodeId) ?? [])];
+}
+
+/** 为隔离 PG16 用例打开独立阻塞连接；不读取/打印凭据，仅使用测试夹具库地址。 */
+async function openPgBarrier(databaseUrl: string): Promise<PgBarrier> {
+  const client = new pg.Client({ connectionString: databaseUrl });
+  await client.connect();
+  const pidResult = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+  const barrier: PgBarrier = {
+    client,
+    pid: Number(pidResult.rows[0]!.pid),
+    released: false,
+    async release() {
+      if (barrier.released) return;
+      barrier.released = true;
+      await client.query('ROLLBACK');
+    },
+    async close() {
+      if (!barrier.released) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          // 连接已关闭时忽略
+        }
+      }
+      await client.end().catch(() => undefined);
+    },
+  };
+  return barrier;
+}
+
+async function lockProjectRowForBarrier(barrier: PgBarrier, projectId: string): Promise<void> {
+  await barrier.client.query('BEGIN');
+  await barrier.client.query('SELECT id FROM authorized_projects WHERE id = $1::uuid FOR UPDATE', [projectId]);
+}
+
+/** 锁住目标节点行：接管 UPDATE 的外键检查需要目标节点 KEY SHARE，从而在提交前形成可控窗口。 */
+async function lockNodeRowForBarrier(barrier: PgBarrier, nodeId: string): Promise<void> {
+  await barrier.client.query('BEGIN');
+  await barrier.client.query('SELECT id FROM worker_nodes WHERE id = $1::uuid FOR UPDATE', [nodeId]);
+}
+
+async function sampleLockWaiters(client: pg.Client): Promise<LockWaiterSample[]> {
+  const { rows } = await client.query<{
+    pid: number;
+    query: string | null;
+    query_start: string | null;
+    blockers: number[] | null;
+    wait_event: string | null;
+    locks: Array<{ locktype: string; relation: string | null; mode: string; granted: boolean }> | null;
+  }>(
+    `SELECT a.pid, a.query, a.query_start::text AS query_start,
+            pg_blocking_pids(a.pid) AS blockers, a.wait_event,
+            (
+              SELECT json_agg(json_build_object(
+                       'locktype', l.locktype, 'relation', c.relname, 'mode', l.mode, 'granted', l.granted))
+                FROM pg_locks l
+                LEFT JOIN pg_class c ON c.oid = l.relation
+               WHERE l.pid = a.pid
+            ) AS locks
+       FROM pg_stat_activity a
+      WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()
+        AND a.wait_event_type = 'Lock'
+      ORDER BY a.pid`
+  );
+  return rows.map((row) => ({
+    pid: Number(row.pid),
+    query: row.query ?? '',
+    queryStart: row.query_start,
+    blockers: (row.blockers ?? []).map((value) => Number(value)),
+    waitEvent: row.wait_event,
+    locks: row.locks ?? [],
+  }));
+}
+
+/** 项目行 FOR UPDATE 等待：被屏障事务阻塞且已对 authorized_projects 取得 RowShareLock（或元组锁）。 */
+function isProjectRowLockWaiter(waiter: LockWaiterSample, blockerPid: number): boolean {
+  return (
+    waiter.blockers.includes(blockerPid) &&
+    waiter.locks.some(
+      (lock) =>
+        lock.relation === 'authorized_projects' &&
+        ((lock.locktype === 'relation' && lock.mode === 'RowShareLock') ||
+          (lock.locktype === 'tuple' && lock.mode === 'AccessExclusiveLock'))
+    )
+  );
+}
+
+/** 接管 UPDATE 外键等待：被屏障事务阻塞且 UPDATE 已对 authorized_projects 取得 RowExclusiveLock。 */
+function isProjectUpdateLockWaiter(waiter: LockWaiterSample, blockerPid: number): boolean {
+  return (
+    waiter.blockers.includes(blockerPid) &&
+    waiter.locks.some(
+      (lock) => lock.locktype === 'relation' && lock.relation === 'authorized_projects' && lock.mode === 'RowExclusiveLock'
+    )
+  );
+}
+
+/** 旧 CLI 握手等待：UPDATE worker_nodes 被接管事务（claimPid）的 FOR SHARE 行锁阻塞。 */
+function isWorkerNodesUpdateWaiter(waiter: LockWaiterSample, claimPid: number): boolean {
+  return (
+    waiter.blockers.includes(claimPid) &&
+    waiter.locks.some(
+      (lock) => lock.locktype === 'relation' && lock.relation === 'worker_nodes' && lock.mode === 'RowExclusiveLock'
+    )
+  );
+}
+
+/** 退登写会话等待：UPDATE user_sessions 被接管事务的 FOR SHARE 行锁阻塞。 */
+function isUserSessionsUpdateWaiter(waiter: LockWaiterSample, blockerPid: number): boolean {
+  return (
+    waiter.blockers.includes(blockerPid) &&
+    waiter.locks.some(
+      (lock) => lock.locktype === 'relation' && lock.relation === 'user_sessions' && lock.mode === 'RowExclusiveLock'
+    )
+  );
+}
+
+/** 锁等待证据摘要：pg_stat_activity.query 在扩展协议等待时可能是上一条语句，因此只以等待事件与 pg_locks 为准。 */
+function lockEvidence(waiter: LockWaiterSample): Record<string, unknown> {
+  return {
+    pid: waiter.pid,
+    waitEvent: waiter.waitEvent,
+    blockers: waiter.blockers,
+    queryStart: waiter.queryStart,
+    relationLocks: waiter.locks.filter(
+      (lock) =>
+        (lock.locktype === 'relation' || lock.locktype === 'tuple') &&
+        (lock.relation === 'authorized_projects' ||
+          lock.relation === 'worker_nodes' ||
+          lock.relation === 'user_sessions')
+    ),
+    pendingLock: waiter.locks.find((lock) => !lock.granted) ?? null,
+  };
+}
+
+async function describeWaiterLocks(client: pg.Client, last: LockWaiterSample[]): Promise<string> {
+  const details: Array<Record<string, unknown>> = [];
+  for (const waiter of last) {
+    const locks = await client.query<Record<string, unknown>>(
+      `SELECT locktype, relation::regclass::text AS relation, mode, granted, page, tuple
+         FROM pg_locks WHERE pid = $1 AND NOT granted`,
+      [waiter.pid]
+    );
+    details.push({ pid: waiter.pid, locks: locks.rows });
+  }
+  return JSON.stringify(details);
+}
+
+async function waitForLockWaiter(
+  client: pg.Client,
+  match: (waiter: LockWaiterSample) => boolean,
+  description: string,
+  timeoutMs = 5000
+): Promise<LockWaiterSample> {
+  const deadline = Date.now() + timeoutMs;
+  let last: LockWaiterSample[] = [];
+  while (Date.now() < deadline) {
+    last = await sampleLockWaiters(client);
+    const found = last.find(match);
+    if (found) return found;
+    await sleep(25);
+  }
+  const activity = await client.query<Record<string, unknown>>(
+    `SELECT pid, state, wait_event_type, wait_event, left(query, 120) AS q, pg_blocking_pids(pid) AS blockers,
+            xact_start::text AS xact_start, query_start::text AS query_start
+       FROM pg_stat_activity WHERE datname = current_database() ORDER BY pid`
+  );
+  throw new Error(
+    `等待锁等待者超时（${description}）；当前采样=${JSON.stringify(last)}；未授予锁=${await describeWaiterLocks(client, last)}；活动=${JSON.stringify(activity.rows)}`
+  );
+}
+
+/** 混合入口并发时，后来的行锁等待者会排在先到的等待者后面（blockers 指向先到者），按阻塞链归集同一项目行的全部等待者。 */
+async function projectRowLockWaiters(client: pg.Client, blockerPid: number): Promise<LockWaiterSample[]> {
+  const waiters = (await sampleLockWaiters(client)).filter((waiter) =>
+    waiter.locks.some(
+      (lock) =>
+        lock.locktype === 'tuple' &&
+        lock.relation === 'authorized_projects' &&
+        lock.mode === 'AccessExclusiveLock'
+    )
+  );
+  const reachable = new Set<number>([blockerPid]);
+  const collected: LockWaiterSample[] = [];
+  for (let round = 0; round < 4; round += 1) {
+    for (const waiter of waiters) {
+      if (collected.includes(waiter)) continue;
+      if (waiter.blockers.some((pid) => reachable.has(pid))) {
+        collected.push(waiter);
+        reachable.add(waiter.pid);
+      }
+    }
+  }
+  return collected;
+}
+
+async function waitForProjectRowWaiters(
+  client: pg.Client,
+  blockerPid: number,
+  expectedCount: number,
+  description: string,
+  timeoutMs = 5000
+): Promise<LockWaiterSample[]> {
+  const deadline = Date.now() + timeoutMs;
+  let last: LockWaiterSample[] = [];
+  while (Date.now() < deadline) {
+    last = await projectRowLockWaiters(client, blockerPid);
+    if (last.length >= expectedCount) return last;
+    await sleep(25);
+  }
+  const activity = await client.query<Record<string, unknown>>(
+    `SELECT pid, wait_event_type, wait_event, pg_blocking_pids(pid) AS blockers, left(query, 120) AS q
+       FROM pg_stat_activity WHERE datname = current_database() ORDER BY pid`
+  );
+  throw new Error(
+    `等待 ${expectedCount} 个项目行锁等待者超时（${description}）；当前采样=${JSON.stringify(last)}；活动=${JSON.stringify(activity.rows)}`
+  );
+}
+
+interface LegacyOfflineProject {
+  legacyInstallId: string;
+  legacyPath: string;
+  projectId: string;
+  cliNodeId: string;
+}
+
+/** 建好旧命令行项目并断开 CLI，供接管窗口用例在干净起点上注入竞争。 */
+async function setupLegacyOfflineProject(f: ClaimFixture, name: string): Promise<LegacyOfflineProject> {
+  const legacyInstallId = randomUUID();
+  const cli = await f.connectCli(legacyInstallId, '旧命令行主机');
+  const legacyPath = path.join(f.home, `${name}-dir`);
+  const project = await createLegacyProject(f, cli, legacyPath, name);
+  cli.ws.close();
+  await f.waitCliOffline();
+  return { legacyInstallId, legacyPath, projectId: project.id, cliNodeId: project.workerNodeId };
+}
+
+function sendClaimEntry(
+  f: ClaimFixture,
+  entry: ClaimEntry,
+  device: PairedDevice,
+  legacy: LegacyOfflineProject,
+  name: string
+): Promise<any> {
+  return entry === 'claim'
+    ? f.request('POST', `/api/v1/code/projects/${legacy.projectId}/claim`, { installId: device.installId }, f.ownerToken)
+    : f.request(
+        'POST',
+        '/api/v1/code/projects',
+        { name, absPath: legacy.legacyPath, installId: device.installId, claimLegacy: true },
+        f.ownerToken
+      );
+}
+
+/**
+ * 场景 1：在接管已读到目标登录/绑定状态、仍未提交时，通过项目行锁屏障注入目标登录会话撤销或设备换代/停用。
+ * 断言接管按实拒绝（409 WORKER_OFFLINE），原归属不变，且目标连接零 projects.add_dir；
+ * 修复前 /claim 路径会提交并下发授权帧，本用例将因 200 或多余授权帧失败。
+ */
+async function runPreCommitTargetMutationScenario(options: {
+  entry: ClaimEntry;
+  mutation: 'logout' | 'revokeBinding' | 'rotateBinding';
+}): Promise<void> {
+  const f = await makeFixture();
+  const legacy = await setupLegacyOfflineProject(f, `legacy-precommit-${options.entry}`);
+  const device = await f.pairDevice('目标桌面');
+  const conn = await f.connectDevice(device, (await f.issueTicket(device)).ticket);
+  const barrier = await openPgBarrier(f.databaseUrl);
+  try {
+    await lockProjectRowForBarrier(barrier, legacy.projectId);
+    const claimPromise = sendClaimEntry(f, options.entry, device, legacy, `legacy-precommit-${options.entry}`);
+    const waiter = await waitForLockWaiter(
+      barrier.client,
+      (w) => isProjectRowLockWaiter(w, barrier.pid),
+      '接管事务等待项目行锁'
+    );
+    let logoutPromise: Promise<any> | null = null;
+    if (options.mutation === 'logout') {
+      logoutPromise = f.request('POST', '/api/v1/auth/logout', { refreshToken: f.desktopRefreshToken });
+      const deadline = Date.now() + 3000;
+      let revoked = 0;
+      for (;;) {
+        const rows = await f.db.query<{ cnt: string | number }>(
+          'SELECT COUNT(*) AS cnt FROM user_sessions WHERE user_id = $1::uuid AND revoked_at IS NOT NULL',
+          [f.ownerId]
+        );
+        revoked = Number(rows[0]?.cnt ?? 0);
+        if (revoked > 0) break;
+        if (Date.now() > deadline) throw new Error('logout 未在锁等待窗口内提交会话撤销');
+        await sleep(20);
+      }
+      // 注入完成时接管仍在锁上排队、目标连接尚未被退出回调摘除。
+      expect(conn.socket.ws.readyState).toBe(WebSocket.OPEN);
+    } else if (options.mutation === 'revokeBinding') {
+      await f.db.query(
+        `UPDATE worker_device_bindings
+            SET phase = 'revoked', revision = revision + 1, credential_hash = NULL, changed_at = clock_timestamp()
+          WHERE install_id = $1::uuid`,
+        [device.installId]
+      );
+    } else {
+      await f.db.query(
+        `UPDATE worker_device_bindings SET revision = revision + 1, changed_at = clock_timestamp()
+          WHERE install_id = $1::uuid`,
+        [device.installId]
+      );
+    }
+    console.log(
+      '[M3-ENG-11] precommit-injection',
+      JSON.stringify({
+        entry: options.entry,
+        mutation: options.mutation,
+        blockerPid: barrier.pid,
+        waiter: lockEvidence(waiter),
+        deviceSocketOpen: conn.socket.ws.readyState === WebSocket.OPEN,
+      })
+    );
+    await barrier.release();
+    const claimRes = await claimPromise;
+    if (logoutPromise) await logoutPromise;
+    expect(claimRes.statusCode, claimRes.body).toBe(409);
+    expect(claimRes.json().error.code).toBe('WORKER_OFFLINE');
+    expect(await projectNode(f, legacy.projectId)).toBe(legacy.cliNodeId);
+    expect(addDirFrames(conn.socket, legacy.legacyPath)).toHaveLength(0);
+    if (options.mutation === 'logout') {
+      await f.waitDeviceOffline(conn.nodeId);
+      expect(conn.socket.ws.readyState).not.toBe(WebSocket.OPEN);
+    }
+    console.log(
+      '[M3-ENG-11] precommit-result',
+      JSON.stringify({
+        entry: options.entry,
+        mutation: options.mutation,
+        claimStatus: claimRes.statusCode,
+        errorCode: claimRes.json().error.code,
+        projectNode: await projectNode(f, legacy.projectId),
+        addDirFrames: addDirFrames(conn.socket, legacy.legacyPath).length,
+      })
+    );
+  } finally {
+    await barrier.close();
+  }
+}
+
+/** 读取旧 CLI 收到的全部 projects.sync_dirs 快照（每次均为整份授权目录）。 */
+function cliSyncSnapshots(cli: CliConn): string[][] {
+  return cli.frames
+    .filter((frame) => frame.type === 'rpc.request' && frame.method === 'projects.sync_dirs')
+    .map((frame) => {
+      const dirs = frame.params?.authorizedDirs;
+      return Array.isArray(dirs) ? dirs.filter((dir): dir is string => typeof dir === 'string') : [];
+    });
+}
+
+/**
+ * 场景 2a：接管读到项目后、提交前旧 CLI 完整重连上线（项目行锁窗口内）。
+ * 断言接管因旧 CLI 在线返回 409 CONFLICT，不改归属、不向目标桌面下发目录授权。
+ */
+async function runOldCliReconnectRejectScenario(): Promise<void> {
+  const f = await makeFixture();
+  const legacy = await setupLegacyOfflineProject(f, 'legacy-cli-reject');
+  const device = await f.pairDevice('目标桌面');
+  const conn = await f.connectDevice(device, (await f.issueTicket(device)).ticket);
+  const barrier = await openPgBarrier(f.databaseUrl);
+  try {
+    await lockProjectRowForBarrier(barrier, legacy.projectId);
+    const claimPromise = sendClaimEntry(f, 'claim', device, legacy, 'legacy-cli-reject');
+    const waiter = await waitForLockWaiter(
+      barrier.client,
+      (w) => isProjectRowLockWaiter(w, barrier.pid),
+      '接管事务等待项目行锁'
+    );
+    const cli = await f.connectCli(legacy.legacyInstallId, '重连旧命令行');
+    await waitForRpc(cli.frames, 'projects.sync_dirs', undefined, 5000).catch(() => null);
+    expect(f.bundle.workerHub.isOnline()).toBe(true);
+    console.log(
+      '[M3-ENG-11] old-cli-online-before-release',
+      JSON.stringify({
+        blockerPid: barrier.pid,
+        waiter: lockEvidence(waiter),
+        cliOnline: f.bundle.workerHub.isOnline(),
+        cliSyncSnapshots: cliSyncSnapshots(cli),
+      })
+    );
+    await barrier.release();
+    const claimRes = await claimPromise;
+    expect(claimRes.statusCode, claimRes.body).toBe(409);
+    expect(claimRes.json().error.code).toBe('CONFLICT');
+    expect(await projectNode(f, legacy.projectId)).toBe(legacy.cliNodeId);
+    expect(addDirFrames(conn.socket, legacy.legacyPath)).toHaveLength(0);
+    console.log(
+      '[M3-ENG-11] old-cli-reject-result',
+      JSON.stringify({
+        claimStatus: claimRes.statusCode,
+        errorCode: claimRes.json().error.code,
+        projectNode: await projectNode(f, legacy.projectId),
+        desktopAddDirFrames: addDirFrames(conn.socket, legacy.legacyPath).length,
+        cliStillHasLegacyDir: cli.dirs.includes(legacy.legacyPath),
+      })
+    );
+  } finally {
+    await barrier.close();
+  }
+}
+
+/**
+ * 场景 2b：接管已通过旧 CLI 在线检查、在 UPDATE 外键检查处等待时，旧 CLI 重连上线。
+ * 断言接管提交成功，但旧 CLI 的重连握手/授权快照必须等到提交后读取权威归属，
+ * 重连快照、当前目录与增帧均不含已改绑给桌面设备的目录（零旧 CLI 目录授权残留）。
+ */
+async function runOldCliReconnectDuringUpdateScenario(entry: ClaimEntry): Promise<void> {
+  const f = await makeFixture();
+  const name = `legacy-cli-win-${entry}`;
+  const legacy = await setupLegacyOfflineProject(f, name);
+  const device = await f.pairDevice('目标桌面');
+  const conn = await f.connectDevice(device, (await f.issueTicket(device)).ticket);
+  const barrier = await openPgBarrier(f.databaseUrl);
+  let cli: CliConn | null = null;
+  try {
+    await lockNodeRowForBarrier(barrier, conn.nodeId);
+    const claimPromise = sendClaimEntry(f, entry, device, legacy, name);
+    const claimWaiter = await waitForLockWaiter(
+      barrier.client,
+      (w) => isProjectUpdateLockWaiter(w, barrier.pid),
+      '接管 UPDATE 等待目标节点外键行锁'
+    );
+    let cliResolvedBeforeCommit = false;
+    const cliPromise = f.connectCli(legacy.legacyInstallId, '重连旧命令行').then((value) => {
+      cliResolvedBeforeCommit = true;
+      return value;
+    });
+    cliPromise.catch(() => undefined);
+    let workerNodesLockObserved: LockWaiterSample | null = null;
+    const observeDeadline = Date.now() + 2500;
+    while (Date.now() < observeDeadline && !cliResolvedBeforeCommit) {
+      try {
+        workerNodesLockObserved = await waitForLockWaiter(
+          barrier.client,
+          (w) => isWorkerNodesUpdateWaiter(w, claimWaiter.pid),
+          '旧 CLI 握手等待 worker_nodes 行锁',
+          200
+        );
+        break;
+      } catch {
+        await sleep(20);
+      }
+    }
+    let preCommitSyncSeen = false;
+    if (cliResolvedBeforeCommit) {
+      cli = await cliPromise;
+      preCommitSyncSeen = Boolean(await waitForRpc(cli.frames, 'projects.sync_dirs', undefined, 1500).catch(() => null));
+    }
+    console.log(
+      '[M3-ENG-11] old-cli-reconnect-window',
+      JSON.stringify({
+        entry,
+        blockerPid: barrier.pid,
+        claimPid: claimWaiter.pid,
+        claimWaiter: lockEvidence(claimWaiter),
+        cliResolvedBeforeCommit,
+        workerNodesLockObserved: workerNodesLockObserved ? lockEvidence(workerNodesLockObserved) : null,
+        preCommitSyncSnapshotSeen: preCommitSyncSeen,
+      })
+    );
+    await barrier.release();
+    const claimRes = await claimPromise;
+    if (!cli) cli = await cliPromise;
+    await waitForRpc(cli.frames, 'projects.sync_dirs', undefined, 5000).catch(() => null);
+    await vi.waitFor(() => {
+      expect(f.bundle.workerHub.isQueueDispatchReady()).toBe(true);
+    }, { timeout: 5000, interval: 20 }).catch(() => undefined);
+    const syncSnapshots = cliSyncSnapshots(cli);
+    const cliAddDirPaths = cli.frames
+      .filter((frame) => frame.type === 'rpc.request' && frame.method === 'projects.add_dir')
+      .map((frame) => String(frame.params?.absPath ?? ''));
+    expect(claimRes.statusCode, claimRes.body).toBe(200);
+    expect(claimRes.json().data.workerNodeId).toBe(conn.nodeId);
+    expect(await projectNode(f, legacy.projectId)).toBe(conn.nodeId);
+    const winnerAddDirs = addDirFrames(conn.socket, legacy.legacyPath);
+    await waitForRpc(conn.socket.frames, 'projects.add_dir', (params) => params.absPath === legacy.legacyPath);
+    expect(winnerAddDirs.length).toBeGreaterThanOrEqual(1);
+    expect(syncSnapshots.length).toBeGreaterThan(0);
+    expect(syncSnapshots.every((dirs) => !dirs.includes(legacy.legacyPath))).toBe(true);
+    expect(cli.dirs).not.toContain(legacy.legacyPath);
+    expect(cliAddDirPaths).not.toContain(legacy.legacyPath);
+    console.log(
+      '[M3-ENG-11] old-cli-residue',
+      JSON.stringify({
+        entry,
+        claimStatus: claimRes.statusCode,
+        syncSnapshotCount: syncSnapshots.length,
+        syncSnapshotsContainingLegacyPath: syncSnapshots.filter((dirs) => dirs.includes(legacy.legacyPath)).length,
+        cliDirsContainingLegacyPath: cli.dirs.includes(legacy.legacyPath),
+        cliAddDirCountForLegacyPath: cliAddDirPaths.filter((p) => p === legacy.legacyPath).length,
+        winnerAddDirFrames: winnerAddDirs.length,
+        projectNode: await projectNode(f, legacy.projectId),
+      })
+    );
+  } finally {
+    await barrier.close();
+  }
+}
+
+/**
+ * 场景 1b：接管已完成目标复核并在 UPDATE 外键检查处等待时注入退登。
+ * 接管事务已持有目标会话 FOR SHARE，退登写必须等提交；提交后补发目录授权前再次锁内复核，
+ * 退登写入先于复核生效时跳过补发，绝不向已撤销连接下发 projects.add_dir。
+ */
+async function runPostValidationRevocationScenario(entry: ClaimEntry): Promise<void> {
+  const f = await makeFixture();
+  const name = `legacy-post-validation-${entry}`;
+  const legacy = await setupLegacyOfflineProject(f, name);
+  const device = await f.pairDevice('目标桌面');
+  const conn = await f.connectDevice(device, (await f.issueTicket(device)).ticket);
+  const barrier = await openPgBarrier(f.databaseUrl);
+  try {
+    await lockNodeRowForBarrier(barrier, conn.nodeId);
+    const claimPromise = sendClaimEntry(f, entry, device, legacy, name);
+    const claimWaiter = await waitForLockWaiter(
+      barrier.client,
+      (w) => isProjectUpdateLockWaiter(w, barrier.pid),
+      '接管 UPDATE 等待目标节点外键行锁'
+    );
+    const logoutPromise = f.request('POST', '/api/v1/auth/logout', { refreshToken: f.desktopRefreshToken });
+    // 修复后接管事务持有登录会话 FOR SHARE，退登写必须排队等待；未加锁时观察不到该等待，放行后仍会暴露向已撤销连接下发授权帧的禁止结果。
+    const logoutWaiter = await waitForLockWaiter(
+      barrier.client,
+      (w) => isUserSessionsUpdateWaiter(w, claimWaiter.pid),
+      '退登写等待接管事务的登录会话 FOR SHARE 锁',
+      1500
+    ).catch(() => null);
+    console.log(
+      '[M3-ENG-11] post-validation-revocation-window',
+      JSON.stringify({
+        entry,
+        blockerPid: barrier.pid,
+        claimWaiter: lockEvidence(claimWaiter),
+        logoutWaiter: logoutWaiter ? lockEvidence(logoutWaiter) : null,
+        logoutWriteBlockedByClaim: Boolean(logoutWaiter),
+        deviceSocketOpen: conn.socket.ws.readyState === WebSocket.OPEN,
+      })
+    );
+    await barrier.release();
+    const claimRes = await claimPromise;
+    await logoutPromise;
+    expect(claimRes.statusCode, claimRes.body).toBe(200);
+    expect(await projectNode(f, legacy.projectId)).toBe(conn.nodeId);
+    await f.waitDeviceOffline(conn.nodeId);
+    const addDirs = addDirFrames(conn.socket, legacy.legacyPath);
+    expect(addDirs).toHaveLength(0);
+    expect(pendingDirectoryGrants(f, conn.nodeId)).toHaveLength(0);
+    expect(conn.socket.ws.readyState).not.toBe(WebSocket.OPEN);
+    console.log(
+      '[M3-ENG-11] post-validation-revocation-result',
+      JSON.stringify({
+        entry,
+        claimStatus: claimRes.statusCode,
+        projectNode: await projectNode(f, legacy.projectId),
+        addDirFramesToRevokedConnection: addDirs.length,
+        pendingGrantsAfter: pendingDirectoryGrants(f, conn.nodeId).length,
+        deviceSocketClosed: conn.socket.ws.readyState !== WebSocket.OPEN,
+      })
+    );
+  } finally {
+    await barrier.close();
+  }
 }
 
 describe('V5-WIN-02 旧命令行工作区接管与纯桌面远程链路', () => {
@@ -1027,5 +1670,333 @@ describe('V5-WIN-02 旧命令行工作区接管与纯桌面远程链路', () => 
     await f.waitDeviceOffline(conn2.nodeId);
     const summaryNone = await f.request('GET', '/api/v1/code/status', undefined, f.ownerToken);
     expect(summaryNone.json().data).toMatchObject({ online: false, onlineDeviceInstallIds: [], preferredInstallId: null });
+  }, 90_000);
+});
+
+describe.skipIf(!process.env.NBOT_DISPATCH_TEST_POSTGRES_URL)(
+  'M3-ENG-11 可控屏障：提交前撤销/换代与旧 CLI 重连（隔离 PG16）',
+  () => {
+    it('提交前目标登录会话撤销：/claim 与 claimLegacy 在锁内复核拒绝，不改归属且零目录授权帧', async () => {
+      for (const entry of ['claim', 'claimLegacy'] as const) {
+        await runPreCommitTargetMutationScenario({ entry, mutation: 'logout' });
+      }
+    }, 120_000);
+
+    it('提交前目标设备换代/停用：/claim 与 claimLegacy 均按实拒绝，不改归属且零目录授权帧', async () => {
+      await runPreCommitTargetMutationScenario({ entry: 'claim', mutation: 'revokeBinding' });
+      await runPreCommitTargetMutationScenario({ entry: 'claimLegacy', mutation: 'rotateBinding' });
+    }, 120_000);
+
+    it('旧 CLI 在项目行锁窗口内重连上线：接管按 409 CONFLICT 拒绝，原归属与目标连接零副作用', async () => {
+      await runOldCliReconnectRejectScenario();
+    }, 90_000);
+
+    it('提交后才注入退登：接管提交成功但不向已撤销连接下发 projects.add_dir', async () => {
+      for (const entry of ['claim', 'claimLegacy'] as const) {
+        await runPostValidationRevocationScenario(entry);
+      }
+    }, 120_000);
+
+    it('旧 CLI 在接管 UPDATE 前重连：worker_nodes 行锁令重连等到提交后，重连授权快照零残留', async () => {
+      for (const entry of ['claim', 'claimLegacy'] as const) {
+        await runOldCliReconnectDuringUpdateScenario(entry);
+      }
+    }, 120_000);
+  }
+);
+
+describe('M3-ENG-11 接管关键窗口：提交后断线/首次授权失败与混合入口并发（PG16 屏障 + PGlite 同套件）', () => {
+  it('提交后、目录授权回执前断线：新连接重连后经权威授权收敛且仅一次有效授权，可正常建会话发消息', async () => {
+    const f = await makeFixture();
+    const legacy = await setupLegacyOfflineProject(f, 'legacy-disconnect');
+    const device = await f.pairDevice('目标桌面');
+    const firstTicket = await f.issueTicket(device);
+    // 首次连接收到 projects.add_dir 后不回执，模拟目录授权回执前断线。
+    const conn1 = await f.connectDevice(device, firstTicket.ticket, undefined, {
+      addDirPolicy: () => 'ignore',
+    });
+    const claimRes = await f.request(
+      'POST',
+      `/api/v1/code/projects/${legacy.projectId}/claim`,
+      { installId: device.installId },
+      f.ownerToken
+    );
+    expect(claimRes.statusCode, claimRes.body).toBe(200);
+    expect(await projectNode(f, legacy.projectId)).toBe(conn1.nodeId);
+    const firstAddDir = await waitForRpc(
+      conn1.socket.frames,
+      'projects.add_dir',
+      (params) => params.absPath === legacy.legacyPath
+    );
+    expect(firstAddDir.reqId).toBeTruthy();
+    // 事务已提交、目录授权请求已到旧连接，但回执未确认前不得视为已应用，待补偿必须保留。
+    expect(conn1.socket.authorizedDirs).not.toContain(legacy.legacyPath);
+    expect(pendingDirectoryGrants(f, conn1.nodeId)).toContain(legacy.legacyPath);
+    const firstConnectionId = f.bundle.workerHub.getLiveDeviceConnection(device.installId)?.connectionId;
+    expect(firstConnectionId).toBeTruthy();
+
+    conn1.socket.ws.close();
+    await f.waitDeviceOffline(conn1.nodeId);
+    expect(pendingDirectoryGrants(f, conn1.nodeId)).toContain(legacy.legacyPath);
+
+    const secondTicket = await f.issueTicket(device);
+    const conn2 = await f.connectDevice(device, secondTicket.ticket);
+    const secondConnectionId = f.bundle.workerHub.getLiveDeviceConnection(device.installId)?.connectionId;
+    expect(secondConnectionId).toBeTruthy();
+    expect(secondConnectionId).not.toBe(firstConnectionId);
+    const secondAddDir = await waitForRpc(
+      conn2.socket.frames,
+      'projects.add_dir',
+      (params) => params.absPath === legacy.legacyPath
+    );
+    expect(secondAddDir.reqId).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(pendingDirectoryGrants(f, conn2.nodeId)).toHaveLength(0);
+      expect(conn2.socket.authorizedDirs).toContain(legacy.legacyPath);
+    }, { timeout: 5000, interval: 20 });
+    await sleep(350);
+
+    const newAddDirs = addDirFrames(conn2.socket, legacy.legacyPath);
+    expect(newAddDirs).toHaveLength(1);
+    expect(addDirFrames(conn1.socket, legacy.legacyPath)).toHaveLength(1);
+    expect(conn1.socket.authorizedDirs).not.toContain(legacy.legacyPath);
+    expect(conn1.socket.ws.readyState).not.toBe(WebSocket.OPEN);
+    expect(await projectNode(f, legacy.projectId)).toBe(conn2.nodeId);
+    expect(pendingDirectoryGrants(f, conn2.nodeId)).toHaveLength(0);
+
+    const sessionRes = await f.request(
+      'POST',
+      '/api/v1/code/sessions',
+      { projectId: legacy.projectId, agentId: 'codex', permissionMode: 'full' },
+      f.ownerToken
+    );
+    expect(sessionRes.statusCode, sessionRes.body).toBe(201);
+    const sessionId = sessionRes.json().data.id as string;
+    expect(await sessionNode(f, sessionId)).toBe(conn2.nodeId);
+    const sendRes = await f.request(
+      'POST',
+      `/api/v1/code/sessions/${sessionId}/messages`,
+      { content: '断线重连后继续任务', clientMsgId: 'claim-reconnect-disconnect-1' },
+      f.ownerToken
+    );
+    expect(sendRes.statusCode, sendRes.body).toBe(201);
+    const runFrame = await waitForFrame(
+      conn2.socket.frames,
+      'code.run_turn',
+      (frame) => frame.payload?.clientMsgId === 'claim-reconnect-disconnect-1'
+    );
+    expect(runFrame.payload?.sessionId).toBe(sessionId);
+    expect(conn1.socket.frames.some((frame) => frame.type === 'code.run_turn')).toBe(false);
+    console.log(
+      '[M3-ENG-11] reconnect-converge-disconnect',
+      JSON.stringify({
+        firstConnectionId,
+        secondConnectionId,
+        oldAddDirFrames: addDirFrames(conn1.socket, legacy.legacyPath).length,
+        newAddDirFrames: newAddDirs.length,
+        oldAppliedLegacyDir: conn1.socket.authorizedDirs.includes(legacy.legacyPath),
+        newAuthorizedDirs: [...conn2.socket.authorizedDirs],
+        pendingAfterReconnectAck: pendingDirectoryGrants(f, conn2.nodeId).length,
+        projectNode: await projectNode(f, legacy.projectId),
+        runTurnOnNewConnection: runFrame.payload?.clientMsgId,
+      })
+    );
+  }, 90_000);
+
+  it('提交后首次目录授权失败：保留待补偿，新连接重连仅补发一次成功，旧连接零副作用', async () => {
+    const f = await makeFixture();
+    const legacy = await setupLegacyOfflineProject(f, 'legacy-auth-fail');
+    const device = await f.pairDevice('目标桌面');
+    const firstTicket = await f.issueTicket(device);
+    // 首次连接收到 projects.add_dir 后回执授权失败（不应用目录）。
+    const conn1 = await f.connectDevice(device, firstTicket.ticket, undefined, {
+      addDirPolicy: () => 'fail',
+    });
+    const claimRes = await f.request(
+      'POST',
+      `/api/v1/code/projects/${legacy.projectId}/claim`,
+      { installId: device.installId },
+      f.ownerToken
+    );
+    expect(claimRes.statusCode, claimRes.body).toBe(200);
+    const firstAddDir = await waitForRpc(
+      conn1.socket.frames,
+      'projects.add_dir',
+      (params) => params.absPath === legacy.legacyPath
+    );
+    const firstReqId = String(firstAddDir.reqId);
+    await vi.waitFor(() => {
+      expect(hubInternals(f).pendingRpcs.has(firstReqId)).toBe(false);
+    }, { timeout: 3000, interval: 20 });
+    // 首次授权失败已被处理：待补偿保留，旧连接没有应用该目录。
+    expect(pendingDirectoryGrants(f, conn1.nodeId)).toContain(legacy.legacyPath);
+    expect(conn1.socket.authorizedDirs).not.toContain(legacy.legacyPath);
+    const oldConnectionId = f.bundle.workerHub.getLiveDeviceConnection(device.installId)?.connectionId;
+
+    const oldClosed = new Promise<void>((resolve) => {
+      if (conn1.socket.ws.readyState === WebSocket.CLOSED) resolve();
+      else conn1.socket.ws.once('close', () => resolve());
+    });
+    const newTicket = await f.issueTicket(device);
+    const conn2 = await f.connectDevice(device, newTicket.ticket);
+    const newConnectionId = f.bundle.workerHub.getLiveDeviceConnection(device.installId)?.connectionId;
+    expect(newConnectionId).toBeTruthy();
+    expect(newConnectionId).not.toBe(oldConnectionId);
+    await oldClosed;
+    expect(conn1.socket.ws.readyState).toBe(WebSocket.CLOSED);
+
+    const secondAddDir = await waitForRpc(
+      conn2.socket.frames,
+      'projects.add_dir',
+      (params) => params.absPath === legacy.legacyPath
+    );
+    expect(secondAddDir.reqId).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(pendingDirectoryGrants(f, conn2.nodeId)).toHaveLength(0);
+      expect(conn2.socket.authorizedDirs).toContain(legacy.legacyPath);
+    }, { timeout: 5000, interval: 20 });
+    await sleep(350);
+
+    const newAddDirs = addDirFrames(conn2.socket, legacy.legacyPath);
+    expect(newAddDirs).toHaveLength(1);
+    expect(addDirFrames(conn1.socket, legacy.legacyPath)).toHaveLength(1);
+    expect(conn1.socket.authorizedDirs).not.toContain(legacy.legacyPath);
+    expect(pendingDirectoryGrants(f, conn2.nodeId)).toHaveLength(0);
+    expect(await projectNode(f, legacy.projectId)).toBe(conn2.nodeId);
+
+    const sessionRes = await f.request(
+      'POST',
+      '/api/v1/code/sessions',
+      { projectId: legacy.projectId, agentId: 'codex', permissionMode: 'full' },
+      f.ownerToken
+    );
+    expect(sessionRes.statusCode, sessionRes.body).toBe(201);
+    const sessionId = sessionRes.json().data.id as string;
+    expect(await sessionNode(f, sessionId)).toBe(conn2.nodeId);
+    const sendRes = await f.request(
+      'POST',
+      `/api/v1/code/sessions/${sessionId}/messages`,
+      { content: '首次授权失败重连后任务', clientMsgId: 'claim-reconnect-fail-1' },
+      f.ownerToken
+    );
+    expect(sendRes.statusCode, sendRes.body).toBe(201);
+    const runFrame = await waitForFrame(
+      conn2.socket.frames,
+      'code.run_turn',
+      (frame) => frame.payload?.clientMsgId === 'claim-reconnect-fail-1'
+    );
+    expect(runFrame.payload?.sessionId).toBe(sessionId);
+    expect(conn1.socket.frames.some((frame) => frame.type === 'code.run_turn')).toBe(false);
+    console.log(
+      '[M3-ENG-11] reconnect-converge-first-failure',
+      JSON.stringify({
+        oldConnectionId,
+        newConnectionId,
+        oldAddDirFrames: addDirFrames(conn1.socket, legacy.legacyPath).length,
+        newAddDirFrames: newAddDirs.length,
+        oldAppliedLegacyDir: conn1.socket.authorizedDirs.includes(legacy.legacyPath),
+        newAuthorizedDirs: [...conn2.socket.authorizedDirs],
+        pendingAfterReconnectAck: pendingDirectoryGrants(f, conn2.nodeId).length,
+        projectNode: await projectNode(f, legacy.projectId),
+        runTurnOnNewConnection: runFrame.payload?.clientMsgId,
+      })
+    );
+  }, 90_000);
+
+  it('混合入口并发接管同一旧 CLI 工作区：显式锁等待窗口重叠，恰好一胜一败、败方零授权帧、DB 仅胜者一条记录', async () => {
+    const f = await makeFixture();
+    const name = 'legacy-mixed-race';
+    const legacy = await setupLegacyOfflineProject(f, name);
+    const device1 = await f.pairDevice('混合并发桌面-1');
+    const device2 = await f.pairDevice('混合并发桌面-2');
+    const conn1 = await f.connectDevice(device1, (await f.issueTicket(device1)).ticket);
+    const conn2 = await f.connectDevice(device2, (await f.issueTicket(device2)).ticket);
+    const isPg16 = f.db.driver === 'postgres';
+    let barrier: PgBarrier | null = null;
+    try {
+      let req1: Promise<any>;
+      let req2: Promise<any>;
+      let lockWindow: Record<string, unknown> | null = null;
+      let releasedAtMs = 0;
+      if (isPg16) {
+        barrier = await openPgBarrier(f.databaseUrl);
+        const blocker = barrier;
+        await lockProjectRowForBarrier(blocker, legacy.projectId);
+        req1 = sendClaimEntry(f, 'claim', device1, legacy, name);
+        req2 = sendClaimEntry(f, 'claimLegacy', device2, legacy, name);
+        const firstWaiters = await waitForProjectRowWaiters(blocker.client, blocker.pid, 2, '混合入口双请求等待项目行锁');
+        const firstSampleAt = new Date().toISOString();
+        await sleep(120);
+        const secondWaiters = await waitForProjectRowWaiters(blocker.client, blocker.pid, 2, '混合入口双请求持续等待项目行锁');
+        const secondSampleAt = new Date().toISOString();
+        const firstPids = firstWaiters.map((waiter) => waiter.pid).sort((a, b) => a - b);
+        const secondPids = secondWaiters.map((waiter) => waiter.pid).sort((a, b) => a - b);
+        expect(firstPids).toHaveLength(2);
+        expect(new Set(firstPids).size).toBe(2);
+        expect(secondPids).toEqual(firstPids);
+        for (const waiter of secondWaiters) {
+          expect(waiter.queryStart).toBeTruthy();
+          expect(new Date(waiter.queryStart!).getTime()).toBeLessThanOrEqual(new Date(secondSampleAt).getTime());
+        }
+        releasedAtMs = Date.now();
+        const releasedAt = new Date(releasedAtMs).toISOString();
+        lockWindow = {
+          blockerPid: blocker.pid,
+          waiterPids: firstPids,
+          firstSampleAt,
+          secondSampleAt,
+          releasedAt,
+          waiters: secondWaiters.map((waiter) => lockEvidence(waiter)),
+        };
+        await blocker.release();
+      } else {
+        req1 = sendClaimEntry(f, 'claim', device1, legacy, name);
+        req2 = sendClaimEntry(f, 'claimLegacy', device2, legacy, name);
+      }
+      const [first, second] = await Promise.all([req1, req2]);
+      if (isPg16) expect(Date.now()).toBeGreaterThanOrEqual(releasedAtMs);
+      const statuses = [first.statusCode, second.statusCode].sort((a, b) => a - b);
+      expect(statuses, `${first.body} | ${second.body}`).toEqual([200, 409]);
+      const firstWon = first.statusCode === 200;
+      const winner = firstWon
+        ? { device: device1, conn: conn1, res: first }
+        : { device: device2, conn: conn2, res: second };
+      const loser = firstWon
+        ? { device: device2, conn: conn2, res: second }
+        : { device: device1, conn: conn1, res: first };
+      expect(loser.res.json().error.code).toBe('CONFLICT');
+      expect(winner.res.json().data).toMatchObject({ id: legacy.projectId, workerNodeId: winner.conn.nodeId });
+      expect(await projectNode(f, legacy.projectId)).toBe(winner.conn.nodeId);
+      const rows = await f.db.query<{ id: string; worker_node_id: string }>(
+        'SELECT id, worker_node_id::text AS worker_node_id FROM authorized_projects WHERE abs_path = $1',
+        [legacy.legacyPath]
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ id: legacy.projectId, worker_node_id: winner.conn.nodeId });
+      await waitForRpc(
+        winner.conn.socket.frames,
+        'projects.add_dir',
+        (params) => params.absPath === legacy.legacyPath
+      );
+      await sleep(180);
+      const winnerAddDirs = addDirFrames(winner.conn.socket, legacy.legacyPath);
+      const loserAddDirs = addDirFrames(loser.conn.socket, legacy.legacyPath);
+      expect(winnerAddDirs).toHaveLength(1);
+      expect(loserAddDirs).toHaveLength(0);
+      console.log(
+        '[M3-ENG-11] mixed-entry-lock-window',
+        JSON.stringify({
+          driver: f.db.driver,
+          lockWindow,
+          winnerEntry: firstWon ? 'claim' : 'claimLegacy',
+          statuses,
+          winnerAddDirFrames: winnerAddDirs.length,
+          loserAddDirFrames: loserAddDirs.length,
+          authorizedProjectRows: rows,
+        })
+      );
+    } finally {
+      if (barrier) await barrier.close();
+    }
   }, 90_000);
 });
