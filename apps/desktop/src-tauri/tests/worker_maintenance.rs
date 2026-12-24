@@ -25,12 +25,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use worker_maintenance::{
-    acquire_maintenance_lock, build_resource_set, desktop_storage_root, is_process_alive,
-    maintenance_lock_held, prepare_private_root, prepare_shell_startup, prepare_update_switch,
-    purge_desktop_product_data, read_prestop_request, read_prestop_receipt, read_resource_set,
-    read_switch_record, recover_interrupted_update, replace_with_rollback,
-    validate_prestop_receipt, validate_switch_state_for_recovery, verify_and_record_update,
-    verify_resource_set, write_prestop_receipt, write_prestop_request, MaintenanceErrorKind,
+    acquire_maintenance_lock, build_resource_set, commit_install_update, desktop_storage_root,
+    has_maintenance_capability, is_process_alive, maintenance_lock_held, prepare_private_root,
+    prepare_shell_startup, prepare_update_switch, purge_desktop_product_data,
+    read_prestop_request, read_prestop_receipt, read_resource_set, read_switch_record,
+    recover_interrupted_update, replace_with_rollback, rollback_install_update,
+    validate_install_update, validate_prestop_receipt, validate_switch_state_for_recovery,
+    verify_and_record_update, verify_resource_set, write_capability_marker,
+    write_prestop_receipt, write_prestop_request, write_resource_set, MaintenanceErrorKind,
     MaintenanceMode, PreStopReceipt, PreStopRequest, ShellStartupBlockKind, SwitchState,
     UNINSTALL_PROMPT_TEXT,
 };
@@ -1368,4 +1370,350 @@ fn reparse_points_are_rejected_for_startup_and_switch_paths() {
         .args(["/C", "rmdir"])
         .arg(&rollback_junction)
         .status();
+}
+
+// ---------------------------------------------------------------------------
+// 3. M3 R3：安装阶段 A/B 拆分、首次安装失败回滚与中断恢复
+// ---------------------------------------------------------------------------
+
+fn fresh_switch_text(
+    id: &str,
+    state: &str,
+    backup_rel: &str,
+    old_rel: &str,
+    fresh_dir_existed: bool,
+) -> String {
+    let flag = if fresh_dir_existed { "1" } else { "0" };
+    format!(
+        "maintenanceId={id}\nmode=fresh\nstate={state}\noldVersion=\nnewVersion=0.2.0\nbackupDir={backup_rel}\noldResourcesFile={old_rel}\nnewResourcesFile=\nsnapshotMode=sha256\nfreshDirExisted={flag}\noldFileCount=0\noldTotalBytes=0\nstartedAtMs=1000\ncompletedAtMs=\n"
+    )
+}
+
+fn write_fresh_backup_fixture(
+    maint: &Path,
+    install: &Path,
+    id: &str,
+    state: &str,
+    fresh_dir_existed: bool,
+) -> (String, String) {
+    let backup_rel = format!("rollback/{id}");
+    let old_rel = format!("records/{id}/old-resources.json");
+    let backup_dir = maint.join(&backup_rel);
+    fs::create_dir_all(&backup_dir).unwrap();
+    if fresh_dir_existed {
+        for entry in fs::read_dir(install).unwrap() {
+            let entry = entry.unwrap();
+            let src = entry.path();
+            if src.is_dir() {
+                copy_fixture_tree(&src, &backup_dir.join(entry.file_name()));
+            } else {
+                let dst = backup_dir.join(entry.file_name());
+                fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+    let backup_set = build_resource_set(&backup_dir, "0.1.0").unwrap();
+    write_resource_set(&maint.join(&old_rel), &backup_set).unwrap();
+    fs::write(
+        maint.join("switch-state.ini"),
+        fresh_switch_text(id, state, &backup_rel, &old_rel, fresh_dir_existed),
+    )
+    .unwrap();
+    (backup_rel, old_rel)
+}
+
+fn copy_fixture_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_fixture_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn simulate_new_install_copy(install: &Path) {
+    write_file(&install.join("nbot-desktop.exe"), b"new-exe");
+    write_file(&install.join("worker/node.exe"), b"new-node");
+    write_file(&install.join("worker/worker.mjs"), b"new-worker");
+    write_file(
+        &install.join("worker/bundle-manifest.json"),
+        b"{\"version\":\"0.2.0\"}",
+    );
+    write_file(&install.join("maintenance-capability"), b"version=0.2.0\nsnapshotCli=1\n");
+}
+
+#[test]
+fn validate_and_commit_install_update_commits_only_after_phase_b_registration_checks() {
+    let dir = TestDir::new("install-ab");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    write_file(&install.join("uninstall.exe"), b"old-uninstaller");
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(301);
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+
+    // 模拟模板复制新版本资源（系统登记与卸载器尚未写入）。
+    write_file(&install.join("nbot-desktop.exe"), b"new-exe");
+    write_file(&install.join("worker/node.exe"), b"new-node");
+    write_file(&install.join("worker/worker.mjs"), b"new-worker");
+    write_file(
+        &install.join("worker/bundle-manifest.json"),
+        b"{\"version\":\"0.2.0\"}",
+    );
+    fs::remove_file(install.join("resources/readme.txt")).unwrap();
+    write_file(&install.join("resources/new.txt"), b"new-resource");
+
+    // 阶段 A：校验通过只持久化 replacing + 校验后资源集，不写 committed、不释放维护锁。
+    let validated = validate_install_update(&maint, &install, &id, "0.2.0", |target| {
+        write_capability_marker(target, "0.2.0").map_err(|error| error.detail)
+    })
+    .expect("phase A validate");
+    assert_eq!(validated.state, SwitchState::Replacing);
+    assert!(validated.new_resources_file.is_some());
+    assert!(has_maintenance_capability(&install));
+    assert_eq!(
+        read_switch_record(&maint).unwrap().unwrap().state,
+        SwitchState::Replacing
+    );
+    assert!(maintenance_lock_held(&maint), "阶段 A 后维护锁仍由安装器持有");
+
+    // 阶段 B：出现未校验的新增文件或卸载器为空时必须拒绝提交且保持 replacing。
+    write_file(&install.join("uninstall.exe"), b"new-uninstaller");
+    write_file(&install.join("stray-user-file.txt"), b"stray");
+    let stray = commit_install_update(&maint, &install, &id, "0.2.0")
+        .expect_err("unvalidated stray file must reject commit");
+    assert_eq!(stray.kind, MaintenanceErrorKind::VerificationFailed);
+    assert_eq!(
+        read_switch_record(&maint).unwrap().unwrap().state,
+        SwitchState::Replacing
+    );
+    fs::remove_file(install.join("stray-user-file.txt")).unwrap();
+
+    fs::write(install.join("uninstall.exe"), b"").unwrap();
+    let empty_uninstaller = commit_install_update(&maint, &install, &id, "0.2.0")
+        .expect_err("empty uninstaller must reject commit");
+    assert_eq!(empty_uninstaller.kind, MaintenanceErrorKind::VerificationFailed);
+    write_file(&install.join("uninstall.exe"), b"new-uninstaller");
+
+    let committed = commit_install_update(&maint, &install, &id, "0.2.0").expect("phase B commit");
+    assert_eq!(committed.state, SwitchState::Committed);
+    assert!(committed.completed_at_ms.is_some());
+    let current = build_resource_set(&install, "0.2.0").unwrap();
+    assert_eq!(
+        read_resource_set(&maint.join(committed.new_resources_file.as_deref().unwrap())).unwrap(),
+        current
+    );
+    assert!(prepared.backup_dir.is_dir(), "升级提交后仍保留旧版本恢复副本");
+    assert_eq!(
+        read_switch_record(&maint).unwrap().unwrap().state,
+        SwitchState::Committed
+    );
+    let late = rollback_install_update(&maint, &install, &id, "0.2.0", "late-rollback")
+        .expect_err("committed switch must refuse rollback");
+    assert_eq!(late.kind, MaintenanceErrorKind::InvalidState);
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+}
+
+#[test]
+fn validate_install_failure_rolls_back_update_with_uninstaller_and_removes_state() {
+    let dir = TestDir::new("install-ab-fail");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    write_file(&install.join("uninstall.exe"), b"old-uninstaller");
+    let old_set = build_resource_set(&install, "0.1.0").unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(302);
+    prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+
+    // 半套新文件、新卸载器与能力标记已覆盖，随后阶段 A 校验失败。
+    write_file(&install.join("nbot-desktop.exe"), b"partial-new");
+    write_file(&install.join("uninstall.exe"), b"partial-new-uninstaller");
+    fs::remove_file(install.join("worker/worker.mjs")).unwrap();
+    write_file(&install.join("worker/half-new.bin"), b"half");
+    write_file(&install.join("maintenance-capability"), b"version=0.2.0\n");
+
+    let failure = validate_install_update(&maint, &install, &id, "0.2.0", |_| {
+        Err("fixture bundle digest mismatch".to_string())
+    })
+    .expect_err("phase A failure must roll back");
+    assert_eq!(failure.kind, MaintenanceErrorKind::VerificationFailed);
+    verify_resource_set(&install, &old_set).expect("完整旧版（含旧卸载器）已恢复");
+    assert_eq!(fs::read(install.join("uninstall.exe")).unwrap(), b"old-uninstaller");
+    assert!(!install.join("worker/half-new.bin").exists());
+    assert!(!install.join("maintenance-capability").exists());
+    assert!(
+        read_switch_record(&maint).unwrap().is_none(),
+        "回滚核对一致后才清理切换记录"
+    );
+    let history = fs::read_to_string(maint.join("switch-history.log")).unwrap();
+    assert!(history.contains("rolledBack") && history.contains("validate-failed"));
+    assert!(maintenance_lock_held(&maint), "回滚后维护锁仍由安装器持有");
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+}
+
+#[test]
+fn fresh_install_validate_failure_preserves_preexisting_files_and_cleans_new_ones() {
+    let dir = TestDir::new("fresh-rollback-existing");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    write_file(&install.join("notes.txt"), b"user-notes");
+    write_file(&install.join("user/data.bin"), b"user-data");
+    let pre = build_resource_set(&install, "0.1.0").unwrap();
+    let id = uuid_n(303);
+    write_fresh_backup_fixture(&maint, &install, &id, "prepared", true);
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+
+    simulate_new_install_copy(&install);
+    let failure = validate_install_update(&maint, &install, &id, "0.2.0", |_| {
+        Err("fixture fresh validation failed".to_string())
+    })
+    .expect_err("fresh validation failure must roll back");
+    assert_eq!(failure.kind, MaintenanceErrorKind::VerificationFailed);
+    verify_resource_set(&install, &pre).expect("安装前目录内容恢复一致");
+    assert_eq!(fs::read(install.join("notes.txt")).unwrap(), b"user-notes");
+    assert_eq!(fs::read(install.join("user/data.bin")).unwrap(), b"user-data");
+    assert!(!install.join("nbot-desktop.exe").exists());
+    assert!(!install.join("worker").exists());
+    assert!(!install.join("maintenance-capability").exists());
+    assert!(read_switch_record(&maint).unwrap().is_none());
+    assert!(maintenance_lock_held(&maint));
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+}
+
+#[test]
+fn fresh_install_rollback_removes_created_dir_and_commit_cleans_backup() {
+    // (a) 安装前目录不存在：失败回滚只移除本次创建的空目录。
+    let dir = TestDir::new("fresh-rollback-absent");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    let id = uuid_n(304);
+    write_fresh_backup_fixture(&maint, &install, &id, "prepared", false);
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    simulate_new_install_copy(&install);
+    let rolled = rollback_install_update(&maint, &install, &id, "0.2.0", "fixture-fresh-failed")
+        .expect("fresh rollback");
+    assert_eq!(rolled.state, SwitchState::RolledBack);
+    assert!(!install.exists(), "首次安装新建目录在回滚后仅移除空目录");
+    assert!(read_switch_record(&maint).unwrap().is_none());
+    assert!(maintenance_lock_held(&maint));
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+
+    // (b) 安装前目录已存在且含无关用户文件：正常提交后新文件保留、原有文件保留、备份副本清理。
+    let dir2 = TestDir::new("fresh-commit-existing");
+    let install2 = dir2.path().join("install");
+    let maint2 = dir2.path().join("maintenance");
+    write_file(&install2.join("notes.txt"), b"keep-me");
+    let id2 = uuid_n(305);
+    let (backup_rel, old_rel) =
+        write_fresh_backup_fixture(&maint2, &install2, &id2, "prepared", true);
+    let lock2 = acquire_maintenance_lock(&maint2).unwrap();
+    simulate_new_install_copy(&install2);
+    let validated = validate_install_update(&maint2, &install2, &id2, "0.2.0", |target| {
+        write_capability_marker(target, "0.2.0").map_err(|error| error.detail)
+    })
+    .expect("fresh phase A validate");
+    assert_eq!(validated.state, SwitchState::Replacing);
+    write_file(&install2.join("uninstall.exe"), b"new-uninstaller");
+    let committed =
+        commit_install_update(&maint2, &install2, &id2, "0.2.0").expect("fresh phase B commit");
+    assert_eq!(committed.state, SwitchState::Committed);
+    assert_eq!(fs::read(install2.join("notes.txt")).unwrap(), b"keep-me");
+    assert_eq!(fs::read(install2.join("nbot-desktop.exe")).unwrap(), b"new-exe");
+    assert_eq!(fs::read(install2.join("uninstall.exe")).unwrap(), b"new-uninstaller");
+    assert!(
+        !maint2.join(&backup_rel).exists(),
+        "首次安装提交后清理安装前目录备份"
+    );
+    assert!(!maint2.join(&old_rel).exists());
+    assert_eq!(
+        read_switch_record(&maint2).unwrap().unwrap().state,
+        SwitchState::Committed
+    );
+    drop(lock2);
+}
+
+#[test]
+fn interrupted_fresh_install_recovery_restores_preexisting_directory() {
+    let dir = TestDir::new("fresh-recover");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    write_file(&install.join("notes.txt"), b"user-notes");
+    let pre = build_resource_set(&install, "0.1.0").unwrap();
+    let id = uuid_n(306);
+    write_fresh_backup_fixture(&maint, &install, &id, "prepared", true);
+
+    // 模拟安装器中途崩溃：已写入部分新文件，未完成校验/提交。
+    simulate_new_install_copy(&install);
+    fs::remove_file(install.join("notes.txt")).unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let recovered = recover_interrupted_update(&lock, &maint, &install)
+        .expect("recover interrupted fresh install")
+        .expect("active fresh switch record");
+    assert_eq!(recovered.state, SwitchState::RolledBack);
+    verify_resource_set(&install, &pre).expect("首次安装中断恢复安装前目录内容");
+    assert_eq!(fs::read(install.join("notes.txt")).unwrap(), b"user-notes");
+    assert!(!install.join("nbot-desktop.exe").exists());
+    assert!(!install.join("worker").exists());
+    assert!(fs::read_to_string(maint.join("switch-history.log"))
+        .unwrap()
+        .contains("interrupted-recovery"));
+    drop(lock);
+    let reacquired = acquire_maintenance_lock(&maint).unwrap();
+    drop(reacquired);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn install_state_machine_requires_installer_held_lock() {
+    let dir = TestDir::new("install-lock-required");
+    let install = dir.path().join("install");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    let id = uuid_n(307);
+    let error = validate_install_update(&maint, &install, &id, "0.2.0", |_| Ok(()))
+        .expect_err("no installer lock must refuse");
+    assert_eq!(error.kind, MaintenanceErrorKind::InvalidState);
+    let error = commit_install_update(&maint, &install, &id, "0.2.0")
+        .expect_err("no installer lock must refuse commit");
+    assert_eq!(error.kind, MaintenanceErrorKind::InvalidState);
+    let error = rollback_install_update(&maint, &install, &id, "0.2.0", "no-lock")
+        .expect_err("no installer lock must refuse rollback");
+    assert_eq!(error.kind, MaintenanceErrorKind::InvalidState);
 }

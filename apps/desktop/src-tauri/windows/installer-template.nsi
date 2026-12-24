@@ -1,11 +1,12 @@
 ; NBot 自定义 NSIS 模板：基于 Tauri CLI 2.13.1 (tauri-cli-v2.13.1)
 ; crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi 的最小定制。
-; 与上游的差异仅三处（均由事项 74 · M3/R2 的安装器审查阻塞项要求）：
+; 与上游的差异仅由事项 74 · M3 的安装器审查阻塞项与攻坚蓝图要求：
 ; 1. 重装/升级页改用 windows\nbot-reinstall.nsh：GUI 升版/重装/降级不再先运行旧卸载器，
-;    统一交由 PREINSTALL 维护钩子做预停、完整旧版备份、覆盖与失败回滚；
-; 2. 卸载删除主程序/随包关键资源后立即核对，未删净则中止（此时维护锁仍持有、本机资料未清理）；
-; 3. 卸载的“删除应用数据”块不再递归删除 $APPDATA / $LOCALAPPDATA 下的产品目录，
-;    改由 NSIS_HOOK_POSTUNINSTALL 在同一维护锁内清理并核对，避免 maintenance.lock 路径中途消失。
+;    统一交由 PREINSTALL 维护钩子做预停、完整旧版备份、覆盖与失败回滚；已有安装锁定原目录。
+; 2. 安装分两段：文件复制后先执行无副作用校验（NSIS_HOOK_VERIFYINSTALL，失败立即回滚旧版/首次安装新文件），
+;    校验通过才写入卸载器、系统登记与快捷方式，回读核验后提交（NSIS_HOOK_POSTINSTALL）；SetOutPath 后移。
+; 3. 卸载分两段：PRECOMMIT 校验主程序/资源已删除、清除能力标记、枚举安装目录并清理产品专属资料；
+;    全部成功后才在 FINALIZE 清理快捷方式/关联、注销系统登记、删除卸载器与空目录并释放维护锁。
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -43,18 +44,11 @@ ManifestDPIAwareness PerMonitorV2
 !include "StrFunc.nsh"
 ${StrCase}
 ${StrLoc}
+${StrRep}
 
-; The tauri directory, i.e. the one holding `tauri.conf.json`. Defined here
-; rather than with the other defines below because the installer hooks are
-; included on the next line and a hook can only use what is already defined,
-; and pointing at a file kept next to the config is what a hook needs it for:
-;   !define MUI_UNICON "${TAURIDIR}\nsis\uninstall.ico"
+; The tauri directory, i.e. the one holding `tauri.conf.json`.
 {{#if tauri_dir}}
 !define TAURIDIR "{{tauri_dir}}"
-{{/if}}
-
-{{#if installer_hooks}}
-!include "{{installer_hooks}}"
 {{/if}}
 
 !define MANUFACTURER "{{manufacturer}}"
@@ -123,13 +117,6 @@ Var OldMainBinaryName
 ; Kept because `MULTIUSER_INIT` overwrites $INSTDIR when install mode is `both`
 Var CmdLineInstallDir
 
-; Version of a previous installation, empty if there is none
-Var ExistingVersion
-
-; How ${VERSION} compares to the version of a previous installation,
-; 0 if equal, 1 if we are upgrading and -1 if we are downgrading
-Var VersionCompareResult
-
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
 !include "console.nsh"
@@ -140,6 +127,12 @@ Var VersionCompareResult
 
 ; Functions built on top of the macros above
 !include "shortcuts.nsh"
+
+; NBot：安装钩子在全部产品 defines（PRODUCTNAME/UNINSTKEY/BUNDLEID 等）与上面这些辅助包含之后引入，
+; 确保钩子函数内引用的宏与常量在解析时已定义；页面/安装段里通过 !insertmacro 展开时同样可见。
+{{#if installer_hooks}}
+!include "{{installer_hooks}}"
+{{/if}}
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -254,7 +247,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; NBot：目录页 PRE 调用统一探测：已有有效安装时锁定已登记路径并跳过选页；全新安装仍可自选目录。
+!define MUI_PAGE_CUSTOMFUNCTION_PRE NBotDirectoryPagePre
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -411,11 +405,12 @@ Var InstalledFileCount
 Var InstalledDirCount
 
 Section Install
-  SetOutPath $INSTDIR
-
+  ; NBot：PREINSTALL 持维护锁完成目录校验/统一探测/预停与备份后，才允许 SetOutPath 创建或切换目标目录。
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
+
+  SetOutPath $INSTDIR
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
@@ -434,6 +429,17 @@ Section Install
   {{#each binaries}}
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
+
+  ; NBot：阶段 A——文件复制完成后先做无副作用校验（主程序、3 个 worker 核心文件、404 清单与能力标记）。
+  ; 校验失败立即回滚旧版本/首次安装新文件并 Abort；此时尚未写卸载器、系统登记或快捷方式。
+  !ifmacrodef NSIS_HOOK_VERIFYINSTALL
+    !insertmacro NSIS_HOOK_VERIFYINSTALL
+  !endif
+
+  ; NBot：阶段 B——受控提交。写入前记录原登记与旧快捷方式，写入后回读核验全部一致才持久化 committed。
+  !ifmacrodef NSIS_HOOK_PREREGISTER
+    !insertmacro NSIS_HOOK_PREREGISTER
+  !endif
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -580,10 +586,10 @@ Section Uninstall
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
-  ; NBot：主程序删除失败即停止（PREUNINSTALL 持有的维护锁尚未释放，本机资料保持原样）。
+  ; NBot：主程序删除失败即停止（PREUNINSTALL 持有的维护锁尚未释放，卸载入口与系统登记保持原样）。
   IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" NBotUninstallMainLeft NBotUninstallMainGone
 NBotUninstallMainLeft:
-  Abort "无法删除 NBot 主程序（可能仍在运行或被占用），已停止卸载并保留本机资料。"
+  Abort "无法删除 NBot 主程序（可能仍在运行或被占用），已停止卸载并保留本机资料与卸载入口，请关闭占用程序后重试。"
 NBotUninstallMainGone:
 
   ; Delete resources
@@ -596,23 +602,35 @@ NBotUninstallMainGone:
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; NBot：主程序/随包资源未删净即停止（维护锁仍持有，本机资料未清理）。
+  ; NBot：主程序/随包关键资源未删净即停止（维护锁仍持有，卸载入口与系统登记保持原样）。
   IfFileExists "$INSTDIR\worker\node.exe" NBotUninstallResourceLeft
   IfFileExists "$INSTDIR\worker\worker.mjs" NBotUninstallResourceLeft
   IfFileExists "$INSTDIR\worker\bundle-manifest.json" NBotUninstallResourceLeft
   Goto NBotUninstallResourceGone
 NBotUninstallResourceLeft:
-  Abort "无法删除 NBot 随包资源（可能被占用），已停止卸载并保留本机资料。"
+  Abort "无法删除 NBot 随包资源（可能被占用），已停止卸载并保留本机资料与卸载入口，请关闭占用程序后重试。"
 NBotUninstallResourceGone:
 
-  ; Delete app associations
+  ; NBot：仅移除空的资源祖先目录（不递归、不使用 /REBOOTOK 掩盖残留；任何残留由 PRECOMMIT 枚举拦截）。
+  {{#each resources_ancestors}}
+  RMDir "$INSTDIR\\{{this}}"
+  {{/each}}
+
+  ; NBot：PRECOMMIT（全程持同一维护锁）——核对主程序与关键资源已删、清除维护能力标记、
+  ; 枚举确认安装目录除卸载器外无残留，再清理产品专属资料（/UPDATE 跳过资料清理）。
+  ; 本段任意一步失败即 Abort：uninstall.exe 与完整 Windows 卸载登记均原样保留，可从原入口重试。
+  !ifmacrodef NSIS_HOOK_PRECOMMITUNINSTALL
+    !insertmacro NSIS_HOOK_PRECOMMITUNINSTALL
+  !endif
+
+  ; NBot：FINALIZE（仍持同一维护锁）——仅在 PRECOMMIT 全部通过后才清理快捷方式/关联、
+  ; 删除 UNINSTKEY/MANUPRODUCTKEY、删除卸载器、移除空安装目录，最后删锁文件并释放维护锁。
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
       !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
     {{/each}}
   {{/each}}
 
-  ; Delete deep links
   {{#each deep_link_protocols as |protocol| ~}}
     ReadRegStr $DeepLinkCommand SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
     ${If} $DeepLinkCommand == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
@@ -620,80 +638,8 @@ NBotUninstallResourceGone:
     ${EndIf}
   {{/each}}
 
-
-  ; Delete uninstaller
-  Delete "$INSTDIR\uninstall.exe"
-
-  {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
-  {{/each}}
-  RMDir "$INSTDIR"
-
-  ; Remove shortcuts if not updating
-  ${If} $UpdateMode <> 1
-    !insertmacro DeleteAppUserModelId
-
-    ; Remove start menu shortcut
-    !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
-    !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-      Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-      RMDir "$SMPROGRAMS\$AppStartMenuFolder"
-    ${EndIf}
-    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-      Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-    ${EndIf}
-
-    ; Remove desktop shortcuts
-    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
-    Pop $ShortcutTargetMatches
-    ${If} $ShortcutTargetMatches = 1
-      !insertmacro UnpinShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
-      Delete "$DESKTOP\${PRODUCTNAME}.lnk"
-    ${EndIf}
-  ${EndIf}
-
-  ; Remove registry information for add/remove programs
-  !if "${INSTALLMODE}" == "both"
-    DeleteRegKey SHCTX "${UNINSTKEY}"
-  !else if "${INSTALLMODE}" == "perMachine"
-    DeleteRegKey HKLM "${UNINSTKEY}"
-  !else
-    DeleteRegKey HKCU "${UNINSTKEY}"
-  !endif
-
-  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
-  ; This ensures the program does not launch automatically after uninstallation if it exists.
-  ; If it doesn't exist, it does nothing.
-  ; We do this when not updating (to preserve the registry value on updates)
-  ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
-  ${EndIf}
-
-  ; Delete app data if the checkbox is selected
-  ; and if not updating
-  ${If} $DeleteAppDataCheckboxState = 1
-  ${AndIf} $UpdateMode <> 1
-    ; Clear the install location $INSTDIR from registry
-    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
-    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
-
-    ; Clear the install language from registry
-    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
-    DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
-    DeleteRegKey /ifempty HKCU "${MANUKEY}"
-
-    ; NBot：$APPDATA\${BUNDLEID} 与 $LOCALAPPDATA\${BUNDLEID}（含 maintenance.lock）
-    ; 由 NSIS_HOOK_POSTUNINSTALL 在同一维护锁内统一清理并核对；此处不得在解锁前删除锁路径。
-  ${EndIf}
-
-  !ifmacrodef NSIS_HOOK_POSTUNINSTALL
-    !insertmacro NSIS_HOOK_POSTUNINSTALL
+  !ifmacrodef NSIS_HOOK_FINALIZEUNINSTALL
+    !insertmacro NSIS_HOOK_FINALIZEUNINSTALL
   !endif
 
   ; Auto close if passive mode or updating

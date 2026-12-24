@@ -1224,6 +1224,8 @@ pub struct SwitchRecord {
     pub old_resources_file: Option<String>,
     pub new_resources_file: Option<String>,
     pub snapshot_mode: String,
+    /// 首次安装前目标目录是否已存在（用于失败回滚时决定是否移除本次创建的空目录）。
+    pub fresh_dir_existed: Option<bool>,
     pub old_file_count: Option<u64>,
     pub old_total_bytes: Option<u64>,
     pub started_at_ms: u128,
@@ -1269,6 +1271,13 @@ fn write_switch_record_locked(
         ("oldResourcesFile", record.old_resources_file.clone().unwrap_or_default()),
         ("newResourcesFile", record.new_resources_file.clone().unwrap_or_default()),
         ("snapshotMode", record.snapshot_mode.clone()),
+        (
+            "freshDirExisted",
+            record
+                .fresh_dir_existed
+                .map(|value| if value { "1" } else { "0" }.to_string())
+                .unwrap_or_default(),
+        ),
         ("oldFileCount", record.old_file_count.map(|v| v.to_string()).unwrap_or_default()),
         ("oldTotalBytes", record.old_total_bytes.map(|v| v.to_string()).unwrap_or_default()),
         ("startedAtMs", record.started_at_ms.to_string()),
@@ -1295,6 +1304,17 @@ pub fn read_switch_record(maintenance_root: &Path) -> Result<Option<SwitchRecord
         old_resources_file: option_string(map.get("oldResourcesFile").map(String::as_str).unwrap_or("")),
         new_resources_file: option_string(map.get("newResourcesFile").map(String::as_str).unwrap_or("")),
         snapshot_mode: map.get("snapshotMode").cloned().unwrap_or_else(|| "legacy".to_string()),
+        fresh_dir_existed: match map.get("freshDirExisted").map(String::as_str).unwrap_or("") {
+            "" => None,
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => {
+                return Err(MaintenanceError::new(
+                    MaintenanceErrorKind::InvalidState,
+                    "版本切换记录的首次安装目录标记无效",
+                ))
+            }
+        },
         old_file_count: option_u64_from_map(&map, "oldFileCount")?,
         old_total_bytes: option_u64_from_map(&map, "oldTotalBytes")?,
         started_at_ms: map
@@ -1357,14 +1377,42 @@ fn validate_switch_record_shape(
     match record.state {
         SwitchState::Prepared | SwitchState::Replacing => match record.mode {
             MaintenanceMode::Fresh => {
-                if record.backup_dir.is_some()
-                    || record.old_resources_file.is_some()
-                    || record.new_resources_file.is_some()
-                {
-                    return Err(MaintenanceError::new(
-                        MaintenanceErrorKind::InvalidState,
-                        "首次安装切换记录不应包含备份路径",
-                    ));
+                // 全新安装也可记录安装前已存在目录的快照与恢复副本；失败时据此只还原原有内容、
+                // 清除本次写入的新文件/目录。若备份字段同时出现但不成对则视为损坏记录。
+                if record.backup_dir.is_some() || record.old_resources_file.is_some() {
+                    let backup_relative = record.backup_dir.as_deref().ok_or_else(|| {
+                        MaintenanceError::new(
+                            MaintenanceErrorKind::InvalidState,
+                            "首次安装切换记录缺少安装前目录恢复副本路径",
+                        )
+                    })?;
+                    let snapshot_relative = record.old_resources_file.as_deref().ok_or_else(|| {
+                        MaintenanceError::new(
+                            MaintenanceErrorKind::InvalidState,
+                            "首次安装切换记录缺少安装前目录快照路径",
+                        )
+                    })?;
+                    if record.snapshot_mode != "sha256" {
+                        return Err(MaintenanceError::new(
+                            MaintenanceErrorKind::InvalidState,
+                            "首次安装切换记录缺少逐文件哈希快照",
+                        ));
+                    }
+                    let backup_dir = resolve_under(maintenance_root, backup_relative)?;
+                    if !backup_dir.is_dir() {
+                        return Err(MaintenanceError::new(
+                            MaintenanceErrorKind::InvalidState,
+                            "首次安装前的目录恢复副本不存在",
+                        ));
+                    }
+                    let snapshot_path = resolve_under(maintenance_root, snapshot_relative)?;
+                    if !snapshot_path.is_file() {
+                        return Err(MaintenanceError::new(
+                            MaintenanceErrorKind::InvalidState,
+                            "首次安装前的目录快照不存在",
+                        ));
+                    }
+                    let _ = read_resource_set(&snapshot_path)?;
                 }
             }
             MaintenanceMode::Update => {
@@ -1538,6 +1586,7 @@ pub fn prepare_update_switch(
         old_resources_file: Some(old_resources_rel),
         new_resources_file: None,
         snapshot_mode: "sha256".to_string(),
+        fresh_dir_existed: None,
         old_file_count: Some(old_set.files.len() as u64),
         old_total_bytes: Some(old_set.total_bytes),
         started_at_ms: now_unix_ms(),
@@ -1552,6 +1601,38 @@ pub fn prepare_update_switch(
     })
 }
 
+/// 核对恢复副本与快照逐文件一致后，用副本完整镜像回安装目录并再次逐文件校验。
+/// 更新回滚与首次安装前目录还原共用；空副本表示安装前目录为空/不存在。
+fn restore_backup_into_install(
+    maintenance_root: &Path,
+    install_dir: &Path,
+    backup_rel: &str,
+    old_set_rel: &str,
+    context: &str,
+) -> Result<ResourceSet, MaintenanceError> {
+    let backup_dir = resolve_under(maintenance_root, backup_rel)?;
+    let old_set = read_resource_set(&resolve_under(maintenance_root, old_set_rel)?)?;
+    verify_resource_set(&backup_dir, &old_set).map_err(|error| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::RollbackFailed,
+            format!("{context}备份校验失败，拒绝解锁：{}", error.detail),
+        )
+    })?;
+    if let Err(error) = sync_tree_from_backup(&backup_dir, install_dir) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::RollbackFailed,
+            format!("恢复{context}完整资源失败：{}", error.detail),
+        ));
+    }
+    if let Err(error) = verify_resource_set(install_dir, &old_set) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::RollbackFailed,
+            format!("恢复后{context}资源校验失败，拒绝解锁：{}", error.detail),
+        ));
+    }
+    Ok(old_set)
+}
+
 fn rollback_record_locked(
     maintenance_root: &Path,
     install_dir: &Path,
@@ -1559,6 +1640,32 @@ fn rollback_record_locked(
     detail: &str,
 ) -> Result<SwitchRecord, MaintenanceError> {
     if record.mode == MaintenanceMode::Fresh {
+        // 全新安装记录了安装前目录快照与恢复副本：只还原安装前已存在的内容，清除本次写入的新文件。
+        if let (Some(backup_rel), Some(old_set_rel)) = (
+            record.backup_dir.as_deref(),
+            record.old_resources_file.as_deref(),
+        ) {
+            restore_backup_into_install(
+                maintenance_root,
+                install_dir,
+                backup_rel,
+                old_set_rel,
+                "首次安装前目录",
+            )?;
+            if record.fresh_dir_existed == Some(false) {
+                // 安装前目录不存在：还原为空后移除本次创建的空目录（仅空目录，不递归）。
+                match fs::remove_dir(install_dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(MaintenanceError::new(
+                            MaintenanceErrorKind::RollbackFailed,
+                            format!("移除首次安装创建的安装目录失败：{error}"),
+                        ))
+                    }
+                }
+            }
+        }
         let mut rolled = record.clone();
         rolled.state = SwitchState::RolledBack;
         rolled.completed_at_ms = Some(now_unix_ms());
@@ -1572,26 +1679,13 @@ fn rollback_record_locked(
     let old_set_rel = record.old_resources_file.as_deref().ok_or_else(|| {
         MaintenanceError::new(MaintenanceErrorKind::RollbackFailed, "切换记录缺少旧版本资源集")
     })?;
-    let backup_dir = resolve_under(maintenance_root, backup_rel)?;
-    let old_set = read_resource_set(&resolve_under(maintenance_root, old_set_rel)?)?;
-    verify_resource_set(&backup_dir, &old_set).map_err(|error| {
-        MaintenanceError::new(
-            MaintenanceErrorKind::RollbackFailed,
-            format!("旧版本备份校验失败，拒绝解锁：{}", error.detail),
-        )
-    })?;
-    if let Err(error) = sync_tree_from_backup(&backup_dir, install_dir) {
-        return Err(MaintenanceError::new(
-            MaintenanceErrorKind::RollbackFailed,
-            format!("恢复旧版本完整资源失败：{}", error.detail),
-        ));
-    }
-    if let Err(error) = verify_resource_set(install_dir, &old_set) {
-        return Err(MaintenanceError::new(
-            MaintenanceErrorKind::RollbackFailed,
-            format!("恢复后旧版本资源校验失败，拒绝解锁：{}", error.detail),
-        ));
-    }
+    restore_backup_into_install(
+        maintenance_root,
+        install_dir,
+        backup_rel,
+        old_set_rel,
+        "旧版本",
+    )?;
     let mut rolled = record.clone();
     rolled.state = SwitchState::RolledBack;
     rolled.completed_at_ms = Some(now_unix_ms());
@@ -1735,6 +1829,291 @@ where
             }
             Err(error)
         }
+    }
+}
+
+/// 安装阶段 A/B 的维护锁前置：CLI 子命令由持有同用户排他锁的 NSIS 安装器调用，
+/// 这里只确认锁确实被另一个句柄（安装器）持有，不重复获取/释放。
+fn require_installer_lock(maintenance_root: &Path) -> Result<(), MaintenanceError> {
+    #[cfg(target_os = "windows")]
+    if !maintenance_lock_held(maintenance_root) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "未检测到安装器持有的同用户维护锁，拒绝写入维护状态",
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = maintenance_root;
+    Ok(())
+}
+
+fn load_active_switch_record(
+    maintenance_root: &Path,
+    maintenance_id: &str,
+    new_version: &str,
+) -> Result<SwitchRecord, MaintenanceError> {
+    let record = read_switch_record(maintenance_root)?.ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少版本切换记录")
+    })?;
+    if record.maintenance_id != maintenance_id || record.new_version != new_version {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录与本次安装不一致",
+        ));
+    }
+    if !matches!(record.state, SwitchState::Prepared | SwitchState::Replacing) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录不在可校验阶段",
+        ));
+    }
+    validate_switch_record_shape(maintenance_root, &record)?;
+    Ok(record)
+}
+
+fn fail_after_validation_gate(
+    maintenance_root: &Path,
+    install_dir: &Path,
+    record: &SwitchRecord,
+    detail: String,
+) -> MaintenanceError {
+    match rollback_record_locked(maintenance_root, install_dir, record, "validate-failed") {
+        Ok(_) => {
+            // 回滚完成并核对一致后才删除切换记录；下一次安装按无活跃记录进入全新/更新链。
+            let _ = fs::remove_file(maintenance_root.join(SWITCH_STATE_FILE));
+            MaintenanceError::new(MaintenanceErrorKind::VerificationFailed, detail)
+        }
+        Err(error) => MaintenanceError::new(
+            MaintenanceErrorKind::RollbackFailed,
+            format!("{detail}；回滚原状态失败：{}", error.detail),
+        ),
+    }
+}
+
+/// 安装阶段 A（持安装器维护锁）：复制后校验新主程序/3 个 worker 核心文件/404 清单与维护能力标记，
+/// 并持久化校验通过时的资源集（state 仍为 replacing，不写 committed、不释放维护锁）。
+/// 校验或记录任一步失败立即回滚完整旧版（更新）或仅还原安装前目录内容（首次安装）；
+/// 回滚成功后删除切换记录并返回 `VerificationFailed`，回滚失败保留记录/副本并返回 `RollbackFailed`。
+pub fn validate_install_update<V>(
+    maintenance_root: &Path,
+    install_dir: &Path,
+    maintenance_id: &str,
+    new_version: &str,
+    validator: V,
+) -> Result<SwitchRecord, MaintenanceError>
+where
+    V: FnOnce(&Path) -> Result<(), String>,
+{
+    require_installer_lock(maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
+    let record = load_active_switch_record(maintenance_root, maintenance_id, new_version)?;
+    let mut replacing = record.clone();
+    replacing.state = SwitchState::Replacing;
+    write_switch_record_locked(maintenance_root, &replacing)?;
+    if let Err(detail) = validator(install_dir) {
+        return Err(fail_after_validation_gate(
+            maintenance_root,
+            install_dir,
+            &replacing,
+            detail,
+        ));
+    }
+    let new_set = match build_resource_set(install_dir, new_version) {
+        Ok(set) if !set.files.is_empty() => set,
+        Ok(_) => {
+            return Err(fail_after_validation_gate(
+                maintenance_root,
+                install_dir,
+                &replacing,
+                "新安装目录资源集为空".to_string(),
+            ))
+        }
+        Err(error) => {
+            return Err(fail_after_validation_gate(
+                maintenance_root,
+                install_dir,
+                &replacing,
+                format!("构建新安装资源集失败：{}", error.detail),
+            ))
+        }
+    };
+    let new_rel = format!("switch/{maintenance_id}/new-resources.json");
+    let new_path = match resolve_under(maintenance_root, &new_rel) {
+        Ok(path) => path,
+        Err(error) => {
+            return Err(fail_after_validation_gate(
+                maintenance_root,
+                install_dir,
+                &replacing,
+                format!("解析新资源集路径失败：{}", error.detail),
+            ))
+        }
+    };
+    if let Err(error) = write_resource_set(&new_path, &new_set) {
+        return Err(fail_after_validation_gate(
+            maintenance_root,
+            install_dir,
+            &replacing,
+            format!("写入新安装资源集失败：{}", error.detail),
+        ));
+    }
+    replacing.new_resources_file = Some(new_rel);
+    if let Err(error) = write_switch_record_locked(maintenance_root, &replacing) {
+        return Err(fail_after_validation_gate(
+            maintenance_root,
+            install_dir,
+            &replacing,
+            format!("写入替换中切换记录失败：{}", error.detail),
+        ));
+    }
+    Ok(replacing)
+}
+
+/// 安装阶段 B 提交（仍在安装器维护锁内）：核对阶段 A 校验后的新资源集在系统登记写入后仍一致，
+/// 唯一允许新增的是卸载器 uninstall.exe；写入最终新资源集后才持久化 committed。
+/// 任何一步失败返回错误且不写 committed，由安装钩子按登记快照补偿并调用回滚子命令恢复原状态。
+pub fn commit_install_update(
+    maintenance_root: &Path,
+    install_dir: &Path,
+    maintenance_id: &str,
+    new_version: &str,
+) -> Result<SwitchRecord, MaintenanceError> {
+    require_installer_lock(maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
+    let record = read_switch_record(maintenance_root)?.ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少版本切换记录")
+    })?;
+    if record.maintenance_id != maintenance_id || record.new_version != new_version {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录与本次安装不一致",
+        ));
+    }
+    if record.state != SwitchState::Replacing {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录尚未通过阶段 A 校验",
+        ));
+    }
+    validate_switch_record_shape(maintenance_root, &record)?;
+    let validated_rel = record.new_resources_file.as_deref().ok_or_else(|| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "阶段 A 未记录校验后的新资源集",
+        )
+    })?;
+    let validated = read_resource_set(&resolve_under(maintenance_root, validated_rel)?)?;
+    let current = build_resource_set(install_dir, new_version)?;
+    let validated_map: BTreeMap<&str, &ResourceFile> = validated
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let current_map: BTreeMap<&str, &ResourceFile> = current
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    for (path, want) in &validated_map {
+        // 卸载器由阶段 B 的 WriteUninstaller 写入/覆盖，单列在下面检查。
+        if *path == "uninstall.exe" {
+            continue;
+        }
+        match current_map.get(path) {
+            Some(got) if *got == *want => {}
+            Some(_) => {
+                return Err(MaintenanceError::new(
+                    MaintenanceErrorKind::VerificationFailed,
+                    format!("提交前新安装文件发生变化：{path}"),
+                ))
+            }
+            None => {
+                return Err(MaintenanceError::new(
+                    MaintenanceErrorKind::VerificationFailed,
+                    format!("提交前缺少已校验文件：{path}"),
+                ))
+            }
+        }
+    }
+    for path in current_map.keys() {
+        if *path == "uninstall.exe" || validated_map.contains_key(path) {
+            continue;
+        }
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::VerificationFailed,
+            format!("提交前出现未校验的新增文件：{path}"),
+        ));
+    }
+    match current_map.get("uninstall.exe") {
+        Some(file) if file.size > 0 => {}
+        _ => {
+            return Err(MaintenanceError::new(
+                MaintenanceErrorKind::VerificationFailed,
+                "提交前未写入有效卸载程序 uninstall.exe",
+            ))
+        }
+    }
+    let final_rel = format!("switch/{}/new-resources.json", record.maintenance_id);
+    let final_path = resolve_under(maintenance_root, &final_rel)?;
+    write_resource_set(&final_path, &current)?;
+    let mut committed = record.clone();
+    committed.new_resources_file = Some(final_rel);
+    committed.state = SwitchState::Committed;
+    committed.completed_at_ms = Some(now_unix_ms());
+    write_switch_record_locked(maintenance_root, &committed)?;
+    // 状态持久化为 committed 即提交点；历史日志失败不改变已提交事实，也不触发回滚。
+    let _ = append_switch_history(maintenance_root, &committed, "committed");
+    if committed.mode == MaintenanceMode::Fresh {
+        // 首次安装提交后不再需要安装前目录备份，避免长期保留用户原有文件副本。
+        if let Some(rel) = committed.backup_dir.as_deref() {
+            if let Ok(dir) = resolve_under(maintenance_root, rel) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        if let Some(rel) = committed.old_resources_file.as_deref() {
+            if let Ok(path) = resolve_under(maintenance_root, rel) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(committed)
+}
+
+/// 阶段 A/B 失败补偿回滚：按当前切换记录恢复完整旧版（更新）或安装前目录内容并只清本次新文件（首次安装），
+/// 核对一致后删除切换记录。已提交（committed）记录拒绝回滚；回滚失败保留记录与恢复副本。
+pub fn rollback_install_update(
+    maintenance_root: &Path,
+    install_dir: &Path,
+    maintenance_id: &str,
+    new_version: &str,
+    detail: &str,
+) -> Result<SwitchRecord, MaintenanceError> {
+    require_installer_lock(maintenance_root)?;
+    reject_install_dir_reparse(install_dir)?;
+    let record = read_switch_record(maintenance_root)?.ok_or_else(|| {
+        MaintenanceError::new(MaintenanceErrorKind::InvalidState, "缺少版本切换记录")
+    })?;
+    if record.maintenance_id != maintenance_id || record.new_version != new_version {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录与本次安装不一致",
+        ));
+    }
+    match record.state {
+        SwitchState::Prepared | SwitchState::Replacing => {
+            validate_switch_record_shape(maintenance_root, &record)?;
+            let rolled = rollback_record_locked(maintenance_root, install_dir, &record, detail)?;
+            let _ = fs::remove_file(maintenance_root.join(SWITCH_STATE_FILE));
+            Ok(rolled)
+        }
+        SwitchState::RolledBack => {
+            let _ = fs::remove_file(maintenance_root.join(SWITCH_STATE_FILE));
+            Ok(record)
+        }
+        SwitchState::Committed => Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换已提交，拒绝回滚",
+        )),
     }
 }
 
@@ -1924,11 +2303,131 @@ fn cli_validate_state(args: &[OsString]) -> Result<(), MaintenanceError> {
     Ok(())
 }
 
+fn required_flag(args: &[OsString], name: &str) -> Result<String, MaintenanceError> {
+    parse_flag(args, name).ok_or_else(|| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            format!("缺少 {name}"),
+        )
+    })
+}
+
+/// 阶段 A 校验器：新主程序 + 3 个 worker 核心文件 + manifest 404 清单逐文件摘要 + 维护能力标记。
+/// 仅写入/刷新新版本能力标记（属于新安装内容，失败回滚时随旧版一起恢复/清除），不写系统登记或 committed。
+fn validate_new_install_tree(dir: &Path, new_version: &str) -> Result<(), String> {
+    for required in [
+        "nbot-desktop.exe",
+        "worker/node.exe",
+        "worker/worker.mjs",
+        "worker/bundle-manifest.json",
+    ] {
+        let metadata = fs::metadata(dir.join(required))
+            .map_err(|_| format!("缺少随包资源：{required}"))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(format!("随包资源无效或为空：{required}"));
+        }
+    }
+    crate::worker_supervisor::verify_bundled_resources_at(dir)
+        .map_err(|error| error.repair_detail())?;
+    write_capability_marker(dir, new_version).map_err(|error| error.detail)?;
+    let marker = fs::read_to_string(dir.join(CAPABILITY_MARKER_FILE))
+        .map_err(|error| format!("读取维护能力标记失败：{error}"))?;
+    if !marker.contains(&format!("version={new_version}\n")) {
+        return Err("维护能力标记版本与新版本不一致".to_string());
+    }
+    Ok(())
+}
+
+/// CLI `validate-install`：0=校验通过；2=校验失败且已完整回滚；3=前置/回滚失败（现场保留）。
+fn cli_validate_install(args: &[OsString]) -> i32 {
+    let result = (|| -> Result<(), MaintenanceError> {
+        let maintenance_root = PathBuf::from(required_flag(args, "--maintenance-root")?);
+        let install_dir = PathBuf::from(required_flag(args, "--install-dir")?);
+        let maintenance_id = required_flag(args, "--maintenance-id")?;
+        let new_version = required_flag(args, "--new-version")?;
+        let _ = validate_install_update(
+            &maintenance_root,
+            &install_dir,
+            &maintenance_id,
+            &new_version,
+            |dir| validate_new_install_tree(dir, &new_version),
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[nbot-maintenance] {}", error);
+            if error.kind == MaintenanceErrorKind::VerificationFailed {
+                2
+            } else {
+                3
+            }
+        }
+    }
+}
+
+/// CLI `commit-install`：0=登记回读一致且已持久化 committed；2=失败（状态未提交，由钩子补偿回滚）。
+fn cli_commit_install(args: &[OsString]) -> i32 {
+    let result = (|| -> Result<(), MaintenanceError> {
+        let maintenance_root = PathBuf::from(required_flag(args, "--maintenance-root")?);
+        let install_dir = PathBuf::from(required_flag(args, "--install-dir")?);
+        let maintenance_id = required_flag(args, "--maintenance-id")?;
+        let new_version = required_flag(args, "--new-version")?;
+        let _ = commit_install_update(
+            &maintenance_root,
+            &install_dir,
+            &maintenance_id,
+            &new_version,
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[nbot-maintenance] {}", error);
+            2
+        }
+    }
+}
+
+/// CLI `rollback-install`：0=已按记录恢复原状态并删除切换记录；2=失败（保留恢复副本与记录）。
+fn cli_rollback_install(args: &[OsString]) -> i32 {
+    let result = (|| -> Result<(), MaintenanceError> {
+        let maintenance_root = PathBuf::from(required_flag(args, "--maintenance-root")?);
+        let install_dir = PathBuf::from(required_flag(args, "--install-dir")?);
+        let maintenance_id = required_flag(args, "--maintenance-id")?;
+        let new_version = required_flag(args, "--new-version")?;
+        let detail = parse_flag(args, "--detail").unwrap_or_else(|| "rollback-install".to_string());
+        let _ = rollback_install_update(
+            &maintenance_root,
+            &install_dir,
+            &maintenance_id,
+            &new_version,
+            &detail,
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("[nbot-maintenance] {}", error);
+            2
+        }
+    }
+}
+
 fn run_cli(args: &[OsString]) -> i32 {
     let Some(subcommand) = args.first().map(|arg| arg.to_string_lossy().into_owned()) else {
         eprintln!("[nbot-maintenance] 缺少子命令");
         return 2;
     };
+    match subcommand.as_str() {
+        "validate-install" => return cli_validate_install(args),
+        "commit-install" => return cli_commit_install(args),
+        "rollback-install" => return cli_rollback_install(args),
+        _ => {}
+    }
     let result = match subcommand.as_str() {
         "prepare-root" => cli_prepare_root(args),
         "validate-state" => cli_validate_state(args),
