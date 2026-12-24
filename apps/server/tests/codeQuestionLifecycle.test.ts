@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 
 /**
- * S4：停止会话 / 主力电脑断线时，审批卡与提问卡必须同时失效，
+ * S4：停止会话 / 目标电脑断线时，审批卡与提问卡必须同时失效，
  * 后续再点回答返回 409，不允许「点一下才失效」。
  */
 describe('S4 审批/提问卡生命周期收口', () => {
-  it('中止会话与主力电脑断线同时关闭 pending 提问并拒绝后续回答', async () => {
+  it('中止会话与目标电脑断线同时关闭 pending 提问并拒绝后续回答', async () => {
     const bundle = await createApp({
       databaseUrl: 'pglite://memory',
       logger: false,
@@ -74,7 +74,7 @@ describe('S4 审批/提问卡生命周期收口', () => {
       expect(abortedQuestion[0].status).toBe('closed');
       expect(abortedQuestion[0].closed_reason).toContain('中止');
 
-      // 2) 主力电脑断线：Hub 事务关闭所属会话的 pending 提问。
+      // 2) 目标电脑断线：Hub 事务关闭所属会话的 pending 提问。
       const offline = await seedQuestion('req-offline');
       const hub = bundle.workerHub as unknown as {
         nodeId: string; handleWorkerOffline(reason: string): Promise<void>;

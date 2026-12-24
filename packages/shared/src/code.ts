@@ -209,7 +209,7 @@ export interface AuthorizedProjectDto {
   createdAt: string;
 }
 
-/** 主力开发电脑在线状态与 7 助手快照 */
+/** Code 工作台在线状态与 7 助手快照 */
 export interface CodeWorkspaceStatusDto {
   online: boolean;
   nodeId: string | null;
@@ -220,6 +220,16 @@ export interface CodeWorkspaceStatusDto {
   agents: Record<CodeAgentId, CodeAgentStatusDto>;
   projects: AuthorizedProjectDto[];
   pendingApprovalsCount: number;
+  /**
+   * 仅无 installId 的汇总查询返回：当前主人名下已配对且活连接在线的活跃桌面设备安装号，
+   * 按节点 ID 升序稳定排列；旧全局 online 仍只表示命令行通道，不代表这些设备。
+   */
+  onlineDeviceInstallIds?: string[];
+  /**
+   * 仅无 installId 的汇总查询返回：onlineDeviceInstallIds 的首个，供浏览器/手机端直接作为
+   * GET /api/v1/code/status?installId= 的确定性选择；没有在线桌面设备时为 null。
+   */
+  preferredInstallId?: string | null;
 }
 
 /** Code 会话运行状态 */
@@ -310,10 +320,18 @@ export function buildApprovalMatchKey(
 export const AuthorizedProjectCreateReqSchema = z.object({
   name: z.string().trim().min(1, '请填写项目名称').max(80),
   absPath: z.string().trim().min(1, '请提供有效的本地目录绝对路径').max(1024),
+  /** 命中同路径的离线旧命令行工作区时，需显式传 true 才执行接管；默认 false 仅返回可接管标记 */
+  claimLegacy: z.boolean().optional(),
 });
 export type AuthorizedProjectCreateReq = z.infer<
   typeof AuthorizedProjectCreateReqSchema
 >;
+
+/** 接管旧命令行遗留工作区入参：目标桌面设备安装号（仅主人可调用） */
+export const CodeProjectClaimReqSchema = z.object({
+  installId: z.string().uuid('无效的设备标识'),
+});
+export type CodeProjectClaimReq = z.infer<typeof CodeProjectClaimReqSchema>;
 
 /** 模型级档位选择（建会话/改设置共用；值类型由运行时会按目录再校验） */
 export const CodeModelOptionSelectionSchema = z.object({

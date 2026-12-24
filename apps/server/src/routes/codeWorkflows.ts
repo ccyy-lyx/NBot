@@ -147,7 +147,8 @@ const WORKFLOW_ERROR_ALLOWED_PREFIXES = [
   '无法连接 GitHub',
   '上游',
   '本地工作流',
-  '主力电脑',
+  '目标电脑',
+  '这台电脑',
   '工作流',
   '从 GitHub',
   '上次',
@@ -396,7 +397,7 @@ function workflowWorkerOfflineError(): AppError {
     statusCode: 409,
     code: ErrorCode.WORKER_OFFLINE,
     message: 'Primary development worker is offline',
-    userMessage: '主力电脑离线，请先开机连接后再升级工作流',
+    userMessage: '这台电脑当前离线，请先打开并登录 NBot 后再升级工作流',
   });
 }
 
@@ -419,7 +420,7 @@ function toWorkflowUpgradeAppError(err: unknown): AppError {
     !message ||
     /[\r\n]/.test(message) ||
     /(Error:|at\s+\S+\s*\(|[A-Za-z]:[\\/]|\\\\[^\\s]+\\)/.test(message)
-      ? '升级工作流失败，请检查主力电脑在线与项目目录权限后重试'
+      ? '升级工作流失败，请检查目标电脑在线与项目目录权限后重试'
       : message.slice(0, 300);
   return new AppError({
     statusCode: 400,
@@ -461,7 +462,7 @@ export function registerCodeWorkflowRoutes(
   const perNodeHub = () =>
     typeof workerHub.captureCodeControlConnectionForNode === 'function' &&
     typeof workerHub.callWorkerRpcForNode === 'function';
-  const offlineError = (userMessage = '主力电脑离线，请先开机连接') => new AppError({
+  const offlineError = (userMessage = '这台电脑当前离线，请先打开并登录 NBot') => new AppError({
     statusCode: 409,
     code: ErrorCode.WORKER_OFFLINE,
     message: 'Primary development worker is offline',
@@ -625,7 +626,7 @@ export function registerCodeWorkflowRoutes(
         const current = await ensureWorkflowBundleRow(dbContext);
         const target = requireReachableTarget(
           await resolveGlobalTarget(request),
-          () => offlineError('主力电脑离线，请先开机连接后再检查工作流更新')
+          () => offlineError('这台电脑当前离线，请先打开并登录 NBot 后再检查工作流更新')
         );
 
         let payload: WorkerWorkflowStatePayload;
@@ -663,7 +664,7 @@ export function registerCodeWorkflowRoutes(
           !parsed.upstreamRef ||
           !/^main@[0-9a-f]{7,64}$/i.test(parsed.upstreamRef)
         ) {
-          const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
+          const userMessage = '目标电脑返回的工作流状态不完整，已保留当前版本';
           await updateWorkflowCheckFailure(
             dbContext,
             new Date().toISOString(),
@@ -703,7 +704,7 @@ export function registerCodeWorkflowRoutes(
         const current = await ensureWorkflowBundleRow(dbContext);
         const target = requireReachableTarget(
           await resolveGlobalTarget(request),
-          () => offlineError('主力电脑离线，请先开机连接后再回滚工作流')
+          () => offlineError('这台电脑当前离线，请先打开并登录 NBot 后再回滚工作流')
         );
 
         let payload: WorkerWorkflowStatePayload;
@@ -729,7 +730,7 @@ export function registerCodeWorkflowRoutes(
           normalizeSkills(current.skills_json)
         );
         if (!parsed || parsed.sourceKind !== 'builtin') {
-          const userMessage = '主力电脑返回的回滚状态不完整，已保留当前版本';
+          const userMessage = '目标电脑返回的回滚状态不完整，已保留当前版本';
           throw new AppError({
             statusCode: 502,
             code: ErrorCode.INTERNAL_ERROR,
@@ -746,7 +747,7 @@ export function registerCodeWorkflowRoutes(
     }
   );
 
-  // 3. 从主力电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
+  // 3. 从目标电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
   app.post(
     '/api/v1/code/workflows/refresh',
     { preHandler: [guards.requireOwner] },
@@ -842,7 +843,7 @@ export function registerCodeWorkflowRoutes(
             statusCode: 409,
             code: ErrorCode.WORKER_OFFLINE,
             message: 'Primary development worker is offline',
-            userMessage: '主力电脑离线，无法读取注入内容',
+            userMessage: '目标电脑离线，无法读取注入内容',
           })
         );
       } else {
@@ -852,7 +853,7 @@ export function registerCodeWorkflowRoutes(
             statusCode: 409,
             code: ErrorCode.WORKER_OFFLINE,
             message: 'Primary development worker is offline',
-            userMessage: '主力电脑离线，无法读取注入内容',
+            userMessage: '目标电脑离线，无法读取注入内容',
           })
         );
       }
@@ -880,7 +881,7 @@ export function registerCodeWorkflowRoutes(
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
           message: err instanceof Error ? err.message : 'Injection preview failed',
-          userMessage: '无法读取注入内容，请确认主力电脑在线后重试',
+          userMessage: '无法读取注入内容，请确认目标电脑在线后重试',
         });
       }
     }
@@ -940,7 +941,7 @@ export function registerCodeWorkflowRoutes(
           userMessage:
             err instanceof Error
               ? err.message
-              : '接入内置工作流失败，请检查主力电脑目录权限',
+              : '接入内置工作流失败，请检查目标电脑目录权限',
         });
       }
     }

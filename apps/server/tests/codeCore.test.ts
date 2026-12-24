@@ -57,7 +57,7 @@ function makeMockAgentAdapter(
   };
 }
 
-describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、同目录并发、工作流零污染与权限隔离验证', () => {
+describe('S9 Code 远程工作台：目标电脑反向长连、离线拦截、同目录并发、工作流零污染与权限隔离验证', () => {
   const testMasterKey = 'nbot-s9-test-master-key-32bytes!';
   const testJwtSecret = 'nbot-s9-test-jwt-secret-32bytes!';
   const testWorkerToken = 'nbot-s9-worker-secret-token-2026!';
@@ -133,7 +133,7 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
         expect(deny.statusCode).toBe(403);
       }
 
-      // 2. 主力电脑离线时注册项目并尝试建会话：必须返回 409 WORKER_OFFLINE 绝不排队
+      // 2. 目标电脑离线时注册项目并尝试建会话：必须返回 409 WORKER_OFFLINE 绝不排队
       const demoProjRes = await bundle.app.inject({
         method: 'POST',
         url: '/api/v1/code/projects',

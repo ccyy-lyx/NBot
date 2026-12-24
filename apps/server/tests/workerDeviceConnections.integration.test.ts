@@ -616,7 +616,7 @@ describe.each(MODES)('M1/S2 确认本机连接（$label）', (mode) => {
     expect(emptyStatus.json().data).toMatchObject({
       online: false,
       nodeId: null,
-      hostname: '未连接主力电脑',
+      hostname: '未连接电脑',
       projects: [],
     });
     expect(
@@ -1574,7 +1574,7 @@ describe.each(MODES)('M1/S2 确认本机连接（$label）', (mode) => {
       online: false,
       nodeId: null,
       nodeKey: 'primary-pc',
-      hostname: '未连接主力电脑',
+      hostname: '未连接电脑',
       platform: 'unknown',
       lastSeenAt: null,
       projects: [],

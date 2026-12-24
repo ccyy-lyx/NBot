@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 
 describe('S8 注入预览接口：Worker 离线明确拒绝', () => {
-  it('未连接主力电脑时返回 409，不伪造预览', async () => {
+  it('未连接电脑时返回 409，不伪造预览', async () => {
     const bundle = await createApp({
       databaseUrl: 'pglite://memory',
       logger: false,
@@ -29,7 +29,7 @@ describe('S8 注入预览接口：Worker 离线明确拒绝', () => {
         payload: { skill: 'auto', userPrompt: '示例任务' },
       });
       expect(res.statusCode).toBe(409);
-      expect(res.json().error.userMessage).toContain('主力电脑离线');
+      expect(res.json().error.userMessage).toContain('目标电脑离线，无法读取注入内容');
 
       const invalid = await bundle.app.inject({
         method: 'POST',

@@ -355,7 +355,7 @@ describe('R3 出站与 Provider 安全', () => {
         {
           conversationId,
           memberUserIds: [owner[0]!.id],
-          error: '主力电脑离线，暂时无法读取本机文件',
+          error: '目标电脑离线，暂时无法读取本机文件',
         }
       );
       const rows = await bundle.dbContext.query<{
@@ -368,7 +368,7 @@ describe('R3 出站与 Provider 安全', () => {
       );
       expect(rows[0]).toMatchObject({ sender_type: 'system' });
       expect(rows[0].content).toContain('本机文件读取失败');
-      expect(rows[0].content).toContain('主力电脑离线');
+      expect(rows[0].content).toContain('目标电脑离线');
       expect(broadcasts[0]).toMatchObject({
         type: 'chat.message',
         conversationId,

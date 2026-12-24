@@ -1,13 +1,14 @@
 /**
  * Code 远程工作台核心路由（apps/server，全部严格限制仅主人访问）
  * 职责：
- * 1) 暴露主力电脑在线态、7 大外部代码助手状态与授权项目目录管理；
+ * 1) 暴露目标电脑在线态、7 大外部代码助手状态与授权项目目录管理；
  * 2) 落实离线硬拦截（409 WORKER_OFFLINE，绝不悄悄排队）但离线允许完整浏览历史消息与改动；
  * 3) 支持同目录多会话并行并实时返回 concurrentWarningCount 覆盖提醒计数，支持会话中途随时切换内置工作流技能。
  */
 import type { FastifyInstance } from 'fastify';
 import {
   AuthorizedProjectCreateReqSchema,
+  CodeProjectClaimReqSchema,
   CODE_AGENT_IDS,
   CODE_RUNTIME_LABELS,
   CodeEventsQuerySchema,
@@ -21,6 +22,7 @@ import {
   CodeSessionSettingsReqSchema,
   CodeSessionSwitchAgentReqSchema,
   CodeModelPreferencesUpdateReqSchema,
+  createError,
   createSuccess,
   ErrorCode,
   redactSensitiveText,
@@ -142,6 +144,16 @@ interface ProjectRow {
   abs_path: string;
   active_count?: string | number;
   created_at: Date | string;
+}
+
+/** 接管校验使用的设备绑定快照（与 worker_device_bindings 列名对应） */
+interface DeviceBindingSnapshot extends Record<string, unknown> {
+  install_id: string;
+  owner_id: string;
+  node_id: string | null;
+  phase: string;
+  bound_at: Date | string | null;
+  revision: number;
 }
 
 interface SessionJoinedRow {
@@ -1112,6 +1124,189 @@ export function registerCodeRoutes(
       : workerHub.callWorkerRpc<T>(method, params, timeoutMs);
   };
 
+  /**
+   * 接管目标桌面设备的统一前置校验：归属当前主人、绑定 active 且已确认、活连接在线且与绑定行一致、
+   * 目标登录会话 revoked_at 为空。任何一项不满足都拒绝接管（其他主人的记录按 404 隐藏）。
+   */
+  const resolveClaimTargetDevice = async (
+    ownerId: string,
+    installId: string,
+    db: DbContext | DbTx = dbContext
+  ): Promise<{ installId: string; nodeId: string; live: { sid: string; ownerId: string; nodeId: string } }> => {
+    const [binding] = await db.query<DeviceBindingSnapshot>(
+      `SELECT install_id::text AS install_id, owner_id::text AS owner_id, node_id::text AS node_id,
+              phase, bound_at, revision
+         FROM worker_device_bindings WHERE install_id = $1::uuid`,
+      [installId]
+    );
+    if (!binding || binding.owner_id !== ownerId) {
+      throw new AppError({
+        statusCode: 404,
+        code: ErrorCode.NOT_FOUND,
+        message: 'Worker device binding not found',
+        userMessage: '未找到这台电脑的配对记录',
+      });
+    }
+    if (binding.phase === 'revoked') {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.WORKER_OFFLINE,
+        message: 'Target desktop device is revoked',
+        userMessage: '这台电脑已停用，请重新配对后再试',
+      });
+    }
+    if (binding.phase !== 'active' || !binding.bound_at || !binding.node_id) {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.WORKER_OFFLINE,
+        message: 'Target desktop device is not active',
+        userMessage: '这台电脑尚未完成配对确认，请重新确认上线',
+      });
+    }
+    // 在线只认与绑定阶段/版本/节点一致的当前活连接，不使用历史 DB 心跳或其他电脑的连接。
+    const live = workerHub.getLiveDeviceConnection(installId);
+    if (
+      !live ||
+      live.nodeId !== binding.node_id ||
+      live.revision !== Number(binding.revision) ||
+      live.ownerId !== ownerId
+    ) {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.WORKER_OFFLINE,
+        message: 'Target desktop device is offline',
+        userMessage: '这台电脑当前离线，请先打开并登录 NBot 后再试',
+      });
+    }
+    // 目标设备当前登录会话必须未撤销（revoked_at IS NULL），避免撤权瞬间仍被用于接管目录。
+    const [session] = await db.query<{ revoked_at: Date | string | null }>(
+      `SELECT revoked_at FROM user_sessions WHERE id = $1::uuid AND user_id = $2::uuid`,
+      [live.sid, ownerId]
+    );
+    if (!session || session.revoked_at !== null) {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.WORKER_OFFLINE,
+        message: 'Target desktop login session is no longer valid',
+        userMessage: '这台电脑的登录已失效，请在本机重新登录后再试',
+      });
+    }
+    return { installId, nodeId: binding.node_id, live: { sid: live.sid, ownerId: live.ownerId, nodeId: live.nodeId } };
+  };
+
+  /** 遗留 CLI 节点判定：该节点没有任何设备绑定行（含已撤销墓碑），才允许被桌面设备接管。 */
+  const legacyNodeHasNoDeviceBinding = async (
+    db: DbContext | DbTx,
+    nodeId: string
+  ): Promise<boolean> => {
+    const rows = await db.query<{ found: number }>(
+      `SELECT 1 AS found FROM worker_device_bindings WHERE node_id = $1::uuid LIMIT 1`,
+      [nodeId]
+    );
+    return rows.length === 0;
+  };
+
+  /**
+   * 在目标节点授权门与单事务内，把旧命令行遗留项目原子改绑到目标桌面节点：
+   * 只有「原节点无任何设备绑定 + 旧 CLI 离线 + 目标设备活连接在线 + 同节点无路径冲突」才更新 worker_node_id；
+   * 保留原项目 id 与全部历史 code_sessions，提交后向目标设备补发目录授权。
+   */
+  const claimLegacyProjectForDevice = async (input: {
+    projectId: string;
+    ownerId: string;
+    installId: string;
+    targetNodeId: string;
+  }): Promise<{ row: ProjectRow; previousNodeId: string; alreadyOwned: boolean }> =>
+    withCodeNodeAuthorization(dbContext, input.targetNodeId, async () => {
+      const result = await dbContext.withTransaction(async (tx) => {
+        // 事务内重新核验绑定、活连接与登录会话，避免校验后到写入前的撤权/换代被沿用。
+        const target = await resolveClaimTargetDevice(input.ownerId, input.installId, tx);
+        if (target.nodeId !== input.targetNodeId) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Target desktop device binding changed',
+            userMessage: '这台电脑的配对状态已变化，请刷新后重试',
+          });
+        }
+        const [project] = await tx.query<ProjectRow & Record<string, unknown>>(
+          `SELECT id, worker_node_id, name, abs_path, created_at
+             FROM authorized_projects WHERE id = $1::uuid FOR UPDATE`,
+          [input.projectId]
+        );
+        if (!project) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Authorized project ${input.projectId} not found`,
+            userMessage: '未找到该授权项目目录',
+          });
+        }
+        const previousNodeId = project.worker_node_id;
+        if (previousNodeId === input.targetNodeId) {
+          return { row: project, previousNodeId, alreadyOwned: true };
+        }
+        // 严格条件 1：只允许接管没有设备绑定行的旧命令行节点，绝不接管另一台已配对桌面设备的工作区。
+        if (!(await legacyNodeHasNoDeviceBinding(tx, previousNodeId))) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.CONFLICT,
+            message: 'Project directory belongs to another paired desktop device',
+            userMessage: '该目录已授权给另一台已配对的电脑，不能由这台电脑接管',
+          });
+        }
+        // 严格条件 2：旧命令行节点仍在线连接时拒绝接管，避免同一工作区同时被两台电脑使用。
+        if (isTargetNodeOnline(workerHub, previousNodeId)) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.CONFLICT,
+            message: 'Legacy CLI worker for the project is still online',
+            userMessage: '原命令行电脑仍在线，请先断开旧命令行后再接管该目录',
+          });
+        }
+        // 严格条件 4：目标节点下不得存在同路径的另一个工作区（abs_path 全局唯一约束之外的双重校验）。
+        const [conflict] = await tx.query<{ id: string }>(
+          `SELECT id FROM authorized_projects
+            WHERE worker_node_id = $1::uuid AND abs_path = $2 AND id <> $3::uuid LIMIT 1`,
+          [input.targetNodeId, project.abs_path, project.id]
+        );
+        if (conflict) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.CONFLICT,
+            message: 'Project path conflicts on target node',
+            userMessage: '这台电脑上已存在相同路径的工作区，请勿重复接管',
+          });
+        }
+        const [updated] = await tx.query<ProjectRow & Record<string, unknown>>(
+          `UPDATE authorized_projects SET worker_node_id = $1::uuid WHERE id = $2::uuid
+           RETURNING id, worker_node_id, name, abs_path, created_at`,
+          [input.targetNodeId, project.id]
+        );
+        return { row: updated, previousNodeId, alreadyOwned: false };
+      });
+      await workerHub.grantProjectDirectory(input.targetNodeId, result.row.abs_path);
+      return result;
+    });
+
+  /** 接管接口返回的项目 DTO：按当前项目归属实时统计活跃会话数。 */
+  const toClaimedProjectDto = async (row: ProjectRow): Promise<AuthorizedProjectDto> => {
+    const [count] = await dbContext.query<{ cnt: string | number }>(
+      `SELECT COUNT(*) AS cnt FROM code_sessions
+        WHERE project_id = $1::uuid AND archived_at IS NULL
+          AND status IN ('running', 'waiting_approval', 'waiting_subagent')`,
+      [row.id]
+    );
+    return {
+      id: row.id,
+      workerNodeId: row.worker_node_id,
+      name: row.name,
+      absPath: row.abs_path,
+      activeSessionCount: Number(count?.cnt ?? 0),
+      createdAt: toIso(row.created_at),
+    };
+  };
+
   // B2-2：agy 等活动锁初始快照（仅主人）
   app.get(
     '/api/v1/code/agent-activity',
@@ -1119,7 +1314,7 @@ export function registerCodeRoutes(
     async () => createSuccess({ items: workerHub.getAgentActivities() })
   );
 
-  // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
+  // 1. 查询目标电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',
     { preHandler: [guards.requireOwner] },
@@ -1210,7 +1405,7 @@ export function registerCodeRoutes(
             nodeId: node?.id ?? null,
             nodeKey: node?.node_key ?? 'primary-pc',
             // 节点只在首次合规 hello 后存在；未绑定节点前不把配对记录里的描述名当作在线主机名。
-            hostname: node?.hostname ?? '未连接主力电脑',
+            hostname: node?.hostname ?? '未连接电脑',
             platform: node?.platform ?? 'unknown',
             lastSeenAt:
               online && live
@@ -1240,7 +1435,7 @@ export function registerCodeRoutes(
             online: false,
             nodeId: null,
             nodeKey: 'primary-pc',
-            hostname: '未连接主力电脑',
+            hostname: '未连接电脑',
             platform: 'unknown',
             lastSeenAt: null,
             agents: buildDefaultAgentsStatus(undefined),
@@ -1322,16 +1517,44 @@ export function registerCodeRoutes(
       const pendingApprovalsCount =
         (await options.getPendingApprovalsCount?.()) ?? 0;
 
+      // 无 installId 的旧调用方只按 CLI 通道判断全局 online；桌面端一律改用 ?installId=<本机>。
+      // 浏览器/手机远程端用只读汇总字段确定当前在线的已配对桌面设备，再按 preferredInstallId 定向查询。
+      const ownerId = request.authUser!.id;
+      const activeBindingRows = await dbContext.query<DeviceBindingSnapshot>(
+        `SELECT install_id::text AS install_id, owner_id::text AS owner_id, node_id::text AS node_id,
+                phase, bound_at, revision
+           FROM worker_device_bindings
+          WHERE owner_id = $1::uuid AND phase = 'active' AND node_id IS NOT NULL AND bound_at IS NOT NULL
+          ORDER BY node_id ASC, install_id ASC`,
+        [ownerId]
+      );
+      const onlineDeviceInstallIds = activeBindingRows
+        .filter((binding) => {
+          const live = workerHub.getLiveDeviceConnection(binding.install_id);
+          return Boolean(
+            live &&
+            binding.node_id !== null &&
+            live.nodeId === binding.node_id &&
+            live.revision === Number(binding.revision) &&
+            live.ownerId === ownerId
+          );
+        })
+        .map((binding) => ({ installId: binding.install_id, nodeId: binding.node_id! }))
+        .sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.installId.localeCompare(b.installId))
+        .map(({ installId }) => installId);
+
       const dto: CodeWorkspaceStatusDto = {
         online,
         nodeId: node?.id ?? null,
         nodeKey: node?.node_key ?? 'primary-pc',
-        hostname: node?.hostname ?? '未连接主力电脑',
+        hostname: node?.hostname ?? '未连接电脑',
         platform: node?.platform ?? 'unknown',
         lastSeenAt: node ? toIso(node.last_seen_at) : null,
         agents,
         projects,
         pendingApprovalsCount,
+        onlineDeviceInstallIds,
+        preferredInstallId: onlineDeviceInstallIds[0] ?? null,
       };
       return createSuccess(dto);
     }
@@ -1345,7 +1568,18 @@ export function registerCodeRoutes(
       const body = AuthorizedProjectCreateReqSchema.parse(request.body);
       const rawBody = request.body && typeof request.body === 'object' && !Array.isArray(request.body)
         ? (request.body as Record<string, unknown>) : null;
-      const rawInstallId = rawBody?.installId != null ? UuidSchema.parse(rawBody.installId) : null;
+      const rawInstallId = rawBody?.installId != null
+        ? UuidSchema.parse(rawBody.installId).toLowerCase()
+        : null;
+      const claimLegacy = body.claimLegacy === true;
+      if (claimLegacy && !rawInstallId) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'claimLegacy requires installId',
+          userMessage: '接管旧命令行工作区时必须指定目标电脑标识',
+        });
+      }
 
       if (rawInstallId) {
         const ownerId = request.authUser!.id;
@@ -1365,7 +1599,7 @@ export function registerCodeRoutes(
             message: 'Target desktop device is not active', userMessage: '这台电脑尚未完成配对确认，请重新确认上线' });
         }
         const nodeId = bindingRow.node_id;
-        const { row, created } = await withCodeNodeAuthorization(dbContext, nodeId, async () => {
+        const outcome = await withCodeNodeAuthorization(dbContext, nodeId, async () => {
           const result = await dbContext.withTransaction(async (tx) => {
             const lockedBinding = await readDeviceBindingByNode(tx, nodeId);
             if (!lockedBinding || lockedBinding.phase !== 'active' || !lockedBinding.hasBoundAt ||
@@ -1374,36 +1608,82 @@ export function registerCodeRoutes(
                 message: 'Target desktop device binding changed', userMessage: '这台电脑的配对状态已变化，请刷新后重试' });
             }
             const [existing] = await tx.query<ProjectRow & Record<string, unknown>>(
-              `SELECT id, worker_node_id, name, abs_path, created_at FROM authorized_projects WHERE abs_path = $1`,
+              `SELECT id, worker_node_id, name, abs_path, created_at FROM authorized_projects WHERE abs_path = $1 FOR UPDATE`,
               [body.absPath]
             );
             if (existing) {
-              if (existing.worker_node_id !== nodeId) {
+              if (existing.worker_node_id === nodeId) {
+                return { kind: 'project' as const, row: existing, created: false as const };
+              }
+              // 目标路径已授权给其他节点：只有「无设备绑定的旧命令行节点 + 旧 CLI 离线」才可接管。
+              if (!(await legacyNodeHasNoDeviceBinding(tx, existing.worker_node_id))) {
                 throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
                   message: 'Project directory already authorized on another node',
                   userMessage: '该目录已授权给另一台电脑，不能移到这台电脑' });
               }
-              return { row: existing, created: false };
+              if (isTargetNodeOnline(workerHub, existing.worker_node_id)) {
+                throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
+                  message: 'Legacy CLI project directory is still online',
+                  userMessage: '原命令行电脑仍在线，请先断开旧命令行后再试' });
+              }
+              // 目标设备必须真实在线且登录未撤销，方可提示或执行接管。
+              const target = await resolveClaimTargetDevice(ownerId, rawInstallId, tx);
+              if (target.nodeId !== nodeId) {
+                throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+                  message: 'Target desktop device binding changed', userMessage: '这台电脑的配对状态已变化，请刷新后重试' });
+              }
+              if (!claimLegacy) {
+                // 未确认接管：保持原归属不变，只返回可读标记与项目号供前端提示一键接管。
+                return { kind: 'claimable' as const, project: existing };
+              }
+              const [conflict] = await tx.query<{ id: string }>(
+                `SELECT id FROM authorized_projects
+                  WHERE worker_node_id = $1::uuid AND abs_path = $2 AND id <> $3::uuid LIMIT 1`,
+                [nodeId, existing.abs_path, existing.id]
+              );
+              if (conflict) {
+                throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
+                  message: 'Project path conflicts on target node',
+                  userMessage: '这台电脑上已存在相同路径的工作区，请勿重复接管' });
+              }
+              // 原子接管：只改归属节点，保留原项目 id 与全部历史 code_sessions。
+              const [updated] = await tx.query<ProjectRow & Record<string, unknown>>(
+                `UPDATE authorized_projects SET worker_node_id = $1::uuid WHERE id = $2::uuid
+                 RETURNING id, worker_node_id, name, abs_path, created_at`,
+                [nodeId, existing.id]
+              );
+              return { kind: 'project' as const, row: updated, created: false as const };
             }
             const [inserted] = await tx.query<ProjectRow & Record<string, unknown>>(
               `INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, $2, $3)
                RETURNING id, worker_node_id, name, abs_path, created_at`,
               [nodeId, body.name, body.absPath]
             );
-            return { row: inserted, created: true };
+            return { kind: 'project' as const, row: inserted, created: true as const };
           });
+          if (result.kind === 'claimable') return result;
           await workerHub.grantProjectDirectory(nodeId, result.row.abs_path);
           return result;
         });
+        if (outcome.kind === 'claimable') {
+          return reply.status(409).send({
+            ...createError(
+              'LEGACY_PROJECT_CLAIMABLE',
+              'Legacy CLI project directory can be claimed by this desktop device',
+              '发现旧命令行留下的同路径工作区，可由这台电脑接管；原有会话记录会保留'
+            ),
+            projectId: outcome.project.id,
+          });
+        }
         const dto: AuthorizedProjectDto = {
-          id: row.id,
-          workerNodeId: row.worker_node_id,
-          name: row.name,
-          absPath: row.abs_path,
+          id: outcome.row.id,
+          workerNodeId: outcome.row.worker_node_id,
+          name: outcome.row.name,
+          absPath: outcome.row.abs_path,
           activeSessionCount: 0,
-          createdAt: toIso(row.created_at),
+          createdAt: toIso(outcome.row.created_at),
         };
-        return reply.status(created ? 201 : 200).send(createSuccess(dto));
+        return reply.status(outcome.created ? 201 : 200).send(createSuccess(dto));
       }
 
       let selectedNodeId: string | null = null;
@@ -1473,6 +1753,47 @@ export function registerCodeRoutes(
         createdAt: toIso(row.created_at),
       };
       return reply.status(created ? 201 : 200).send(createSuccess(dto));
+    }
+  );
+
+  // 2.1 显式接管旧命令行遗留工作区（仅主人；家人 403）：保留原项目 ID 与历史会话，改绑到目标桌面节点
+  app.post(
+    '/api/v1/code/projects/:id/claim',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const projectId = UuidSchema.parse((request.params as { id: string }).id);
+      const body = CodeProjectClaimReqSchema.parse(request.body);
+      const installId = body.installId.toLowerCase();
+      const ownerId = request.authUser!.id;
+      const [project] = await dbContext.query<ProjectRow & Record<string, unknown>>(
+        `SELECT id, worker_node_id, name, abs_path, created_at
+           FROM authorized_projects WHERE id = $1::uuid`,
+        [projectId]
+      );
+      if (!project) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Authorized project ${projectId} not found`,
+          userMessage: '未找到该授权项目目录',
+        });
+      }
+      // 先核验目标设备归属当前主人、已激活且活连接在线，再判定项目是否可接管。
+      const target = await resolveClaimTargetDevice(ownerId, installId);
+      if (project.worker_node_id === target.nodeId) {
+        // 已归这台电脑：幂等返回并补发目录授权，不改动任何数据行。
+        await withCodeNodeAuthorization(dbContext, target.nodeId, () =>
+          workerHub.grantProjectDirectory(target.nodeId, project.abs_path)
+        );
+        return createSuccess(await toClaimedProjectDto(project));
+      }
+      const claimed = await claimLegacyProjectForDevice({
+        projectId,
+        ownerId,
+        installId,
+        targetNodeId: target.nodeId,
+      });
+      return createSuccess(await toClaimedProjectDto(claimed.row));
     }
   );
 
@@ -2894,7 +3215,7 @@ export function registerCodeRoutes(
     }
   );
 
-  // 5. 创建 Code 会话（强校验主力电脑在线、项目在白名单、助手就绪，支持同目录多会话并行）
+  // 5. 创建 Code 会话（强校验目标电脑在线、项目在白名单、助手就绪，支持同目录多会话并行）
   app.post(
     '/api/v1/code/sessions',
     { preHandler: [guards.requireOwner] },
@@ -2938,7 +3259,7 @@ export function registerCodeRoutes(
             statusCode: 409,
             code: ErrorCode.WORKER_OFFLINE,
             message: 'Cannot create code session while worker is offline',
-            userMessage: '主力电脑离线，请先开机连接',
+            userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试',
           });
         }
         assertActiveInstallOwns(activeNodeId, '工作区');
@@ -2955,7 +3276,7 @@ export function registerCodeRoutes(
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
           message: `Agent ${body.agentId} is not ready on primary PC: ${targetAgent?.reason ?? 'unavailable'}`,
-          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在主力电脑上当前不可用`,
+          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在这台电脑上当前不可用`,
         });
       }
 
@@ -3677,7 +3998,7 @@ export function registerCodeRoutes(
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: 'Cannot switch agent while worker is offline',
-          userMessage: '主力电脑离线，请先开机连接',
+          userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试',
         });
       }
 
@@ -3775,7 +4096,7 @@ export function registerCodeRoutes(
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
           message: `Agent ${body.agentId} is not ready`,
-          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在主力电脑上当前不可用`,
+          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在这台电脑上当前不可用`,
         });
       }
       const modelId = body.modelId?.trim() || null;
@@ -3948,7 +4269,7 @@ export function registerCodeRoutes(
     }
   );
 
-  // 6. 读取 Code 会话历史消息（主力电脑离线时依然完整可读）
+  // 6. 读取 Code 会话历史消息（目标电脑离线时依然完整可读）
   app.get(
     '/api/v1/code/sessions/:id/messages',
     { preHandler: [guards.requireOwner] },
@@ -4504,14 +4825,14 @@ export function registerCodeRoutes(
                 });
               }
               throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-                message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
+                message: 'Primary development worker is offline', userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试' });
             }
             // 目标节点在线但登记/授权对账未完成时 run-ready=false，交由 checkDirectDispatch 报会话忙。
             isRunReady = workerHub.isRunDispatchReadyForNode(locked.worker_node_id);
           } else {
             if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
             if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-              message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
+              message: 'Primary development worker is offline', userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试' });
             isRunReady = options.isRunDispatchReady?.() ?? true;
           }
         }
@@ -5037,7 +5358,7 @@ export function registerCodeRoutes(
         ? '刷新失败，且暂无上次成功目录；请检查助手登录或稍后重试'
         : workerHub.isOnline()
           ? '该助手暂未上报原生能力目录，当前显示默认或上次探测结果'
-          : '主力电脑离线，显示上次已知或默认能力';
+          : '目标电脑离线，显示上次已知或默认能力';
       const fetchedAt = new Date().toISOString();
       const dto: CodeAgentCapabilitiesDto = {
         agentId: agentId as CodeAgentId,
@@ -5230,7 +5551,7 @@ export function registerCodeRoutes(
     }
   );
 
-  // 9.1 S11：附件临时中转（Hub 不长期保存，转存到主力电脑 NBot 数据目录）
+  // 9.1 S11：附件临时中转（Hub 不长期保存，转存到目标电脑 NBot 数据目录）
   app.post(
     '/api/v1/code/sessions/:id/attachments',
     { preHandler: [guards.requireOwner] },
@@ -5267,7 +5588,7 @@ export function registerCodeRoutes(
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: 'Cannot upload attachment while worker is offline',
-          userMessage: '主力电脑离线，请先开机连接后再发送附件',
+          userMessage: '这台电脑当前离线，请先打开并登录 NBot 后再发送附件',
         });
       }
 
@@ -5338,7 +5659,7 @@ export function registerCodeRoutes(
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: 'Cannot fork session while worker is offline',
-          userMessage: '主力电脑离线，请先开机连接',
+          userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试',
         });
       }
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
@@ -5619,7 +5940,7 @@ export function registerCodeRoutes(
               }
             }
             throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-              message: 'Worker offline when answering question', userMessage: '主力电脑离线，请先开机连接后重试' });
+              message: 'Worker offline when answering question', userMessage: '这台电脑当前离线，请先打开并登录 NBot 后重试' });
           }
           if (connection.nodeId !== questionNodeId) {
             throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,

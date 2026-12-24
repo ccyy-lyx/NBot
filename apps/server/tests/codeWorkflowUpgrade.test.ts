@@ -188,7 +188,7 @@ describe('S2 工作流项目升级接口', () => {
       headers: OWNER_TOKEN_HEADER(ownerToken),
     });
     expect(offline.statusCode).toBe(409);
-    expect(offline.json().error.userMessage).toContain('主力电脑离线');
+    expect(offline.json().error.userMessage).toContain('这台电脑当前离线，请先打开并登录 NBot');
     expect(await injectionRows(app, projectId)).toHaveLength(0);
   });
 

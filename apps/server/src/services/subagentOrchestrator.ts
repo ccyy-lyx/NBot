@@ -931,11 +931,11 @@ export class SubagentOrchestrator {
       nodeId ? [nodeId] : []
     );
     for (const run of rows) {
-      const updated = await this.interruptChildRun(run, '主力电脑掉线，子任务中断', false, nodeId);
+      const updated = await this.interruptChildRun(run, '目标电脑掉线，子任务中断', false, nodeId);
       if (!updated) continue;
       await this.appendParentNotice(
         updated,
-        `子任务《${run.title}》因主力电脑掉线中断`
+        `子任务《${run.title}》因目标电脑掉线中断`
       );
       await this.failWaitingParent(run.parent_session_id);
       this.broadcast(updated, updated.parent_session_id);

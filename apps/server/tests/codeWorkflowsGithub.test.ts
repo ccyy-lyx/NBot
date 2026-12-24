@@ -303,7 +303,7 @@ describe('S2/S5 工作流 GitHub 接口', () => {
         statusCode: 504,
         code: ErrorCode.INTERNAL_ERROR,
         message: 'Worker RPC timeout',
-        userMessage: '主力电脑响应超时，请确认开发电脑在线后重试',
+        userMessage: '目标电脑响应超时，请确认电脑在线后重试',
       })
     );
     const timeoutRes = await app.app.inject({
@@ -312,7 +312,7 @@ describe('S2/S5 工作流 GitHub 接口', () => {
       headers: OWNER_TOKEN_HEADER(ownerToken),
     });
     expect(timeoutRes.statusCode).toBe(400);
-    expect(timeoutRes.json().error.userMessage).toContain('主力电脑响应超时');
+    expect(timeoutRes.json().error.userMessage).toContain('目标电脑响应超时');
 
     rpc.mockRejectedValue(
       new Error("ENOENT: no such file or directory, open 'C:\\Users\\张三\\x'")

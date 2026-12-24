@@ -143,7 +143,7 @@ export async function assertNoForeignProjectOccupancy(
   throw new AppError({
     statusCode: 409, code: 'WORKER_OFFLINE',
     message: 'Worker connection changed during occupancy check',
-    userMessage: '主力电脑连接正在变化，请稍后重试',
+    userMessage: '目标电脑连接正在变化，请稍后重试',
   });
 }
 

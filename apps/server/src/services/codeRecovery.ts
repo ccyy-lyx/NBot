@@ -189,7 +189,7 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
       return { action: 'read', dto: toRecoveryDto(row) };
     }
     if (!deps.workerHub.isOnline() && !deps.workerHub.captureCodeDispatchConnectionForNode) {
-      return { action: 'read', dto: { ...toRecoveryDto(row), error: '主力电脑离线，无法恢复' } };
+      return { action: 'read', dto: { ...toRecoveryDto(row), error: '目标电脑离线，无法恢复' } };
     }
     let connection: { identity: object; nodeId: string; receiptStoreId?: string | null } | null = null;
     let wrongInstall = false;
@@ -215,7 +215,7 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
       }
     } else {
       if (!deps.workerHub.isOnline()) {
-        return { action: 'read', dto: { ...toRecoveryDto(row), error: '主力电脑离线，无法恢复' } };
+        return { action: 'read', dto: { ...toRecoveryDto(row), error: '目标电脑离线，无法恢复' } };
       }
       connection = deps.workerHub.captureCodeDispatchConnection?.() ?? null;
       if (deps.workerHub.captureCodeDispatchConnection && !connection) {

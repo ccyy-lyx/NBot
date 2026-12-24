@@ -3,7 +3,7 @@
  * 职责：
  * 1) 承接本地 Worker 上报的敏感操作审批申请，永久保持 pending 状态（绝无超时自动批准）并异步触发备用提醒；
  * 2) POST /code/approvals/:id/decision 通过数据库条件乐观锁 WHERE status='pending' 防并发双点，重复提交返 409 ALREADY_RESOLVED；
- * 3) 主力电脑断线时联动将全部 pending 审批置为 interrupted_offline 并通知主人三端；
+ * 3) 目标电脑断线时联动将全部 pending 审批置为 interrupted_offline 并通知主人三端；
  * 4) 提供备用外部提醒通道（ntfy/飞书/企微/通用 Webhook）加密配置与脱敏回显。
  */
 import type { FastifyInstance } from 'fastify';
@@ -526,7 +526,7 @@ export function registerCodeApprovalRoutes(
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: 'Worker offline when submitting approval decision',
-          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
+          userMessage: '目标电脑离线，请先打开并登录 NBot 后核对本地改动',
         });
       }
       const isOutside = detail.scope === 'outside';
@@ -574,7 +574,7 @@ export function registerCodeApprovalRoutes(
         const connection = workerHub.captureCodeControlConnectionForNode(detail.worker_node_id);
         if (!connection || connection.nodeId !== detail.worker_node_id) {
           throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-            message: 'Worker connection changed before decision', userMessage: '主力电脑连接已变更，请刷新审批后重试' });
+            message: 'Worker connection changed before decision', userMessage: '目标电脑连接已变更，请刷新审批后重试' });
         }
         if (deviceBinding && (
           connection.channel !== 'desktop' ||
@@ -742,7 +742,7 @@ export function registerCodeApprovalRoutes(
         try {
           if (!isSameConnection()) {
             throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-              message: 'Worker connection changed before delivery', userMessage: '主力电脑连接已变更，审批决议未送达' });
+              message: 'Worker connection changed before delivery', userMessage: '目标电脑连接已变更，审批决议未送达' });
           }
           const delivered = workerHub.sendToNodeControlConnection(connection, 'code.approval_decision', {
             sessionId: result.row.code_session_id, workerReqId: result.row.worker_req_id,
@@ -750,7 +750,7 @@ export function registerCodeApprovalRoutes(
           });
           if (!delivered) {
             throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
-              message: 'Worker connection changed before delivery', userMessage: '主力电脑连接已变更，审批决议未送达' });
+              message: 'Worker connection changed before delivery', userMessage: '目标电脑连接已变更，审批决议未送达' });
           }
           return { ...result, delivered: true as const };
         } catch (error) {

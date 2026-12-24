@@ -308,7 +308,7 @@ async function createAuthorizedWorktree(deps: Parameters<typeof createSessionWor
       ? deps.workerHub.captureCodeControlConnectionForNode(row.worker_node_id)
       : deps.workerHub.captureCodeControlConnection?.();
     if (deps.workerHub.captureCodeControlConnection && connection?.nodeId !== row.worker_node_id) {
-      throw new Error('工作区所属主力电脑未连接');
+      throw new Error('工作区所属电脑未连接');
     }
     installId = connection?.installId ?? null;
     const prepareOnly = Boolean(connection && deps.workerHub.supportsWorktreePreparation?.(connection.identity));

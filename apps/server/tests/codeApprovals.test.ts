@@ -341,7 +341,7 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(0);
       expect(fs.readFileSync(readmePath, 'utf8')).toBe(afterApproveText);
 
-      // 场景 D：等待审批中主力电脑意外掉线（模拟非正常底层断链而非主动 stop）-> 状态变更为 interrupted_offline、Worker 侧挂起计数清零且磁盘零改动
+      // 场景 D：等待审批中目标电脑意外掉线（模拟非正常底层断链而非主动 stop）-> 状态变更为 interrupted_offline、Worker 侧挂起计数清零且磁盘零改动
       const fifthSend = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/messages`,

@@ -1,5 +1,5 @@
 /**
- * 主力电脑反向长连网关（apps/server /ws/worker）
+ * Worker 反向长连网关（apps/server /ws/worker）：承载旧命令行单槽与桌面设备多连接
  * 职责：
  * 1) 使用固定时间对比校验 X-Worker-Token 认证，拒绝未授权接入；
  * 2) 维护单机在线状态、7 大外部助手快照与 45s 心跳超时检测；
@@ -750,7 +750,7 @@ export function buildDefaultAgentsStatus(
       name: item?.name ?? CODE_AGENT_DISPLAY_NAMES[id],
       ready: Boolean(item?.ready),
       version: item?.version,
-      reason: item?.reason ?? (item?.ready ? undefined : '主力电脑离线或未就绪'),
+      reason: item?.reason ?? (item?.ready ? undefined : '目标电脑离线或未就绪'),
       transport: item?.transport === 'cli' ? 'cli' : 'acp',
       models: item?.models,
       reasoningEfforts: item?.reasoningEfforts,
@@ -3393,7 +3393,7 @@ export class WorkerHub {
         statusCode: 409,
         code: ErrorCode.WORKER_OFFLINE,
         message: 'Primary development worker is offline',
-        userMessage: '主力电脑离线，请先开机连接',
+        userMessage: '目标电脑当前离线，请先连接后再试',
       });
     }
     this.socket.send(JSON.stringify({ type, payload }));
@@ -3478,7 +3478,7 @@ export class WorkerHub {
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: 'Primary development worker is offline',
-          userMessage: '主力电脑离线，请先开机连接',
+          userMessage: '目标电脑当前离线，请先连接后再试',
         })
       );
     }
@@ -3492,7 +3492,7 @@ export class WorkerHub {
             statusCode: 504,
             code: ErrorCode.INTERNAL_ERROR,
             message: `Worker RPC ${method} timed out`,
-            userMessage: '主力电脑响应超时，请确认开发电脑在线后重试',
+            userMessage: '目标电脑响应超时，请确认电脑在线后重试',
           })
         );
       }, timeoutMs);
@@ -3899,7 +3899,7 @@ export class WorkerHub {
       if (!this.online || this.pendingReplacementSocket) return;
       this.sweepStaleAgentActivities();
       if (Date.now() - this.lastHeartbeatAt > this.heartbeatTimeoutMs) {
-        this.logger.warn('主力电脑心跳超时，先进入重连宽限，宽限后再判定离线');
+        this.logger.warn('目标电脑心跳超时，先进入重连宽限，宽限后再判定离线');
         const old = this.socket;
         this.handleWorkerDisconnect('heartbeat_timeout');
         if (old && old.readyState === 1) {
@@ -4989,7 +4989,7 @@ export class WorkerHub {
           message: `Worker disconnected (${reason})`,
           userMessage: pending.channel === 'desktop'
             ? '开发电脑连接中断，请稍后重试'
-            : '主力电脑连接中断，正在尝试重连',
+            : '目标电脑连接中断，正在尝试重连',
         })
       );
       this.pendingRpcs.delete(reqId);
@@ -5008,7 +5008,7 @@ export class WorkerHub {
           message: `Worker disconnected (${reason})`,
           userMessage: pending.channel === 'desktop'
             ? '开发电脑连接中断，请稍后重试'
-            : '主力电脑连接中断，正在尝试重连',
+            : '目标电脑连接中断，正在尝试重连',
         })
       );
       this.pendingRpcs.delete(reqId);
@@ -5094,7 +5094,7 @@ export class WorkerHub {
                FROM code_sessions s
               WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
                 AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
-              RETURNING q.id`, [row.id, '主力电脑离线，提问失效']
+              RETURNING q.id`, [row.id, '目标电脑离线，提问失效']
           );
           const batched = await withAttentionWriteBatch(tx, async () => {
             await settlePendingAttention(tx, row.id,
@@ -5110,7 +5110,7 @@ export class WorkerHub {
           approvalId: approval.id, codeSessionId: row.id, status: 'interrupted_offline',
         });
         for (const question of result.questions) this.clientHub.broadcastToRole('owner', 'code.question.closed', {
-          questionId: question.id, codeSessionId: row.id, status: 'closed', closedReason: '主力电脑离线，提问失效',
+          questionId: question.id, codeSessionId: row.id, status: 'closed', closedReason: '目标电脑离线，提问失效',
         });
         this.clientHub.broadcastToRole('owner', 'code.stream', {
           sessionId: row.id,
@@ -5136,7 +5136,7 @@ export class WorkerHub {
     } catch (err) {
       this.logger.error(
         { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
-        '处理主力电脑离线兜底异常'
+        '处理目标电脑离线兜底异常'
       );
     }
   }
@@ -6579,7 +6579,7 @@ export class WorkerHub {
     if (!UUID_PATTERN.test(sessionId) || !frame?.clientMsgId || payload.found !== false ||
         !socketContext || !receiptStore || String(payload.receiptStoreId ?? '').toLowerCase() !== receiptStore) return;
     const { clientMsgId, leaseToken, dispatchSeq } = frame;
-    const reason = '主力电脑没有此任务的接收记录，执行结果未知';
+    const reason = '目标电脑没有此任务的接收记录，执行结果未知';
     const result = await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
       const slot = await this.lockDispatchSession(tx, sessionId, socket);
       if (!slot) return;

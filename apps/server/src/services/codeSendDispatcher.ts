@@ -1314,7 +1314,7 @@ export class CodeSendDispatcher {
               WHERE code_session_id=$1 AND client_msg_id=$2 AND dispatch_close_reason='interrupted'`,
             [sessionId, item.client_msg_id, EXPIRED_DISPATCH_RECEIPT]);
             await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content)
-              VALUES ($1, 'system', '主力电脑未确认收到直发任务，执行结果未知。请检查本地改动后恢复会话。')`, [sessionId]);
+              VALUES ($1, 'system', '目标电脑未确认收到直发任务，执行结果未知。请检查本地改动后恢复会话。')`, [sessionId]);
             let deliveryChange: { scopeKey: string } | null = null;
             const snapshot = ContextExclusionSnapshotSchema.safeParse(input.context_exclusion_snapshot);
             if (snapshot.success && contextExclusionIds(snapshot.data).length) {
