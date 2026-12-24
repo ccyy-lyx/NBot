@@ -86,6 +86,14 @@ Var /GLOBAL NBotAllowPartialOld
 Var /GLOBAL NBotRestoreBackupOk
 Var /GLOBAL NBotFindHandle
 Var /GLOBAL NBotFindName
+; 切换记录绑定目录（targetDir）、半写登记恢复与 FINALIZE 卸载器暂存/补偿
+Var /GLOBAL NBotSwitchTargetDir
+Var /GLOBAL NBotHalfManuRaw
+Var /GLOBAL NBotHalfLocRaw
+Var /GLOBAL NBotStashPath
+Var /GLOBAL NBotStashOk
+Var /GLOBAL NBotFileSizeVal
+Var /GLOBAL NBotFileSizeOk
 ; 安装阶段 A/B 与系统登记快照/补偿
 Var /GLOBAL NBotValidateOk
 Var /GLOBAL NBotCommitOk
@@ -523,6 +531,7 @@ Function ${P}NBotWriteState
   Push $3
   Push $4
   Push $5
+  Push $6
   StrCpy $NBotStateWriteOk 0
   StrCpy $1 "$NBotMaintRoot\switch-state.ini.tmp"
   Delete "$1"
@@ -538,6 +547,7 @@ Function ${P}NBotWriteState
   FileWrite $0 "oldResourcesFile=$NBotSwitchOldResourcesFile$\r$\n"
   FileWrite $0 "newResourcesFile=$NBotSwitchNewResourcesFile$\r$\n"
   FileWrite $0 "snapshotMode=$NBotSwitchSnapshotMode$\r$\n"
+  FileWrite $0 "targetDir=$NBotSwitchTargetDir$\r$\n"
   FileWrite $0 "freshDirExisted=$NBotSwitchFreshDirExisted$\r$\n"
   FileWrite $0 "oldFileCount=$\r$\n"
   FileWrite $0 "oldTotalBytes=$\r$\n"
@@ -553,6 +563,7 @@ NBot_${S}_ws_verify:
   StrCpy $3 "$NBotSwitchMaintenanceId"
   StrCpy $4 "$NBotSwitchState"
   StrCpy $5 "$NBotSwitchNewVersion"
+  StrCpy $6 "$NBotSwitchTargetDir"
   StrCpy $2 "$NBotStateFile"
   StrCpy $NBotStateFile "$1"
   Call ${P}NBotLoadState
@@ -562,6 +573,7 @@ NBot_${S}_ws_check:
   StrCmp $NBotSwitchMaintenanceId "$3" 0 NBot_${S}_ws_fail
   StrCmp $NBotSwitchState "$4" 0 NBot_${S}_ws_fail
   StrCmp $NBotSwitchNewVersion "$5" 0 NBot_${S}_ws_fail
+  StrCmp $NBotSwitchTargetDir "$6" 0 NBot_${S}_ws_fail
   System::Call 'kernel32::MoveFileExW(w "$1", w "$NBotMaintRoot\switch-state.ini", i 0x9) i .r0'
   IntCmp $0 0 NBot_${S}_ws_fail NBot_${S}_ws_ok NBot_${S}_ws_ok
 NBot_${S}_ws_ok:
@@ -570,6 +582,7 @@ NBot_${S}_ws_ok:
 NBot_${S}_ws_fail:
   Delete "$1"
 NBot_${S}_ws_done:
+  Pop $6
   Pop $5
   Pop $4
   Pop $3
@@ -593,6 +606,7 @@ Function ${P}NBotLoadState
   StrCpy $NBotSwitchOldResourcesFile ""
   StrCpy $NBotSwitchNewResourcesFile ""
   StrCpy $NBotSwitchSnapshotMode "legacy"
+  StrCpy $NBotSwitchTargetDir ""
   StrCpy $NBotSwitchFreshDirExisted ""
   StrCmp $NBotStateFile "" 0 NBot_${S}_load_path_ok
   StrCpy $NBotStateFile "$NBotMaintRoot\switch-state.ini"
@@ -653,8 +667,13 @@ NBot_${S}_load_newres:
   Goto NBot_${S}_load_loop
 NBot_${S}_load_snap:
   StrCpy $2 $1 13
-  StrCmp $2 "snapshotMode=" 0 NBot_${S}_load_freshex
+  StrCmp $2 "snapshotMode=" 0 NBot_${S}_load_target
   StrCpy $NBotSwitchSnapshotMode $1 "" 13
+  Goto NBot_${S}_load_loop
+NBot_${S}_load_target:
+  StrCpy $2 $1 10
+  StrCmp $2 "targetDir=" 0 NBot_${S}_load_freshex
+  StrCpy $NBotSwitchTargetDir $1 "" 10
   Goto NBot_${S}_load_loop
 NBot_${S}_load_freshex:
   StrCpy $2 $1 16
@@ -1389,9 +1408,115 @@ NBot_${S}_red_done:
   Pop $0
 FunctionEnd
 
-; 显式卸载 FINALIZE（仍持同一维护锁）：仅在 PRECOMMIT 验净与产品专属资料清理全部成功后，
-; 按序受检清理快捷方式/关联 → 删除 UNINSTKEY/MANUPRODUCTKEY → 删除卸载器 → 移除空安装目录 →
-; 删除维护锁文件并核对 → 释放同一维护锁 → 移除空维护目录与空产品根目录。
+; 读取文件大小（字节，小于 4GB）；不存在或打开失败置 $NBotFileSizeOk=0。
+; 输入：$NBotCheckPath；输出：$NBotFileSizeVal、$NBotFileSizeOk。保存并恢复 $0/$1，避免覆盖调用方寄存器。
+Function ${P}NBotFileSize
+  Push $0
+  Push $1
+  StrCpy $NBotFileSizeOk 0
+  StrCpy $NBotFileSizeVal 0
+  System::Call 'kernel32::CreateFileW(w "$NBotCheckPath", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p .r0'
+  StrCmp $0 "-1" NBot_${S}_fsz_done
+  StrCmp $0 "0" NBot_${S}_fsz_done
+  System::Call 'kernel32::GetFileSize(p $0, p 0) i .r1'
+  System::Call 'kernel32::CloseHandle(p $0)'
+  StrCmp $1 "4294967295" NBot_${S}_fsz_done
+  StrCpy $NBotFileSizeVal "$1"
+  StrCpy $NBotFileSizeOk 1
+NBot_${S}_fsz_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; FINALIZE 暂存：把当前 $INSTDIR\uninstall.exe 原样备份到私有维护目录，供后续失败时回拷。
+; 输出：$NBotStashOk=1（$NBotStashPath 为备份文件）；失败时清理备份并置 0（此时登记与卸载器均未动）。
+Function ${P}NBotStashUninstaller
+  Push $0
+  Push $1
+  StrCpy $NBotStashOk 0
+  StrCpy $NBotStashPath "$NBotMaintRoot\uninstaller-backup.bin"
+  Delete "$NBotStashPath"
+  IfFileExists "$INSTDIR\uninstall.exe" NBot_${S}_stu_src NBot_${S}_stu_done
+NBot_${S}_stu_src:
+  StrCpy $NBotCheckPath "$INSTDIR\uninstall.exe"
+  Call ${P}NBotFileSize
+  StrCmp $NBotFileSizeOk "1" NBot_${S}_stu_size NBot_${S}_stu_done
+NBot_${S}_stu_size:
+  StrCpy $1 "$NBotFileSizeVal"
+  System::Call 'kernel32::CopyFileW(w "$INSTDIR\uninstall.exe", w "$NBotStashPath", i 0) i .r0'
+  IntCmp $0 0 NBot_${S}_stu_done NBot_${S}_stu_copied NBot_${S}_stu_copied
+NBot_${S}_stu_copied:
+  IfFileExists "$NBotStashPath" NBot_${S}_stu_verify NBot_${S}_stu_done
+NBot_${S}_stu_verify:
+  StrCpy $NBotCheckPath "$NBotStashPath"
+  Call ${P}NBotFileSize
+  StrCmp $NBotFileSizeOk "1" NBot_${S}_stu_cmp NBot_${S}_stu_fail
+NBot_${S}_stu_cmp:
+  StrCmp $NBotFileSizeVal "$1" NBot_${S}_stu_ok NBot_${S}_stu_fail
+NBot_${S}_stu_ok:
+  StrCpy $NBotStashOk 1
+  Goto NBot_${S}_stu_done
+NBot_${S}_stu_fail:
+  Delete "$NBotStashPath"
+NBot_${S}_stu_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; FINALIZE 补偿：把暂存的卸载器原样拷回 $INSTDIR\uninstall.exe 并核对存在且大小一致。
+; 输出：$NBotCleanupOk=1 成功；0 失败（保留暂存备份供维护）。
+Function ${P}NBotRestoreStashedUninstaller
+  Push $0
+  Push $1
+  StrCpy $NBotCleanupOk 0
+  StrCmp $NBotStashOk "1" NBot_${S}_rsu_ready NBot_${S}_rsu_done
+NBot_${S}_rsu_ready:
+  StrCpy $NBotCheckPath "$INSTDIR"
+  Call ${P}NBotCheckDirSafe
+  StrCmp $NBotPathOk "1" NBot_${S}_rsu_dir NBot_${S}_rsu_done
+NBot_${S}_rsu_dir:
+  CreateDirectory "$INSTDIR"
+  System::Call 'kernel32::CopyFileW(w "$NBotStashPath", w "$INSTDIR\uninstall.exe", i 1) i .r0'
+  IntCmp $0 0 NBot_${S}_rsu_done NBot_${S}_rsu_copied NBot_${S}_rsu_copied
+NBot_${S}_rsu_copied:
+  IfFileExists "$INSTDIR\uninstall.exe" NBot_${S}_rsu_expected_size NBot_${S}_rsu_done
+NBot_${S}_rsu_expected_size:
+  StrCpy $NBotCheckPath "$NBotStashPath"
+  Call ${P}NBotFileSize
+  StrCmp $NBotFileSizeOk "1" NBot_${S}_rsu_expected NBot_${S}_rsu_done
+NBot_${S}_rsu_expected:
+  StrCpy $1 "$NBotFileSizeVal"
+  StrCpy $NBotCheckPath "$INSTDIR\uninstall.exe"
+  Call ${P}NBotFileSize
+  StrCmp $NBotFileSizeOk "1" NBot_${S}_rsu_actual NBot_${S}_rsu_done
+NBot_${S}_rsu_actual:
+  StrCmp $NBotFileSizeVal "$1" NBot_${S}_rsu_ok NBot_${S}_rsu_done
+NBot_${S}_rsu_ok:
+  StrCpy $NBotCleanupOk 1
+NBot_${S}_rsu_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; FINALIZE 登记/快捷方式失败补偿：按本事务登记快照还原登记与快捷方式，并恢复原卸载器；
+; 全部恢复成功后清理暂存备份。输出 $NBotRollbackOk=1/0（失败时保留现场与暂存备份供维护）。
+Function ${P}NBotCompensateFinalizeRegistration
+  StrCpy $NBotRollbackOk "0"
+  Call ${P}NBotApplyRegistrationSnapshot
+  StrCmp $NBotRestoreOk "1" NBot_${S}_cfr_stash NBot_${S}_cfr_done
+NBot_${S}_cfr_stash:
+  Call ${P}NBotRestoreStashedUninstaller
+  StrCmp $NBotCleanupOk "1" NBot_${S}_cfr_ok NBot_${S}_cfr_done
+NBot_${S}_cfr_ok:
+  Delete "$NBotStashPath"
+  StrCpy $NBotRollbackOk "1"
+NBot_${S}_cfr_done:
+FunctionEnd
+
+; 显式卸载 FINALIZE（仍持同一维护锁）：仅在 PRECOMMIT 验净与产品专属资料清理全部成功后：
+; 0) 暂存当前 uninstall.exe → 1) 受检删除卸载器 → 2) 受检移除空安装目录 → 3) 快照并清理快捷方式/关联、
+; 注销 UNINSTKEY/MANUPRODUCTKEY → 4) 清理暂存与快照、删除维护锁文件并释放同一维护锁 → 移除空维护目录与空产品根目录。
+; 1/2/3 任一步失败都使 Windows 原卸载入口（登记 + 可运行 uninstall.exe）保持一致且可重试。
 ; /UPDATE 模式仅删除锁文件并释放维护锁，明确跳过资料与登记/快捷方式/卸载器清理。
 Function ${P}NBotFinalizeUninstall
   StrCmp $NBotMaintLockHandle "" NBot_${S}_fin_nolock NBot_${S}_fin_lock_ok
@@ -1400,26 +1525,89 @@ NBot_${S}_fin_nolock:
 NBot_${S}_fin_lock_ok:
   StrCmp $NBotMaintMode "update" NBot_${S}_fin_lock_cleanup NBot_${S}_fin_explicit
 NBot_${S}_fin_explicit:
+  ; 0) 先暂存当前卸载器：此时 Windows 卸载登记尚未删除；暂存失败直接中止，登记与卸载器原样保留。
+  Call ${P}NBotStashUninstaller
+  StrCmp $NBotStashOk "1" NBot_${S}_fin_stash_ok NBot_${S}_fin_stash_fail
+NBot_${S}_fin_stash_fail:
+  Abort "卸载无法备份当前卸载程序，已停止收尾；Windows 卸载登记与卸载程序均保持原样。"
+NBot_${S}_fin_stash_ok:
+  ; 1) 先受检删除卸载器 uninstall.exe：失败时登记与卸载程序均 100% 原样保留，清暂存后中止供原入口重试。
+  Call ${P}NBotDeleteUninstallerChecked
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_uninst_ok NBot_${S}_fin_uninst_fail
+NBot_${S}_fin_uninst_fail:
+  Delete "$NBotStashPath"
+  Abort "卸载无法删除 NBot 卸载程序，已停止收尾并保留 Windows 卸载登记与卸载程序，请关闭占用程序后从原入口重试。"
+NBot_${S}_fin_uninst_ok:
+  ; 2) 再受检移除空安装目录（仅删空目录、不使用 /REBOOTOK）；失败时把暂存卸载器原样拷回并核验，
+  ;    此时 Windows 卸载登记仍 100% 完好，用户仍可从原入口重试。
+  StrCpy $NBotCheckPath "$INSTDIR"
+  Call ${P}NBotRemoveEmptyDirChecked
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_rmdir_ok NBot_${S}_fin_rmdir_fail
+NBot_${S}_fin_rmdir_fail:
+  Call ${P}NBotRestoreStashedUninstaller
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_rmdir_restored NBot_${S}_fin_rmdir_restore_fail
+NBot_${S}_fin_rmdir_restored:
+  Delete "$NBotStashPath"
+  Abort "卸载无法移除空的 NBot 安装目录；已恢复原卸载程序并保留 Windows 卸载登记，请关闭占用程序后从原入口重试。"
+NBot_${S}_fin_rmdir_restore_fail:
+  Abort "卸载无法移除空的 NBot 安装目录，且恢复原卸载程序失败；已保留 Windows 卸载登记与暂存备份，请保留本机并联系维护。"
+NBot_${S}_fin_rmdir_ok:
+  ; 3) 卸载器与空目录移除完成后，才记录登记/快捷方式快照并清理关联、快捷方式与 Windows 卸载登记；
+  ;    任一步失败按快照补偿并还原卸载器，保持原入口可用。
+  StrCpy $NBotRegCaptureOk "0"
+  Call ${P}NBotCaptureRegistration
+  StrCmp $NBotRegCaptureOk "1" NBot_${S}_fin_snap_ok NBot_${S}_fin_snap_fail
+NBot_${S}_fin_snap_fail:
+  Call ${P}NBotRestoreStashedUninstaller
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_snap_restored NBot_${S}_fin_snap_restore_fail
+NBot_${S}_fin_snap_restored:
+  Delete "$NBotStashPath"
+  Abort "卸载无法记录系统登记快照，已停止收尾并恢复原卸载程序、保留 Windows 卸载登记以便重试。"
+NBot_${S}_fin_snap_restore_fail:
+  Abort "卸载无法记录系统登记快照且恢复原卸载程序失败；已保留 Windows 卸载登记与暂存备份，请保留本机并联系维护。"
+NBot_${S}_fin_snap_ok:
+  !ifmacrodef NBotTemplateUnassociateAssociations
+    !insertmacro NBotTemplateUnassociateAssociations
+  !endif
   Call ${P}NBotCleanupShortcutsChecked
   StrCmp $NBotCleanupOk "1" NBot_${S}_fin_sc_ok NBot_${S}_fin_sc_fail
 NBot_${S}_fin_sc_fail:
-  Abort "卸载无法清理 NBot 快捷方式，已停止收尾并保留卸载入口以便重试。"
+  Call ${P}NBotCompensateFinalizeRegistration
+  StrCmp $NBotRollbackOk "1" NBot_${S}_fin_sc_restored NBot_${S}_fin_sc_restore_fail
+NBot_${S}_fin_sc_restored:
+  Abort "卸载无法清理 NBot 快捷方式；已按快照恢复登记与快捷方式并还原卸载程序，可从原入口重试。"
+NBot_${S}_fin_sc_restore_fail:
+  Abort "卸载无法清理 NBot 快捷方式且补偿恢复未通过；已保留现场与暂存备份，请保留本机并联系维护。"
 NBot_${S}_fin_sc_ok:
   Call ${P}NBotDeleteUninstallRegistrationChecked
   StrCmp $NBotCleanupOk "1" NBot_${S}_fin_reg_ok NBot_${S}_fin_reg_fail
 NBot_${S}_fin_reg_fail:
-  Abort "卸载无法注销 NBot 系统登记，已停止收尾并保留卸载入口以便重试。"
+  Call ${P}NBotCompensateFinalizeRegistration
+  StrCmp $NBotRollbackOk "1" NBot_${S}_fin_reg_restored NBot_${S}_fin_reg_restore_fail
+NBot_${S}_fin_reg_restored:
+  Abort "卸载无法注销 NBot 系统登记；已按快照恢复登记与快捷方式并还原卸载程序，可从原入口重试。"
+NBot_${S}_fin_reg_restore_fail:
+  Abort "卸载无法注销 NBot 系统登记且补偿恢复未通过；已保留现场与暂存备份，请保留本机并联系维护。"
 NBot_${S}_fin_reg_ok:
-  Call ${P}NBotDeleteUninstallerChecked
-  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_uninst_ok NBot_${S}_fin_uninst_fail
-NBot_${S}_fin_uninst_fail:
-  Abort "卸载无法删除 NBot 卸载程序，已停止收尾并保留现场。"
-NBot_${S}_fin_uninst_ok:
-  StrCpy $NBotCheckPath "$INSTDIR"
+  ; 4) 步骤 1–3 全部成功后，受检清理暂存备份与登记快照（避免残留阻塞空维护目录移除）。
+  StrCpy $NBotCleanupOk "1"
+  StrCpy $NBotCheckPath "$NBotStashPath"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records\$NBotMaintId\registration-snapshot.ini"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records\$NBotMaintId\shortcut-startmenu.lnk"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records\$NBotMaintId\shortcut-desktop.lnk"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records\$NBotMaintId"
   Call ${P}NBotRemoveEmptyDirChecked
-  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_lock_cleanup NBot_${S}_fin_rmdir_fail
-NBot_${S}_fin_rmdir_fail:
-  Abort "卸载无法移除空的 NBot 安装目录，请手动检查残留目录。"
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_clean_rec NBot_${S}_fin_clean_fail
+NBot_${S}_fin_clean_rec:
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records"
+  Call ${P}NBotRemoveEmptyDirChecked
+  StrCmp $NBotCleanupOk "1" NBot_${S}_fin_lock_cleanup NBot_${S}_fin_clean_fail
+NBot_${S}_fin_clean_fail:
+  Abort "卸载已清理 Windows 卸载登记与安装文件，但清理维护临时备份失败，请手动检查残留维护目录。"
 NBot_${S}_fin_lock_cleanup:
   ; 持锁期间标记删除锁文件（句柄以 DELETE 访问 + FILE_SHARE_DELETE 打开），核对确实不存在后才释放同一句柄。
   System::Call 'kernel32::DeleteFileW(w "$NBotMaintRoot\maintenance.lock") i .r0'
@@ -1449,6 +1637,617 @@ NBot_${S}_fin_dir1_ok:
 NBot_${S}_fin_final_fail:
   Abort "卸载已清理登记并释放维护锁，但移除空目录失败，请手动检查残留目录。"
 NBot_${S}_fin_done:
+FunctionEnd
+
+; ---------------------------------------------------------------------------
+; 系统登记/快捷方式快照、回读核验与补偿还原
+; ---------------------------------------------------------------------------
+
+; 去行尾 CR/LF：$NBotLineIn -> $NBotLineOut。
+Function ${P}NBotChompLine
+  Push $0
+  Push $1
+  StrCpy $0 "$NBotLineIn"
+NBot_${S}_chomp_loop:
+  StrCmp $0 "" NBot_${S}_chomp_done
+  StrCpy $1 $0 1 -1
+  StrCmp $1 "$\r" NBot_${S}_chomp_cut
+  StrCmp $1 "$\n" NBot_${S}_chomp_cut NBot_${S}_chomp_done
+NBot_${S}_chomp_cut:
+  StrCpy $0 $0 -1
+  Goto NBot_${S}_chomp_loop
+NBot_${S}_chomp_done:
+  StrCpy $NBotLineOut "$0"
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 读取 records\<id>\registration-snapshot.ini。$NBotSnapState：0=不存在，1=有效，2=存在但损坏。
+Function ${P}NBotLoadRegistrationSnapshot
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $NBotSnapState "0"
+  StrCpy $NBotSnapUninstExisted ""
+  StrCpy $NBotSnapManuExisted ""
+  StrCpy $NBotSnapDisplayName ""
+  StrCpy $NBotSnapDisplayIcon ""
+  StrCpy $NBotSnapDisplayVersion ""
+  StrCpy $NBotSnapPublisher ""
+  StrCpy $NBotSnapInstallLocation ""
+  StrCpy $NBotSnapUninstallString ""
+  StrCpy $NBotSnapMainBinaryName ""
+  StrCpy $NBotSnapEstimatedSize ""
+  StrCpy $NBotSnapNoModify ""
+  StrCpy $NBotSnapNoRepair ""
+  StrCpy $NBotSnapUrlInfoAbout ""
+  StrCpy $NBotSnapUrlUpdateInfo ""
+  StrCpy $NBotSnapHelpLink ""
+  StrCpy $NBotSnapManuDefault ""
+  StrCpy $NBotSnapStartMenuExisted ""
+  StrCpy $NBotSnapDesktopExisted ""
+  StrCpy $NBotSnapStartMenuPath ""
+  StrCpy $NBotSnapDesktopPath ""
+  StrCpy $NBotSnapFile "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini"
+  IfFileExists "$NBotSnapFile" NBot_${S}_lrs_open NBot_${S}_lrs_done
+NBot_${S}_lrs_open:
+  ; 快照文件存在但无法打开/读取一律按损坏处理（fail closed），不得当作“没有快照”。
+  StrCpy $NBotSnapState "2"
+  ClearErrors
+  FileOpen $0 "$NBotSnapFile" r
+  IfErrors NBot_${S}_lrs_done
+  ClearErrors
+  FileRead $0 $1
+  IfErrors NBot_${S}_lrs_close
+  StrCpy $NBotLineIn "$1"
+  Call ${P}NBotChompLine
+  StrCmp $NBotLineOut "version=1" NBot_${S}_lrs_loop NBot_${S}_lrs_close
+NBot_${S}_lrs_loop:
+  ClearErrors
+  FileRead $0 $1
+  IfErrors NBot_${S}_lrs_finish
+  StrCpy $NBotLineIn "$1"
+  Call ${P}NBotChompLine
+  StrCpy $1 "$NBotLineOut"
+  StrCmp $1 "" NBot_${S}_lrs_loop
+  StrCpy $2 $1 17
+  StrCmp $2 "uninstKeyExisted=" 0 NBot_${S}_lrs_p2
+  StrCpy $NBotSnapUninstExisted $1 "" 17
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p2:
+  StrCpy $2 $1 15
+  StrCmp $2 "manuKeyExisted=" 0 NBot_${S}_lrs_p3
+  StrCpy $NBotSnapManuExisted $1 "" 15
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p3:
+  StrCpy $2 $1 12
+  StrCmp $2 "displayName=" 0 NBot_${S}_lrs_p4
+  StrCpy $NBotSnapDisplayName $1 "" 12
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p4:
+  StrCpy $2 $1 12
+  StrCmp $2 "displayIcon=" 0 NBot_${S}_lrs_p5
+  StrCpy $NBotSnapDisplayIcon $1 "" 12
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p5:
+  StrCpy $2 $1 15
+  StrCmp $2 "displayVersion=" 0 NBot_${S}_lrs_p6
+  StrCpy $NBotSnapDisplayVersion $1 "" 15
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p6:
+  StrCpy $2 $1 10
+  StrCmp $2 "publisher=" 0 NBot_${S}_lrs_p7
+  StrCpy $NBotSnapPublisher $1 "" 10
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p7:
+  StrCpy $2 $1 16
+  StrCmp $2 "installLocation=" 0 NBot_${S}_lrs_p8
+  StrCpy $NBotSnapInstallLocation $1 "" 16
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p8:
+  StrCpy $2 $1 16
+  StrCmp $2 "uninstallString=" 0 NBot_${S}_lrs_p9
+  StrCpy $NBotSnapUninstallString $1 "" 16
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p9:
+  StrCpy $2 $1 15
+  StrCmp $2 "mainBinaryName=" 0 NBot_${S}_lrs_p10
+  StrCpy $NBotSnapMainBinaryName $1 "" 15
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p10:
+  StrCpy $2 $1 14
+  StrCmp $2 "estimatedSize=" 0 NBot_${S}_lrs_p11
+  StrCpy $NBotSnapEstimatedSize $1 "" 14
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p11:
+  StrCpy $2 $1 9
+  StrCmp $2 "noModify=" 0 NBot_${S}_lrs_p12
+  StrCpy $NBotSnapNoModify $1 "" 9
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p12:
+  StrCpy $2 $1 9
+  StrCmp $2 "noRepair=" 0 NBot_${S}_lrs_p13
+  StrCpy $NBotSnapNoRepair $1 "" 9
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p13:
+  StrCpy $2 $1 13
+  StrCmp $2 "urlInfoAbout=" 0 NBot_${S}_lrs_p14
+  StrCpy $NBotSnapUrlInfoAbout $1 "" 13
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p14:
+  StrCpy $2 $1 14
+  StrCmp $2 "urlUpdateInfo=" 0 NBot_${S}_lrs_p15
+  StrCpy $NBotSnapUrlUpdateInfo $1 "" 14
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p15:
+  StrCpy $2 $1 9
+  StrCmp $2 "helpLink=" 0 NBot_${S}_lrs_p16
+  StrCpy $NBotSnapHelpLink $1 "" 9
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p16:
+  StrCpy $2 $1 12
+  StrCmp $2 "manuDefault=" 0 NBot_${S}_lrs_p17
+  StrCpy $NBotSnapManuDefault $1 "" 12
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p17:
+  StrCpy $2 $1 17
+  StrCmp $2 "startMenuExisted=" 0 NBot_${S}_lrs_p18
+  StrCpy $NBotSnapStartMenuExisted $1 "" 17
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p18:
+  StrCpy $2 $1 15
+  StrCmp $2 "desktopExisted=" 0 NBot_${S}_lrs_p19
+  StrCpy $NBotSnapDesktopExisted $1 "" 15
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p19:
+  StrCpy $2 $1 14
+  StrCmp $2 "startMenuPath=" 0 NBot_${S}_lrs_p20
+  StrCpy $NBotSnapStartMenuPath $1 "" 14
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_p20:
+  StrCpy $2 $1 12
+  StrCmp $2 "desktopPath=" 0 NBot_${S}_lrs_loop
+  StrCpy $NBotSnapDesktopPath $1 "" 12
+  Goto NBot_${S}_lrs_loop
+NBot_${S}_lrs_finish:
+  FileClose $0
+  ; 必需布尔字段必须存在且仅能为 0/1，否则视为损坏快照（fail closed）
+  StrCmp $NBotSnapUninstExisted "0" NBot_${S}_lrs_b1
+  StrCmp $NBotSnapUninstExisted "1" NBot_${S}_lrs_b1 NBot_${S}_lrs_fail
+NBot_${S}_lrs_b1:
+  StrCmp $NBotSnapManuExisted "0" NBot_${S}_lrs_b2
+  StrCmp $NBotSnapManuExisted "1" NBot_${S}_lrs_b2 NBot_${S}_lrs_fail
+NBot_${S}_lrs_b2:
+  StrCmp $NBotSnapStartMenuExisted "0" NBot_${S}_lrs_b3
+  StrCmp $NBotSnapStartMenuExisted "1" NBot_${S}_lrs_b3 NBot_${S}_lrs_fail
+NBot_${S}_lrs_b3:
+  StrCmp $NBotSnapDesktopExisted "0" NBot_${S}_lrs_ok
+  StrCmp $NBotSnapDesktopExisted "1" NBot_${S}_lrs_ok NBot_${S}_lrs_fail
+NBot_${S}_lrs_ok:
+  ; 有存在快捷方式的记录时，路径与备份文件必须可用
+  StrCmp $NBotSnapStartMenuExisted "1" NBot_${S}_lrs_sm_need NBot_${S}_lrs_sm_ok
+NBot_${S}_lrs_sm_need:
+  StrCmp $NBotSnapStartMenuPath "" NBot_${S}_lrs_fail
+  IfFileExists "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-startmenu.lnk" NBot_${S}_lrs_sm_ok NBot_${S}_lrs_fail
+NBot_${S}_lrs_sm_ok:
+  StrCmp $NBotSnapDesktopExisted "1" NBot_${S}_lrs_dm_need NBot_${S}_lrs_dm_ok
+NBot_${S}_lrs_dm_need:
+  StrCmp $NBotSnapDesktopPath "" NBot_${S}_lrs_fail
+  IfFileExists "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-desktop.lnk" NBot_${S}_lrs_dm_ok NBot_${S}_lrs_fail
+NBot_${S}_lrs_dm_ok:
+  StrCpy $NBotSnapState "1"
+  Goto NBot_${S}_lrs_done
+NBot_${S}_lrs_fail:
+  StrCpy $NBotSnapState "2"
+  Goto NBot_${S}_lrs_done
+NBot_${S}_lrs_close:
+  FileClose $0
+NBot_${S}_lrs_done:
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 原子写入系统登记快照（同目录临时文件 → 回读校验失败检查 → MoveFileExW 替换写穿透）。
+Function ${P}NBotWriteRegistrationSnapshot
+  Push $0
+  Push $1
+  StrCpy $NBotSnapWriteOk "0"
+  StrCpy $1 "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini.tmp"
+  Delete "$1"
+  ClearErrors
+  FileOpen $0 "$1" w
+  IfErrors NBot_${S}_wrs_done
+  FileWrite $0 "version=1$\r$\n"
+  FileWrite $0 "uninstKeyExisted=$NBotSnapUninstExisted$\r$\n"
+  FileWrite $0 "manuKeyExisted=$NBotSnapManuExisted$\r$\n"
+  FileWrite $0 "displayName=$NBotSnapDisplayName$\r$\n"
+  FileWrite $0 "displayIcon=$NBotSnapDisplayIcon$\r$\n"
+  FileWrite $0 "displayVersion=$NBotSnapDisplayVersion$\r$\n"
+  FileWrite $0 "publisher=$NBotSnapPublisher$\r$\n"
+  FileWrite $0 "installLocation=$NBotSnapInstallLocation$\r$\n"
+  FileWrite $0 "uninstallString=$NBotSnapUninstallString$\r$\n"
+  FileWrite $0 "mainBinaryName=$NBotSnapMainBinaryName$\r$\n"
+  FileWrite $0 "estimatedSize=$NBotSnapEstimatedSize$\r$\n"
+  FileWrite $0 "noModify=$NBotSnapNoModify$\r$\n"
+  FileWrite $0 "noRepair=$NBotSnapNoRepair$\r$\n"
+  FileWrite $0 "urlInfoAbout=$NBotSnapUrlInfoAbout$\r$\n"
+  FileWrite $0 "urlUpdateInfo=$NBotSnapUrlUpdateInfo$\r$\n"
+  FileWrite $0 "helpLink=$NBotSnapHelpLink$\r$\n"
+  FileWrite $0 "manuDefault=$NBotSnapManuDefault$\r$\n"
+  FileWrite $0 "startMenuExisted=$NBotSnapStartMenuExisted$\r$\n"
+  FileWrite $0 "desktopExisted=$NBotSnapDesktopExisted$\r$\n"
+  FileWrite $0 "startMenuPath=$NBotSnapStartMenuPath$\r$\n"
+  FileWrite $0 "desktopPath=$NBotSnapDesktopPath$\r$\n"
+  IfErrors NBot_${S}_wrs_close_fail
+  FileClose $0
+  System::Call 'kernel32::MoveFileExW(w "$1", w "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini", i 0x9) i .r0'
+  IntCmp $0 0 NBot_${S}_wrs_fail NBot_${S}_wrs_ok NBot_${S}_wrs_ok
+NBot_${S}_wrs_close_fail:
+  FileClose $0
+NBot_${S}_wrs_fail:
+  Delete "$1"
+  Goto NBot_${S}_wrs_done
+NBot_${S}_wrs_ok:
+  StrCpy $NBotSnapWriteOk "1"
+NBot_${S}_wrs_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 阶段 B 写入前捕获原系统登记存在性/旧值与现有快捷方式文件；任一失败置 $NBotRegCaptureOk=0。
+Function ${P}NBotCaptureRegistration
+  Push $0
+  Push $1
+  StrCpy $NBotRegCaptureOk "0"
+  StrCpy $NBotSnapDirId "$NBotMaintId"
+  CreateDirectory "$NBotMaintRoot\records"
+  CreateDirectory "$NBotMaintRoot\records\$NBotMaintId"
+
+  StrCpy $NBotSnapUninstExisted "0"
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  IfErrors NBot_${S}_cap_u_missing
+  StrCpy $NBotSnapUninstExisted "1"
+NBot_${S}_cap_u_missing:
+  StrCpy $NBotSnapManuExisted "0"
+  ClearErrors
+  ReadRegStr $0 SHCTX "${MANUPRODUCTKEY}" ""
+  IfErrors NBot_${S}_cap_m_missing
+  StrCpy $NBotSnapManuExisted "1"
+NBot_${S}_cap_m_missing:
+  ClearErrors
+  ReadRegStr $NBotSnapDisplayName SHCTX "${UNINSTKEY}" "DisplayName"
+  ClearErrors
+  ReadRegStr $NBotSnapDisplayIcon SHCTX "${UNINSTKEY}" "DisplayIcon"
+  ClearErrors
+  ReadRegStr $NBotSnapDisplayVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ClearErrors
+  ReadRegStr $NBotSnapPublisher SHCTX "${UNINSTKEY}" "Publisher"
+  ClearErrors
+  ReadRegStr $NBotSnapInstallLocation SHCTX "${UNINSTKEY}" "InstallLocation"
+  ClearErrors
+  ReadRegStr $NBotSnapUninstallString SHCTX "${UNINSTKEY}" "UninstallString"
+  ClearErrors
+  ReadRegStr $NBotSnapMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
+  ClearErrors
+  ReadRegStr $NBotSnapUrlInfoAbout SHCTX "${UNINSTKEY}" "URLInfoAbout"
+  ClearErrors
+  ReadRegStr $NBotSnapUrlUpdateInfo SHCTX "${UNINSTKEY}" "URLUpdateInfo"
+  ClearErrors
+  ReadRegStr $NBotSnapHelpLink SHCTX "${UNINSTKEY}" "HelpLink"
+  ClearErrors
+  ReadRegStr $NBotSnapManuDefault SHCTX "${MANUPRODUCTKEY}" ""
+  StrCpy $NBotSnapNoModify ""
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoModify"
+  IfErrors NBot_${S}_cap_nm_missing
+  StrCpy $NBotSnapNoModify "$0"
+NBot_${S}_cap_nm_missing:
+  StrCpy $NBotSnapNoRepair ""
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoRepair"
+  IfErrors NBot_${S}_cap_nr_missing
+  StrCpy $NBotSnapNoRepair "$0"
+NBot_${S}_cap_nr_missing:
+  StrCpy $NBotSnapEstimatedSize ""
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "EstimatedSize"
+  IfErrors NBot_${S}_cap_es_missing
+  StrCpy $NBotSnapEstimatedSize "$0"
+NBot_${S}_cap_es_missing:
+  ; 快捷方式路径与现有文件备份
+  !if "${STARTMENUFOLDER}" != ""
+    StrCmp $AppStartMenuFolder "" NBot_${S}_cap_sm_default NBot_${S}_cap_sm_set
+NBot_${S}_cap_sm_default:
+    StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
+NBot_${S}_cap_sm_set:
+    StrCpy $NBotSnapStartMenuPath "${NBOT_SMPROGRAMS}\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  !else
+    StrCpy $NBotSnapStartMenuPath "${NBOT_SMPROGRAMS}\${PRODUCTNAME}.lnk"
+  !endif
+  StrCpy $NBotSnapDesktopPath "${NBOT_DESKTOP}\${PRODUCTNAME}.lnk"
+  StrCpy $NBotSnapStartMenuExisted "0"
+  IfFileExists "$NBotSnapStartMenuPath" NBot_${S}_cap_sm_copy NBot_${S}_cap_sm_done
+NBot_${S}_cap_sm_copy:
+  StrCpy $NBotSnapStartMenuExisted "1"
+  System::Call 'kernel32::CopyFileW(w "$NBotSnapStartMenuPath", w "$NBotMaintRoot\records\$NBotMaintId\shortcut-startmenu.lnk", i 0) i .r0'
+  IntCmp $0 0 NBot_${S}_cap_done NBot_${S}_cap_sm_copied NBot_${S}_cap_sm_copied
+NBot_${S}_cap_sm_copied:
+  IfFileExists "$NBotMaintRoot\records\$NBotMaintId\shortcut-startmenu.lnk" NBot_${S}_cap_sm_done NBot_${S}_cap_done
+NBot_${S}_cap_sm_done:
+  StrCpy $NBotSnapDesktopExisted "0"
+  IfFileExists "$NBotSnapDesktopPath" NBot_${S}_cap_dm_copy NBot_${S}_cap_dm_done
+NBot_${S}_cap_dm_copy:
+  StrCpy $NBotSnapDesktopExisted "1"
+  System::Call 'kernel32::CopyFileW(w "$NBotSnapDesktopPath", w "$NBotMaintRoot\records\$NBotMaintId\shortcut-desktop.lnk", i 0) i .r0'
+  IntCmp $0 0 NBot_${S}_cap_done NBot_${S}_cap_dm_copied NBot_${S}_cap_dm_copied
+NBot_${S}_cap_dm_copied:
+  IfFileExists "$NBotMaintRoot\records\$NBotMaintId\shortcut-desktop.lnk" NBot_${S}_cap_dm_done NBot_${S}_cap_done
+NBot_${S}_cap_dm_done:
+  Call ${P}NBotWriteRegistrationSnapshot
+  StrCmp $NBotSnapWriteOk "1" NBot_${S}_cap_ok NBot_${S}_cap_done
+NBot_${S}_cap_ok:
+  StrCpy $NBotRegCaptureOk "1"
+NBot_${S}_cap_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 按快照还原单个字符串登记值；空值表示旧状态无该值（删除并核对不存在）。
+Function ${P}NBotRestoreRegStrValue
+  Push $0
+  StrCmp $NBotRsvValue "" NBot_${S}_rrsv_del
+  WriteRegStr SHCTX "$NBotRsvKey" "$NBotRsvName" "$NBotRsvValue"
+  ClearErrors
+  ReadRegStr $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
+  StrCmp $0 "$NBotRsvValue" NBot_${S}_rrsv_done NBot_${S}_rrsv_fail
+NBot_${S}_rrsv_del:
+  DeleteRegValue SHCTX "$NBotRsvKey" "$NBotRsvName"
+  ClearErrors
+  ReadRegStr $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
+  IfErrors NBot_${S}_rrsv_done NBot_${S}_rrsv_fail
+NBot_${S}_rrsv_fail:
+  StrCpy $NBotRestoreOk "0"
+NBot_${S}_rrsv_done:
+  Pop $0
+FunctionEnd
+
+; 按快照还原单个 DWORD 登记值；空值表示旧状态无该值（删除并核对不存在）。
+Function ${P}NBotRestoreRegDwordValue
+  Push $0
+  StrCmp $NBotRsvValue "" NBot_${S}_rrdv_del
+  WriteRegDWORD SHCTX "$NBotRsvKey" "$NBotRsvName" $NBotRsvValue
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
+  IfErrors NBot_${S}_rrdv_fail
+  StrCmp $0 "$NBotRsvValue" NBot_${S}_rrdv_done NBot_${S}_rrdv_fail
+NBot_${S}_rrdv_del:
+  DeleteRegValue SHCTX "$NBotRsvKey" "$NBotRsvName"
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
+  IfErrors NBot_${S}_rrdv_done NBot_${S}_rrdv_fail
+NBot_${S}_rrdv_fail:
+  StrCpy $NBotRestoreOk "0"
+NBot_${S}_rrdv_done:
+  Pop $0
+FunctionEnd
+
+; 按已加载快照还原系统登记与快捷方式（用于阶段 B 失败补偿与中断恢复）；输出 $NBotRestoreOk=1/0。
+Function ${P}NBotApplyRegistrationSnapshot
+  Push $0
+  Push $1
+  StrCpy $NBotRestoreOk "1"
+
+  StrCmp $NBotSnapUninstExisted "1" NBot_${S}_ars_uninst_restore NBot_${S}_ars_uninst_delete
+NBot_${S}_ars_uninst_delete:
+  DeleteRegKey HKCU "${UNINSTKEY}"
+  ClearErrors
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayVersion"
+  IfErrors NBot_${S}_ars_uninst_v_ok NBot_${S}_ars_fail
+NBot_${S}_ars_uninst_v_ok:
+  ClearErrors
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
+  IfErrors NBot_${S}_ars_manu NBot_${S}_ars_fail
+NBot_${S}_ars_uninst_restore:
+  StrCpy $NBotRsvKey "${UNINSTKEY}"
+  StrCpy $NBotRsvName "DisplayName"
+  StrCpy $NBotRsvValue "$NBotSnapDisplayName"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "DisplayIcon"
+  StrCpy $NBotRsvValue "$NBotSnapDisplayIcon"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "DisplayVersion"
+  StrCpy $NBotRsvValue "$NBotSnapDisplayVersion"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "Publisher"
+  StrCpy $NBotRsvValue "$NBotSnapPublisher"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "InstallLocation"
+  StrCpy $NBotRsvValue "$NBotSnapInstallLocation"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "UninstallString"
+  StrCpy $NBotRsvValue "$NBotSnapUninstallString"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "MainBinaryName"
+  StrCpy $NBotRsvValue "$NBotSnapMainBinaryName"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "URLInfoAbout"
+  StrCpy $NBotRsvValue "$NBotSnapUrlInfoAbout"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "URLUpdateInfo"
+  StrCpy $NBotRsvValue "$NBotSnapUrlUpdateInfo"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "HelpLink"
+  StrCpy $NBotRsvValue "$NBotSnapHelpLink"
+  Call ${P}NBotRestoreRegStrValue
+  StrCpy $NBotRsvName "NoModify"
+  StrCpy $NBotRsvValue "$NBotSnapNoModify"
+  Call ${P}NBotRestoreRegDwordValue
+  StrCpy $NBotRsvName "NoRepair"
+  StrCpy $NBotRsvValue "$NBotSnapNoRepair"
+  Call ${P}NBotRestoreRegDwordValue
+  StrCpy $NBotRsvName "EstimatedSize"
+  StrCpy $NBotRsvValue "$NBotSnapEstimatedSize"
+  Call ${P}NBotRestoreRegDwordValue
+  Goto NBot_${S}_ars_manu
+
+NBot_${S}_ars_manu:
+  StrCmp $NBotSnapManuExisted "1" NBot_${S}_ars_manu_restore NBot_${S}_ars_manu_delete
+NBot_${S}_ars_manu_delete:
+  DeleteRegKey HKCU "${MANUPRODUCTKEY}"
+  DeleteRegKey /ifempty HKCU "${MANUKEY}"
+  ClearErrors
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" ""
+  IfErrors NBot_${S}_ars_shortcuts NBot_${S}_ars_fail
+NBot_${S}_ars_manu_restore:
+  StrCpy $NBotRsvKey "${MANUPRODUCTKEY}"
+  StrCpy $NBotRsvName ""
+  StrCpy $NBotRsvValue "$NBotSnapManuDefault"
+  Call ${P}NBotRestoreRegStrValue
+  Goto NBot_${S}_ars_shortcuts
+
+NBot_${S}_ars_shortcuts:
+  StrCmp $NBotSnapStartMenuExisted "1" NBot_${S}_ars_sm_restore NBot_${S}_ars_sm_delete
+NBot_${S}_ars_sm_restore:
+  ${GetParent} "$NBotSnapStartMenuPath" $0
+  CreateDirectory "$0"
+  System::Call 'kernel32::CopyFileW(w "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-startmenu.lnk", w "$NBotSnapStartMenuPath", i 0) i .r0'
+  IntCmp $0 0 NBot_${S}_ars_fail NBot_${S}_ars_sm_copied NBot_${S}_ars_sm_copied
+NBot_${S}_ars_sm_copied:
+  IfFileExists "$NBotSnapStartMenuPath" NBot_${S}_ars_dm NBot_${S}_ars_fail
+NBot_${S}_ars_sm_delete:
+  IfFileExists "$NBotSnapStartMenuPath" NBot_${S}_ars_sm_del NBot_${S}_ars_dm
+NBot_${S}_ars_sm_del:
+  Delete "$NBotSnapStartMenuPath"
+  IfFileExists "$NBotSnapStartMenuPath" NBot_${S}_ars_fail NBot_${S}_ars_dm
+NBot_${S}_ars_dm:
+  StrCmp $NBotSnapDesktopExisted "1" NBot_${S}_ars_dm_restore NBot_${S}_ars_dm_delete
+NBot_${S}_ars_dm_restore:
+  ${GetParent} "$NBotSnapDesktopPath" $0
+  CreateDirectory "$0"
+  System::Call 'kernel32::CopyFileW(w "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-desktop.lnk", w "$NBotSnapDesktopPath", i 0) i .r0'
+  IntCmp $0 0 NBot_${S}_ars_fail NBot_${S}_ars_dm_copied NBot_${S}_ars_dm_copied
+NBot_${S}_ars_dm_copied:
+  IfFileExists "$NBotSnapDesktopPath" NBot_${S}_ars_done NBot_${S}_ars_fail
+NBot_${S}_ars_dm_delete:
+  IfFileExists "$NBotSnapDesktopPath" NBot_${S}_ars_dm_del NBot_${S}_ars_done
+NBot_${S}_ars_dm_del:
+  Delete "$NBotSnapDesktopPath"
+  IfFileExists "$NBotSnapDesktopPath" NBot_${S}_ars_fail NBot_${S}_ars_done
+NBot_${S}_ars_fail:
+  StrCpy $NBotRestoreOk "0"
+NBot_${S}_ars_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 阶段 B 失败补偿：加载当前本次安装的登记快照并还原（不存在或损坏均按失败处理，不得宣称已还原）。
+Function ${P}NBotCompensateRegistration
+  StrCpy $NBotRestoreOk "0"
+  StrCpy $NBotSnapDirId "$NBotMaintId"
+  Call ${P}NBotLoadRegistrationSnapshot
+  StrCmp $NBotSnapState "1" NBot_${S}_cr_apply NBot_${S}_cr_done
+NBot_${S}_cr_apply:
+  Call ${P}NBotApplyRegistrationSnapshot
+NBot_${S}_cr_done:
+FunctionEnd
+
+; 中断恢复时还原因上次安装写入而改变的系统登记：无快照（改写前中断）视为无需恢复；
+; 有快照则完整还原；快照损坏视为恢复失败并保留现场。
+Function ${P}NBotRestoreRegistrationFromSnapshot
+  StrCpy $NBotRestoreOk "0"
+  StrCpy $NBotSnapDirId "$NBotSwitchMaintenanceId"
+  Call ${P}NBotLoadRegistrationSnapshot
+  StrCmp $NBotSnapState "0" NBot_${S}_rrs_none
+  StrCmp $NBotSnapState "1" NBot_${S}_rrs_apply NBot_${S}_rrs_done
+NBot_${S}_rrs_none:
+  StrCpy $NBotRestoreOk "1"
+  Goto NBot_${S}_rrs_done
+NBot_${S}_rrs_apply:
+  Call ${P}NBotApplyRegistrationSnapshot
+NBot_${S}_rrs_done:
+FunctionEnd
+
+; 阶段 B 写入后回读核验：卸载器与全部系统登记/快捷方式必须与本次写入一致；
+; 任一不一致置 $NBotRegVerifyOk=0，由 POSTINSTALL 执行登记补偿与文件回滚。
+Function ${P}NBotVerifyRegistration
+  Push $0
+  Push $1
+  StrCpy $NBotRegVerifyOk "0"
+  IfFileExists "$INSTDIR\uninstall.exe" NBot_${S}_vr_uninst_ok NBot_${S}_vr_done
+NBot_${S}_vr_uninst_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${MANUPRODUCTKEY}" ""
+  StrCmp $0 "$INSTDIR" NBot_${S}_vr_manu_ok NBot_${S}_vr_done
+NBot_${S}_vr_manu_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+  StrCmp $0 "${VERSION}" NBot_${S}_vr_version_ok NBot_${S}_vr_done
+NBot_${S}_vr_version_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCmp $0 "$\"$INSTDIR$\"" NBot_${S}_vr_loc_ok NBot_${S}_vr_done
+NBot_${S}_vr_loc_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  StrCmp $0 "$\"$INSTDIR\uninstall.exe$\"" NBot_${S}_vr_unstr_ok NBot_${S}_vr_done
+NBot_${S}_vr_unstr_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
+  StrCmp $0 "${PRODUCTNAME}" NBot_${S}_vr_name_ok NBot_${S}_vr_done
+NBot_${S}_vr_name_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayIcon"
+  StrCmp $0 "$\"$INSTDIR\${MAINBINARYNAME}.exe$\"" NBot_${S}_vr_icon_ok NBot_${S}_vr_done
+NBot_${S}_vr_icon_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "Publisher"
+  StrCmp $0 "${MANUFACTURER}" NBot_${S}_vr_pub_ok NBot_${S}_vr_done
+NBot_${S}_vr_pub_ok:
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "MainBinaryName"
+  StrCmp $0 "${MAINBINARYNAME}.exe" NBot_${S}_vr_main_ok NBot_${S}_vr_done
+NBot_${S}_vr_main_ok:
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoModify"
+  IfErrors NBot_${S}_vr_done
+  StrCmp $0 "1" NBot_${S}_vr_nomod_ok NBot_${S}_vr_done
+NBot_${S}_vr_nomod_ok:
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoRepair"
+  IfErrors NBot_${S}_vr_done
+  StrCmp $0 "1" NBot_${S}_vr_norep_ok NBot_${S}_vr_done
+NBot_${S}_vr_norep_ok:
+  ClearErrors
+  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "EstimatedSize"
+  IfErrors NBot_${S}_vr_done
+  StrCmp $0 "" NBot_${S}_vr_done NBot_${S}_vr_est_ok
+NBot_${S}_vr_est_ok:
+  ; 更新模式沿用上游行为不改快捷方式；正常/静默/被动安装应已创建开始菜单快捷方式
+  StrCmp $UpdateMode "1" NBot_${S}_vr_ok
+  StrCmp $NoShortcutMode "1" NBot_${S}_vr_ok
+  !if "${STARTMENUFOLDER}" != ""
+    StrCmp $AppStartMenuFolder "" NBot_${S}_vr_sm_default NBot_${S}_vr_sm_set
+NBot_${S}_vr_sm_default:
+    StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
+NBot_${S}_vr_sm_set:
+    StrCpy $1 "${NBOT_SMPROGRAMS}\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  !else
+    StrCpy $1 "${NBOT_SMPROGRAMS}\${PRODUCTNAME}.lnk"
+  !endif
+  IfFileExists "$1" NBot_${S}_vr_silent_check NBot_${S}_vr_done
+NBot_${S}_vr_silent_check:
+  ; 仅静默/被动模式在安装 Section 内同时创建桌面快捷方式
+  IfSilent NBot_${S}_vr_desk
+  StrCmp $PassiveMode "1" NBot_${S}_vr_desk NBot_${S}_vr_ok
+NBot_${S}_vr_desk:
+  IfFileExists "${NBOT_DESKTOP}\${PRODUCTNAME}.lnk" NBot_${S}_vr_ok NBot_${S}_vr_done
+NBot_${S}_vr_ok:
+  StrCpy $NBotRegVerifyOk "1"
+NBot_${S}_vr_done:
+  Pop $1
+  Pop $0
 FunctionEnd
 
 !macroend
@@ -1522,617 +2321,6 @@ NBot_rib_done:
   Pop $0
 FunctionEnd
 
-; ---------------------------------------------------------------------------
-; 系统登记/快捷方式快照、回读核验与补偿还原
-; ---------------------------------------------------------------------------
-
-; 去行尾 CR/LF：$NBotLineIn -> $NBotLineOut。
-Function NBotChompLine
-  Push $0
-  Push $1
-  StrCpy $0 "$NBotLineIn"
-NBot_chomp_loop:
-  StrCmp $0 "" NBot_chomp_done
-  StrCpy $1 $0 1 -1
-  StrCmp $1 "$\r" NBot_chomp_cut
-  StrCmp $1 "$\n" NBot_chomp_cut NBot_chomp_done
-NBot_chomp_cut:
-  StrCpy $0 $0 -1
-  Goto NBot_chomp_loop
-NBot_chomp_done:
-  StrCpy $NBotLineOut "$0"
-  Pop $1
-  Pop $0
-FunctionEnd
-
-; 读取 records\<id>\registration-snapshot.ini。$NBotSnapState：0=不存在，1=有效，2=存在但损坏。
-Function NBotLoadRegistrationSnapshot
-  Push $0
-  Push $1
-  Push $2
-  StrCpy $NBotSnapState "0"
-  StrCpy $NBotSnapUninstExisted ""
-  StrCpy $NBotSnapManuExisted ""
-  StrCpy $NBotSnapDisplayName ""
-  StrCpy $NBotSnapDisplayIcon ""
-  StrCpy $NBotSnapDisplayVersion ""
-  StrCpy $NBotSnapPublisher ""
-  StrCpy $NBotSnapInstallLocation ""
-  StrCpy $NBotSnapUninstallString ""
-  StrCpy $NBotSnapMainBinaryName ""
-  StrCpy $NBotSnapEstimatedSize ""
-  StrCpy $NBotSnapNoModify ""
-  StrCpy $NBotSnapNoRepair ""
-  StrCpy $NBotSnapUrlInfoAbout ""
-  StrCpy $NBotSnapUrlUpdateInfo ""
-  StrCpy $NBotSnapHelpLink ""
-  StrCpy $NBotSnapManuDefault ""
-  StrCpy $NBotSnapStartMenuExisted ""
-  StrCpy $NBotSnapDesktopExisted ""
-  StrCpy $NBotSnapStartMenuPath ""
-  StrCpy $NBotSnapDesktopPath ""
-  StrCpy $NBotSnapFile "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini"
-  IfFileExists "$NBotSnapFile" NBot_lrs_open NBot_lrs_done
-NBot_lrs_open:
-  ; 快照文件存在但无法打开/读取一律按损坏处理（fail closed），不得当作“没有快照”。
-  StrCpy $NBotSnapState "2"
-  ClearErrors
-  FileOpen $0 "$NBotSnapFile" r
-  IfErrors NBot_lrs_done
-  ClearErrors
-  FileRead $0 $1
-  IfErrors NBot_lrs_close
-  StrCpy $NBotLineIn "$1"
-  Call NBotChompLine
-  StrCmp $NBotLineOut "version=1" NBot_lrs_loop NBot_lrs_close
-NBot_lrs_loop:
-  ClearErrors
-  FileRead $0 $1
-  IfErrors NBot_lrs_finish
-  StrCpy $NBotLineIn "$1"
-  Call NBotChompLine
-  StrCpy $1 "$NBotLineOut"
-  StrCmp $1 "" NBot_lrs_loop
-  StrCpy $2 $1 17
-  StrCmp $2 "uninstKeyExisted=" 0 NBot_lrs_p2
-  StrCpy $NBotSnapUninstExisted $1 "" 17
-  Goto NBot_lrs_loop
-NBot_lrs_p2:
-  StrCpy $2 $1 15
-  StrCmp $2 "manuKeyExisted=" 0 NBot_lrs_p3
-  StrCpy $NBotSnapManuExisted $1 "" 15
-  Goto NBot_lrs_loop
-NBot_lrs_p3:
-  StrCpy $2 $1 12
-  StrCmp $2 "displayName=" 0 NBot_lrs_p4
-  StrCpy $NBotSnapDisplayName $1 "" 12
-  Goto NBot_lrs_loop
-NBot_lrs_p4:
-  StrCpy $2 $1 12
-  StrCmp $2 "displayIcon=" 0 NBot_lrs_p5
-  StrCpy $NBotSnapDisplayIcon $1 "" 12
-  Goto NBot_lrs_loop
-NBot_lrs_p5:
-  StrCpy $2 $1 15
-  StrCmp $2 "displayVersion=" 0 NBot_lrs_p6
-  StrCpy $NBotSnapDisplayVersion $1 "" 15
-  Goto NBot_lrs_loop
-NBot_lrs_p6:
-  StrCpy $2 $1 10
-  StrCmp $2 "publisher=" 0 NBot_lrs_p7
-  StrCpy $NBotSnapPublisher $1 "" 10
-  Goto NBot_lrs_loop
-NBot_lrs_p7:
-  StrCpy $2 $1 16
-  StrCmp $2 "installLocation=" 0 NBot_lrs_p8
-  StrCpy $NBotSnapInstallLocation $1 "" 16
-  Goto NBot_lrs_loop
-NBot_lrs_p8:
-  StrCpy $2 $1 16
-  StrCmp $2 "uninstallString=" 0 NBot_lrs_p9
-  StrCpy $NBotSnapUninstallString $1 "" 16
-  Goto NBot_lrs_loop
-NBot_lrs_p9:
-  StrCpy $2 $1 15
-  StrCmp $2 "mainBinaryName=" 0 NBot_lrs_p10
-  StrCpy $NBotSnapMainBinaryName $1 "" 15
-  Goto NBot_lrs_loop
-NBot_lrs_p10:
-  StrCpy $2 $1 14
-  StrCmp $2 "estimatedSize=" 0 NBot_lrs_p11
-  StrCpy $NBotSnapEstimatedSize $1 "" 14
-  Goto NBot_lrs_loop
-NBot_lrs_p11:
-  StrCpy $2 $1 9
-  StrCmp $2 "noModify=" 0 NBot_lrs_p12
-  StrCpy $NBotSnapNoModify $1 "" 9
-  Goto NBot_lrs_loop
-NBot_lrs_p12:
-  StrCpy $2 $1 9
-  StrCmp $2 "noRepair=" 0 NBot_lrs_p13
-  StrCpy $NBotSnapNoRepair $1 "" 9
-  Goto NBot_lrs_loop
-NBot_lrs_p13:
-  StrCpy $2 $1 13
-  StrCmp $2 "urlInfoAbout=" 0 NBot_lrs_p14
-  StrCpy $NBotSnapUrlInfoAbout $1 "" 13
-  Goto NBot_lrs_loop
-NBot_lrs_p14:
-  StrCpy $2 $1 14
-  StrCmp $2 "urlUpdateInfo=" 0 NBot_lrs_p15
-  StrCpy $NBotSnapUrlUpdateInfo $1 "" 14
-  Goto NBot_lrs_loop
-NBot_lrs_p15:
-  StrCpy $2 $1 9
-  StrCmp $2 "helpLink=" 0 NBot_lrs_p16
-  StrCpy $NBotSnapHelpLink $1 "" 9
-  Goto NBot_lrs_loop
-NBot_lrs_p16:
-  StrCpy $2 $1 12
-  StrCmp $2 "manuDefault=" 0 NBot_lrs_p17
-  StrCpy $NBotSnapManuDefault $1 "" 12
-  Goto NBot_lrs_loop
-NBot_lrs_p17:
-  StrCpy $2 $1 17
-  StrCmp $2 "startMenuExisted=" 0 NBot_lrs_p18
-  StrCpy $NBotSnapStartMenuExisted $1 "" 17
-  Goto NBot_lrs_loop
-NBot_lrs_p18:
-  StrCpy $2 $1 15
-  StrCmp $2 "desktopExisted=" 0 NBot_lrs_p19
-  StrCpy $NBotSnapDesktopExisted $1 "" 15
-  Goto NBot_lrs_loop
-NBot_lrs_p19:
-  StrCpy $2 $1 14
-  StrCmp $2 "startMenuPath=" 0 NBot_lrs_p20
-  StrCpy $NBotSnapStartMenuPath $1 "" 14
-  Goto NBot_lrs_loop
-NBot_lrs_p20:
-  StrCpy $2 $1 12
-  StrCmp $2 "desktopPath=" 0 NBot_lrs_loop
-  StrCpy $NBotSnapDesktopPath $1 "" 12
-  Goto NBot_lrs_loop
-NBot_lrs_finish:
-  FileClose $0
-  ; 必需布尔字段必须存在且仅能为 0/1，否则视为损坏快照（fail closed）
-  StrCmp $NBotSnapUninstExisted "0" NBot_lrs_b1
-  StrCmp $NBotSnapUninstExisted "1" NBot_lrs_b1 NBot_lrs_fail
-NBot_lrs_b1:
-  StrCmp $NBotSnapManuExisted "0" NBot_lrs_b2
-  StrCmp $NBotSnapManuExisted "1" NBot_lrs_b2 NBot_lrs_fail
-NBot_lrs_b2:
-  StrCmp $NBotSnapStartMenuExisted "0" NBot_lrs_b3
-  StrCmp $NBotSnapStartMenuExisted "1" NBot_lrs_b3 NBot_lrs_fail
-NBot_lrs_b3:
-  StrCmp $NBotSnapDesktopExisted "0" NBot_lrs_ok
-  StrCmp $NBotSnapDesktopExisted "1" NBot_lrs_ok NBot_lrs_fail
-NBot_lrs_ok:
-  ; 有存在快捷方式的记录时，路径与备份文件必须可用
-  StrCmp $NBotSnapStartMenuExisted "1" NBot_lrs_sm_need NBot_lrs_sm_ok
-NBot_lrs_sm_need:
-  StrCmp $NBotSnapStartMenuPath "" NBot_lrs_fail
-  IfFileExists "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-startmenu.lnk" NBot_lrs_sm_ok NBot_lrs_fail
-NBot_lrs_sm_ok:
-  StrCmp $NBotSnapDesktopExisted "1" NBot_lrs_dm_need NBot_lrs_dm_ok
-NBot_lrs_dm_need:
-  StrCmp $NBotSnapDesktopPath "" NBot_lrs_fail
-  IfFileExists "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-desktop.lnk" NBot_lrs_dm_ok NBot_lrs_fail
-NBot_lrs_dm_ok:
-  StrCpy $NBotSnapState "1"
-  Goto NBot_lrs_done
-NBot_lrs_fail:
-  StrCpy $NBotSnapState "2"
-  Goto NBot_lrs_done
-NBot_lrs_close:
-  FileClose $0
-NBot_lrs_done:
-  Pop $2
-  Pop $1
-  Pop $0
-FunctionEnd
-
-; 原子写入系统登记快照（同目录临时文件 → 回读校验失败检查 → MoveFileExW 替换写穿透）。
-Function NBotWriteRegistrationSnapshot
-  Push $0
-  Push $1
-  StrCpy $NBotSnapWriteOk "0"
-  StrCpy $1 "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini.tmp"
-  Delete "$1"
-  ClearErrors
-  FileOpen $0 "$1" w
-  IfErrors NBot_wrs_done
-  FileWrite $0 "version=1$\r$\n"
-  FileWrite $0 "uninstKeyExisted=$NBotSnapUninstExisted$\r$\n"
-  FileWrite $0 "manuKeyExisted=$NBotSnapManuExisted$\r$\n"
-  FileWrite $0 "displayName=$NBotSnapDisplayName$\r$\n"
-  FileWrite $0 "displayIcon=$NBotSnapDisplayIcon$\r$\n"
-  FileWrite $0 "displayVersion=$NBotSnapDisplayVersion$\r$\n"
-  FileWrite $0 "publisher=$NBotSnapPublisher$\r$\n"
-  FileWrite $0 "installLocation=$NBotSnapInstallLocation$\r$\n"
-  FileWrite $0 "uninstallString=$NBotSnapUninstallString$\r$\n"
-  FileWrite $0 "mainBinaryName=$NBotSnapMainBinaryName$\r$\n"
-  FileWrite $0 "estimatedSize=$NBotSnapEstimatedSize$\r$\n"
-  FileWrite $0 "noModify=$NBotSnapNoModify$\r$\n"
-  FileWrite $0 "noRepair=$NBotSnapNoRepair$\r$\n"
-  FileWrite $0 "urlInfoAbout=$NBotSnapUrlInfoAbout$\r$\n"
-  FileWrite $0 "urlUpdateInfo=$NBotSnapUrlUpdateInfo$\r$\n"
-  FileWrite $0 "helpLink=$NBotSnapHelpLink$\r$\n"
-  FileWrite $0 "manuDefault=$NBotSnapManuDefault$\r$\n"
-  FileWrite $0 "startMenuExisted=$NBotSnapStartMenuExisted$\r$\n"
-  FileWrite $0 "desktopExisted=$NBotSnapDesktopExisted$\r$\n"
-  FileWrite $0 "startMenuPath=$NBotSnapStartMenuPath$\r$\n"
-  FileWrite $0 "desktopPath=$NBotSnapDesktopPath$\r$\n"
-  IfErrors NBot_wrs_close_fail
-  FileClose $0
-  System::Call 'kernel32::MoveFileExW(w "$1", w "$NBotMaintRoot\records\$NBotSnapDirId\registration-snapshot.ini", i 0x9) i .r0'
-  IntCmp $0 0 NBot_wrs_fail NBot_wrs_ok NBot_wrs_ok
-NBot_wrs_close_fail:
-  FileClose $0
-NBot_wrs_fail:
-  Delete "$1"
-  Goto NBot_wrs_done
-NBot_wrs_ok:
-  StrCpy $NBotSnapWriteOk "1"
-NBot_wrs_done:
-  Pop $1
-  Pop $0
-FunctionEnd
-
-; 阶段 B 写入前捕获原系统登记存在性/旧值与现有快捷方式文件；任一失败置 $NBotRegCaptureOk=0。
-Function NBotCaptureRegistration
-  Push $0
-  Push $1
-  StrCpy $NBotRegCaptureOk "0"
-  StrCpy $NBotSnapDirId "$NBotMaintId"
-  CreateDirectory "$NBotMaintRoot\records"
-  CreateDirectory "$NBotMaintRoot\records\$NBotMaintId"
-
-  StrCpy $NBotSnapUninstExisted "0"
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
-  IfErrors NBot_cap_u_missing
-  StrCpy $NBotSnapUninstExisted "1"
-NBot_cap_u_missing:
-  StrCpy $NBotSnapManuExisted "0"
-  ClearErrors
-  ReadRegStr $0 SHCTX "${MANUPRODUCTKEY}" ""
-  IfErrors NBot_cap_m_missing
-  StrCpy $NBotSnapManuExisted "1"
-NBot_cap_m_missing:
-  ClearErrors
-  ReadRegStr $NBotSnapDisplayName SHCTX "${UNINSTKEY}" "DisplayName"
-  ClearErrors
-  ReadRegStr $NBotSnapDisplayIcon SHCTX "${UNINSTKEY}" "DisplayIcon"
-  ClearErrors
-  ReadRegStr $NBotSnapDisplayVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
-  ClearErrors
-  ReadRegStr $NBotSnapPublisher SHCTX "${UNINSTKEY}" "Publisher"
-  ClearErrors
-  ReadRegStr $NBotSnapInstallLocation SHCTX "${UNINSTKEY}" "InstallLocation"
-  ClearErrors
-  ReadRegStr $NBotSnapUninstallString SHCTX "${UNINSTKEY}" "UninstallString"
-  ClearErrors
-  ReadRegStr $NBotSnapMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
-  ClearErrors
-  ReadRegStr $NBotSnapUrlInfoAbout SHCTX "${UNINSTKEY}" "URLInfoAbout"
-  ClearErrors
-  ReadRegStr $NBotSnapUrlUpdateInfo SHCTX "${UNINSTKEY}" "URLUpdateInfo"
-  ClearErrors
-  ReadRegStr $NBotSnapHelpLink SHCTX "${UNINSTKEY}" "HelpLink"
-  ClearErrors
-  ReadRegStr $NBotSnapManuDefault SHCTX "${MANUPRODUCTKEY}" ""
-  StrCpy $NBotSnapNoModify ""
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoModify"
-  IfErrors NBot_cap_nm_missing
-  StrCpy $NBotSnapNoModify "$0"
-NBot_cap_nm_missing:
-  StrCpy $NBotSnapNoRepair ""
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoRepair"
-  IfErrors NBot_cap_nr_missing
-  StrCpy $NBotSnapNoRepair "$0"
-NBot_cap_nr_missing:
-  StrCpy $NBotSnapEstimatedSize ""
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "EstimatedSize"
-  IfErrors NBot_cap_es_missing
-  StrCpy $NBotSnapEstimatedSize "$0"
-NBot_cap_es_missing:
-  ; 快捷方式路径与现有文件备份
-  !if "${STARTMENUFOLDER}" != ""
-    StrCmp $AppStartMenuFolder "" NBot_cap_sm_default NBot_cap_sm_set
-NBot_cap_sm_default:
-    StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
-NBot_cap_sm_set:
-    StrCpy $NBotSnapStartMenuPath "${NBOT_SMPROGRAMS}\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-  !else
-    StrCpy $NBotSnapStartMenuPath "${NBOT_SMPROGRAMS}\${PRODUCTNAME}.lnk"
-  !endif
-  StrCpy $NBotSnapDesktopPath "${NBOT_DESKTOP}\${PRODUCTNAME}.lnk"
-  StrCpy $NBotSnapStartMenuExisted "0"
-  IfFileExists "$NBotSnapStartMenuPath" NBot_cap_sm_copy NBot_cap_sm_done
-NBot_cap_sm_copy:
-  StrCpy $NBotSnapStartMenuExisted "1"
-  System::Call 'kernel32::CopyFileW(w "$NBotSnapStartMenuPath", w "$NBotMaintRoot\records\$NBotMaintId\shortcut-startmenu.lnk", i 0) i .r0'
-  IntCmp $0 0 NBot_cap_done NBot_cap_sm_copied NBot_cap_sm_copied
-NBot_cap_sm_copied:
-  IfFileExists "$NBotMaintRoot\records\$NBotMaintId\shortcut-startmenu.lnk" NBot_cap_sm_done NBot_cap_done
-NBot_cap_sm_done:
-  StrCpy $NBotSnapDesktopExisted "0"
-  IfFileExists "$NBotSnapDesktopPath" NBot_cap_dm_copy NBot_cap_dm_done
-NBot_cap_dm_copy:
-  StrCpy $NBotSnapDesktopExisted "1"
-  System::Call 'kernel32::CopyFileW(w "$NBotSnapDesktopPath", w "$NBotMaintRoot\records\$NBotMaintId\shortcut-desktop.lnk", i 0) i .r0'
-  IntCmp $0 0 NBot_cap_done NBot_cap_dm_copied NBot_cap_dm_copied
-NBot_cap_dm_copied:
-  IfFileExists "$NBotMaintRoot\records\$NBotMaintId\shortcut-desktop.lnk" NBot_cap_dm_done NBot_cap_done
-NBot_cap_dm_done:
-  Call NBotWriteRegistrationSnapshot
-  StrCmp $NBotSnapWriteOk "1" NBot_cap_ok NBot_cap_done
-NBot_cap_ok:
-  StrCpy $NBotRegCaptureOk "1"
-NBot_cap_done:
-  Pop $1
-  Pop $0
-FunctionEnd
-
-; 按快照还原单个字符串登记值；空值表示旧状态无该值（删除并核对不存在）。
-Function NBotRestoreRegStrValue
-  Push $0
-  StrCmp $NBotRsvValue "" NBot_rrsv_del
-  WriteRegStr SHCTX "$NBotRsvKey" "$NBotRsvName" "$NBotRsvValue"
-  ClearErrors
-  ReadRegStr $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
-  StrCmp $0 "$NBotRsvValue" NBot_rrsv_done NBot_rrsv_fail
-NBot_rrsv_del:
-  DeleteRegValue SHCTX "$NBotRsvKey" "$NBotRsvName"
-  ClearErrors
-  ReadRegStr $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
-  IfErrors NBot_rrsv_done NBot_rrsv_fail
-NBot_rrsv_fail:
-  StrCpy $NBotRestoreOk "0"
-NBot_rrsv_done:
-  Pop $0
-FunctionEnd
-
-; 按快照还原单个 DWORD 登记值；空值表示旧状态无该值（删除并核对不存在）。
-Function NBotRestoreRegDwordValue
-  Push $0
-  StrCmp $NBotRsvValue "" NBot_rrdv_del
-  WriteRegDWORD SHCTX "$NBotRsvKey" "$NBotRsvName" $NBotRsvValue
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
-  IfErrors NBot_rrdv_fail
-  StrCmp $0 "$NBotRsvValue" NBot_rrdv_done NBot_rrdv_fail
-NBot_rrdv_del:
-  DeleteRegValue SHCTX "$NBotRsvKey" "$NBotRsvName"
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "$NBotRsvKey" "$NBotRsvName"
-  IfErrors NBot_rrdv_done NBot_rrdv_fail
-NBot_rrdv_fail:
-  StrCpy $NBotRestoreOk "0"
-NBot_rrdv_done:
-  Pop $0
-FunctionEnd
-
-; 按已加载快照还原系统登记与快捷方式（用于阶段 B 失败补偿与中断恢复）；输出 $NBotRestoreOk=1/0。
-Function NBotApplyRegistrationSnapshot
-  Push $0
-  Push $1
-  StrCpy $NBotRestoreOk "1"
-
-  StrCmp $NBotSnapUninstExisted "1" NBot_ars_uninst_restore NBot_ars_uninst_delete
-NBot_ars_uninst_delete:
-  DeleteRegKey HKCU "${UNINSTKEY}"
-  ClearErrors
-  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayVersion"
-  IfErrors NBot_ars_uninst_v_ok NBot_ars_fail
-NBot_ars_uninst_v_ok:
-  ClearErrors
-  ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
-  IfErrors NBot_ars_manu NBot_ars_fail
-NBot_ars_uninst_restore:
-  StrCpy $NBotRsvKey "${UNINSTKEY}"
-  StrCpy $NBotRsvName "DisplayName"
-  StrCpy $NBotRsvValue "$NBotSnapDisplayName"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "DisplayIcon"
-  StrCpy $NBotRsvValue "$NBotSnapDisplayIcon"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "DisplayVersion"
-  StrCpy $NBotRsvValue "$NBotSnapDisplayVersion"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "Publisher"
-  StrCpy $NBotRsvValue "$NBotSnapPublisher"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "InstallLocation"
-  StrCpy $NBotRsvValue "$NBotSnapInstallLocation"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "UninstallString"
-  StrCpy $NBotRsvValue "$NBotSnapUninstallString"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "MainBinaryName"
-  StrCpy $NBotRsvValue "$NBotSnapMainBinaryName"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "URLInfoAbout"
-  StrCpy $NBotRsvValue "$NBotSnapUrlInfoAbout"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "URLUpdateInfo"
-  StrCpy $NBotRsvValue "$NBotSnapUrlUpdateInfo"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "HelpLink"
-  StrCpy $NBotRsvValue "$NBotSnapHelpLink"
-  Call NBotRestoreRegStrValue
-  StrCpy $NBotRsvName "NoModify"
-  StrCpy $NBotRsvValue "$NBotSnapNoModify"
-  Call NBotRestoreRegDwordValue
-  StrCpy $NBotRsvName "NoRepair"
-  StrCpy $NBotRsvValue "$NBotSnapNoRepair"
-  Call NBotRestoreRegDwordValue
-  StrCpy $NBotRsvName "EstimatedSize"
-  StrCpy $NBotRsvValue "$NBotSnapEstimatedSize"
-  Call NBotRestoreRegDwordValue
-  Goto NBot_ars_manu
-
-NBot_ars_manu:
-  StrCmp $NBotSnapManuExisted "1" NBot_ars_manu_restore NBot_ars_manu_delete
-NBot_ars_manu_delete:
-  DeleteRegKey HKCU "${MANUPRODUCTKEY}"
-  DeleteRegKey /ifempty HKCU "${MANUKEY}"
-  ClearErrors
-  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" ""
-  IfErrors NBot_ars_shortcuts NBot_ars_fail
-NBot_ars_manu_restore:
-  StrCpy $NBotRsvKey "${MANUPRODUCTKEY}"
-  StrCpy $NBotRsvName ""
-  StrCpy $NBotRsvValue "$NBotSnapManuDefault"
-  Call NBotRestoreRegStrValue
-  Goto NBot_ars_shortcuts
-
-NBot_ars_shortcuts:
-  StrCmp $NBotSnapStartMenuExisted "1" NBot_ars_sm_restore NBot_ars_sm_delete
-NBot_ars_sm_restore:
-  ${GetParent} "$NBotSnapStartMenuPath" $0
-  CreateDirectory "$0"
-  System::Call 'kernel32::CopyFileW(w "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-startmenu.lnk", w "$NBotSnapStartMenuPath", i 0) i .r0'
-  IntCmp $0 0 NBot_ars_fail NBot_ars_sm_copied NBot_ars_sm_copied
-NBot_ars_sm_copied:
-  IfFileExists "$NBotSnapStartMenuPath" NBot_ars_dm NBot_ars_fail
-NBot_ars_sm_delete:
-  IfFileExists "$NBotSnapStartMenuPath" NBot_ars_sm_del NBot_ars_dm
-NBot_ars_sm_del:
-  Delete "$NBotSnapStartMenuPath"
-  IfFileExists "$NBotSnapStartMenuPath" NBot_ars_fail NBot_ars_dm
-NBot_ars_dm:
-  StrCmp $NBotSnapDesktopExisted "1" NBot_ars_dm_restore NBot_ars_dm_delete
-NBot_ars_dm_restore:
-  ${GetParent} "$NBotSnapDesktopPath" $0
-  CreateDirectory "$0"
-  System::Call 'kernel32::CopyFileW(w "$NBotMaintRoot\records\$NBotSnapDirId\shortcut-desktop.lnk", w "$NBotSnapDesktopPath", i 0) i .r0'
-  IntCmp $0 0 NBot_ars_fail NBot_ars_dm_copied NBot_ars_dm_copied
-NBot_ars_dm_copied:
-  IfFileExists "$NBotSnapDesktopPath" NBot_ars_done NBot_ars_fail
-NBot_ars_dm_delete:
-  IfFileExists "$NBotSnapDesktopPath" NBot_ars_dm_del NBot_ars_done
-NBot_ars_dm_del:
-  Delete "$NBotSnapDesktopPath"
-  IfFileExists "$NBotSnapDesktopPath" NBot_ars_fail NBot_ars_done
-NBot_ars_fail:
-  StrCpy $NBotRestoreOk "0"
-NBot_ars_done:
-  Pop $1
-  Pop $0
-FunctionEnd
-
-; 阶段 B 失败补偿：加载当前本次安装的登记快照并还原（不存在或损坏均按失败处理，不得宣称已还原）。
-Function NBotCompensateRegistration
-  StrCpy $NBotRestoreOk "0"
-  StrCpy $NBotSnapDirId "$NBotMaintId"
-  Call NBotLoadRegistrationSnapshot
-  StrCmp $NBotSnapState "1" NBot_cr_apply NBot_cr_done
-NBot_cr_apply:
-  Call NBotApplyRegistrationSnapshot
-NBot_cr_done:
-FunctionEnd
-
-; 中断恢复时还原因上次安装写入而改变的系统登记：无快照（改写前中断）视为无需恢复；
-; 有快照则完整还原；快照损坏视为恢复失败并保留现场。
-Function NBotRestoreRegistrationFromSnapshot
-  StrCpy $NBotRestoreOk "0"
-  StrCpy $NBotSnapDirId "$NBotSwitchMaintenanceId"
-  Call NBotLoadRegistrationSnapshot
-  StrCmp $NBotSnapState "0" NBot_rrs_none
-  StrCmp $NBotSnapState "1" NBot_rrs_apply NBot_rrs_done
-NBot_rrs_none:
-  StrCpy $NBotRestoreOk "1"
-  Goto NBot_rrs_done
-NBot_rrs_apply:
-  Call NBotApplyRegistrationSnapshot
-NBot_rrs_done:
-FunctionEnd
-
-; 阶段 B 写入后回读核验：卸载器与全部系统登记/快捷方式必须与本次写入一致；
-; 任一不一致置 $NBotRegVerifyOk=0，由 POSTINSTALL 执行登记补偿与文件回滚。
-Function NBotVerifyRegistration
-  Push $0
-  Push $1
-  StrCpy $NBotRegVerifyOk "0"
-  IfFileExists "$INSTDIR\uninstall.exe" NBot_vr_uninst_ok NBot_vr_done
-NBot_vr_uninst_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${MANUPRODUCTKEY}" ""
-  StrCmp $0 "$INSTDIR" NBot_vr_manu_ok NBot_vr_done
-NBot_vr_manu_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
-  StrCmp $0 "${VERSION}" NBot_vr_version_ok NBot_vr_done
-NBot_vr_version_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "InstallLocation"
-  StrCmp $0 "$\"$INSTDIR$\"" NBot_vr_loc_ok NBot_vr_done
-NBot_vr_loc_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
-  StrCmp $0 "$\"$INSTDIR\uninstall.exe$\"" NBot_vr_unstr_ok NBot_vr_done
-NBot_vr_unstr_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
-  StrCmp $0 "${PRODUCTNAME}" NBot_vr_name_ok NBot_vr_done
-NBot_vr_name_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayIcon"
-  StrCmp $0 "$\"$INSTDIR\${MAINBINARYNAME}.exe$\"" NBot_vr_icon_ok NBot_vr_done
-NBot_vr_icon_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "Publisher"
-  StrCmp $0 "${MANUFACTURER}" NBot_vr_pub_ok NBot_vr_done
-NBot_vr_pub_ok:
-  ClearErrors
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "MainBinaryName"
-  StrCmp $0 "${MAINBINARYNAME}.exe" NBot_vr_main_ok NBot_vr_done
-NBot_vr_main_ok:
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoModify"
-  IfErrors NBot_vr_done
-  StrCmp $0 "1" NBot_vr_nomod_ok NBot_vr_done
-NBot_vr_nomod_ok:
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "NoRepair"
-  IfErrors NBot_vr_done
-  StrCmp $0 "1" NBot_vr_norep_ok NBot_vr_done
-NBot_vr_norep_ok:
-  ClearErrors
-  ReadRegDWORD $0 SHCTX "${UNINSTKEY}" "EstimatedSize"
-  IfErrors NBot_vr_done
-  StrCmp $0 "" NBot_vr_done NBot_vr_est_ok
-NBot_vr_est_ok:
-  ; 更新模式沿用上游行为不改快捷方式；正常/静默/被动安装应已创建开始菜单快捷方式
-  StrCmp $UpdateMode "1" NBot_vr_ok
-  StrCmp $NoShortcutMode "1" NBot_vr_ok
-  !if "${STARTMENUFOLDER}" != ""
-    StrCmp $AppStartMenuFolder "" NBot_vr_sm_default NBot_vr_sm_set
-NBot_vr_sm_default:
-    StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
-NBot_vr_sm_set:
-    StrCpy $1 "${NBOT_SMPROGRAMS}\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-  !else
-    StrCpy $1 "${NBOT_SMPROGRAMS}\${PRODUCTNAME}.lnk"
-  !endif
-  IfFileExists "$1" NBot_vr_silent_check NBot_vr_done
-NBot_vr_silent_check:
-  ; 仅静默/被动模式在安装 Section 内同时创建桌面快捷方式
-  IfSilent NBot_vr_desk
-  StrCmp $PassiveMode "1" NBot_vr_desk NBot_vr_ok
-NBot_vr_desk:
-  IfFileExists "${NBOT_DESKTOP}\${PRODUCTNAME}.lnk" NBot_vr_ok NBot_vr_done
-NBot_vr_ok:
-  StrCpy $NBotRegVerifyOk "1"
-NBot_vr_done:
-  Pop $1
-  Pop $0
-FunctionEnd
-
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $NBotProductRoot "${NBOT_LOCAL_APP_DATA}\com.nbot.desktop"
   StrCpy $NBotMaintRoot "$NBotProductRoot\maintenance"
@@ -2177,6 +2365,136 @@ NBot_pre_inst_dir_bad:
   Call NBotReleaseLock
   Abort "安装目录为链接或重解析点，已中止安装并保留现场。"
 NBot_pre_inst_dir_ok:
+  ; 3a) 持锁后在常规登记探测之前，先核对是否存在未完成切换记录（prepared/replacing）及其绑定的原目录 targetDir：
+  ;     - 记录损坏/未绑定 targetDir → 明确报错中止并保留现场；
+  ;     - 当前选择目录与绑定 targetDir 规范不等 → 严禁写入、删除或镜像任何一方，直接中止并明示原目录；
+  ;     - 一致 → 用维护工具再次校验记录结构与快照；若系统登记处于半写状态（仅 MANUPRODUCTKEY 或
+  ;       仅 UNINSTKEY\InstallLocation 单侧存在）且与登记快照/绑定 targetDir 吻合，先按登记快照与文件快照
+  ;       完成回滚还原，再进入 3b 的常规登记探测；无有效记录的损坏/冲突登记仍由 3b fail closed（state=2）。
+  Call NBotPageInspectActiveRecord
+  StrCmp $NBotActiveCheck "corrupt" NBot_pre_act_corrupt
+  StrCmp $NBotActiveCheck "active" NBot_pre_act_active NBot_pre_probe_start
+NBot_pre_act_corrupt:
+  Call NBotReleaseLock
+  Abort "$NBotActiveMsg"
+NBot_pre_act_active:
+  ; 当前 $INSTDIR 规范化后必须与记录绑定 targetDir 规范相等（忽略大小写/分隔符等价）
+  StrCpy $NBotProbeRaw "$INSTDIR"
+  Call NBotUnquotePath
+  StrCmp $NBotProbeOk "1" NBot_pre_act_cur_clean NBot_pre_act_bad_cur
+NBot_pre_act_cur_clean:
+  Call NBotNormalizePath
+  StrCmp $NBotProbeOk "1" NBot_pre_act_cur_norm NBot_pre_act_bad_cur
+NBot_pre_act_cur_norm:
+  StrCmp $NBotProbeNorm "$NBotActiveTargetNorm" NBot_pre_act_match NBot_pre_act_mismatch
+NBot_pre_act_mismatch:
+  Call NBotReleaseLock
+  Abort "检测到上次中断的 NBot 安装绑定原安装目录：$NBotActiveTargetCanon$\r$\n本次选择的目录与之不一致；为保护两个目录的数据，已中止本次安装且未改动本次选择的目录。$\r$\n请使用原安装目录重新运行安装程序，以恢复并完成安装。"
+NBot_pre_act_bad_cur:
+  Call NBotReleaseLock
+  Abort "检测到上次中断的 NBot 安装绑定原安装目录：$NBotActiveTargetCanon$\r$\n本次选择的目录路径不安全或无法可靠规范化；已中止本次安装且未改动任何目录。请使用原安装目录重新运行安装程序。"
+NBot_pre_act_match:
+  StrCpy $INSTDIR "$NBotActiveTargetCanon"
+  Call NBotValidateExistingState
+  StrCmp $NBotStateValidOk "1" NBot_pre_act_state_ok NBot_pre_act_state_bad
+NBot_pre_act_state_bad:
+  Call NBotReleaseLock
+  Abort "检测到损坏或未识别的版本切换记录，已停止本次安装并保留现场，请联系维护。"
+NBot_pre_act_state_ok:
+  StrCmp $NBotStateActive "1" NBot_pre_act_hw_check NBot_pre_probe_start
+NBot_pre_act_hw_check:
+  ; 半写登记恢复：仅在“单侧位置登记 + 合法登记快照 + 与绑定 targetDir 吻合”时执行；
+  ; 其它情况不做任何写入，交由下方常规探测 fail closed 或常规活动记录恢复。
+  StrCpy $NBotHalfManuRaw ""
+  ClearErrors
+  ReadRegStr $0 SHCTX "${MANUPRODUCTKEY}" ""
+  IfErrors NBot_pre_hw_manu_done
+  StrCpy $NBotHalfManuRaw "$0"
+NBot_pre_hw_manu_done:
+  StrCpy $NBotHalfLocRaw ""
+  ClearErrors
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "InstallLocation"
+  IfErrors NBot_pre_hw_loc_done
+  StrCpy $NBotHalfLocRaw "$0"
+NBot_pre_hw_loc_done:
+  ; 仅单侧存在才是半写候选；两侧同时存在或同时缺失走常规探测/恢复
+  StrCmp $NBotHalfManuRaw "" NBot_pre_hw_loc_only
+  StrCmp $NBotHalfLocRaw "" NBot_pre_hw_candidate NBot_pre_probe_start
+NBot_pre_hw_loc_only:
+  StrCmp $NBotHalfLocRaw "" NBot_pre_probe_start 0
+NBot_pre_hw_candidate:
+  ; 存在的单侧路径规范化后必须与绑定 targetDir 规范相等
+  StrCpy $NBotProbeRaw "$NBotHalfManuRaw"
+  StrCmp $NBotHalfManuRaw "" NBot_pre_hw_use_loc 0
+  Goto NBot_pre_hw_side_unq
+NBot_pre_hw_use_loc:
+  StrCpy $NBotProbeRaw "$NBotHalfLocRaw"
+NBot_pre_hw_side_unq:
+  Call NBotUnquotePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_side_clean NBot_pre_probe_start
+NBot_pre_hw_side_clean:
+  Call NBotNormalizePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_side_norm NBot_pre_probe_start
+NBot_pre_hw_side_norm:
+  StrCmp $NBotProbeNorm "$NBotActiveTargetNorm" NBot_pre_hw_snap NBot_pre_probe_start
+NBot_pre_hw_snap:
+  ; 必须有本事务的合法登记快照；缺失时不得猜测恢复（交由常规探测 fail closed），损坏则中止保留
+  StrCpy $NBotSnapDirId "$NBotSwitchMaintenanceId"
+  Call NBotLoadRegistrationSnapshot
+  StrCmp $NBotSnapState "1" NBot_pre_hw_snap_ok
+  StrCmp $NBotSnapState "2" NBot_pre_hw_snap_corrupt NBot_pre_probe_start
+NBot_pre_hw_snap_corrupt:
+  Call NBotReleaseLock
+  Abort "检测到损坏的安装登记快照，已停止本次安装并保留现场，请联系维护。"
+NBot_pre_hw_snap_ok:
+  ; 快照若记录了旧登记位置，必须同样指向绑定 targetDir（防止拿别处快照套用）
+  StrCmp $NBotSnapUninstExisted "1" NBot_pre_hw_snap_loc NBot_pre_hw_snap_manu
+NBot_pre_hw_snap_loc:
+  StrCpy $NBotProbeRaw "$NBotSnapInstallLocation"
+  Call NBotUnquotePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_snap_loc_clean NBot_pre_probe_start
+NBot_pre_hw_snap_loc_clean:
+  Call NBotNormalizePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_snap_loc_norm NBot_pre_probe_start
+NBot_pre_hw_snap_loc_norm:
+  StrCmp $NBotProbeNorm "$NBotActiveTargetNorm" NBot_pre_hw_snap_manu NBot_pre_probe_start
+NBot_pre_hw_snap_manu:
+  StrCmp $NBotSnapManuExisted "1" NBot_pre_hw_snap_manu_val NBot_pre_hw_restore
+NBot_pre_hw_snap_manu_val:
+  StrCpy $NBotProbeRaw "$NBotSnapManuDefault"
+  Call NBotUnquotePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_snap_manu_clean NBot_pre_probe_start
+NBot_pre_hw_snap_manu_clean:
+  Call NBotNormalizePath
+  StrCmp $NBotProbeOk "1" NBot_pre_hw_snap_manu_norm NBot_pre_probe_start
+NBot_pre_hw_snap_manu_norm:
+  StrCmp $NBotProbeNorm "$NBotActiveTargetNorm" NBot_pre_hw_restore NBot_pre_probe_start
+NBot_pre_hw_restore:
+  ; 条件吻合：先按登记快照还原登记与快捷方式，再按文件快照恢复原目录文件并回写 rolledBack/清理切换记录；
+  ; 任一步失败中止并保留现场/记录，重试仍可继续恢复。
+  StrCmp $NBotSwitchMode "update" NBot_pre_hw_update NBot_pre_hw_fresh
+NBot_pre_hw_update:
+  StrCpy $NBotMaintMode "update"
+  Call NBotNewId
+  Call NBotPrestopOldTree
+  StrCmp $NBotPrestopVerified "1" NBot_pre_hw_restore_go NBot_pre_hw_prestop_fail
+NBot_pre_hw_prestop_fail:
+  Call NBotCleanupPrestopFiles
+  Call NBotReleaseLock
+  Abort "无法确认旧版 NBot 已彻底退出且托管进程树已归零，已中止安装恢复。"
+NBot_pre_hw_fresh:
+  StrCpy $NBotMaintMode "fresh"
+NBot_pre_hw_restore_go:
+  Call NBotRestoreRegistrationFromSnapshot
+  StrCmp $NBotRestoreOk "1" NBot_pre_hw_files NBot_pre_hw_restore_fail
+NBot_pre_hw_restore_fail:
+  Call NBotCleanupPrestopFiles
+  Call NBotReleaseLock
+  Abort "上一次中断安装的系统登记恢复未通过校验，已停止本次安装并保留现场，请联系维护。"
+NBot_pre_hw_files:
+  Call NBotRecoverInterrupted
+  Goto NBot_pre_probe_start
+NBot_pre_probe_start:
   ; 3b) 持锁调用与 GUI 页面相同的统一探测，并规范化比较传入 $INSTDIR 与已登记目录。
   ;     已有有效安装时仅允许原地覆盖；/D= 指向其他目录、冲突登记、重解析点别名或无法可靠判等一律中止，
   ;     此时 SetOutPath 尚未执行，目标目录不会被创建、原安装与登记保持零改动。
@@ -2285,6 +2603,7 @@ NBot_pre_backup_fail:
   Abort "无法创建完整旧版本恢复副本或资源快照（含逐文件哈希校验），已中止安装替换。"
 NBot_pre_backup_ok:
   StrCpy $NBotSwitchFreshDirExisted ""
+  StrCpy $NBotSwitchTargetDir "$INSTDIR"
   StrCpy $NBotSwitchMaintenanceId "$NBotMaintId"
   StrCpy $NBotSwitchMode "update"
   StrCpy $NBotSwitchState "prepared"
@@ -2314,6 +2633,7 @@ NBot_pre_fresh_backup_fail:
   Call NBotReleaseLock
   Abort "无法创建首次安装前目录快照与恢复副本，已中止全新安装并保留现场。"
 NBot_pre_fresh_backup_ok:
+  StrCpy $NBotSwitchTargetDir "$INSTDIR"
   StrCpy $NBotSwitchMaintenanceId "$NBotMaintId"
   StrCpy $NBotSwitchMode "fresh"
   StrCpy $NBotSwitchState "prepared"

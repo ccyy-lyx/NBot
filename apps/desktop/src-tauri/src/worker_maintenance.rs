@@ -1224,6 +1224,9 @@ pub struct SwitchRecord {
     pub old_resources_file: Option<String>,
     pub new_resources_file: Option<String>,
     pub snapshot_mode: String,
+    /// 本次事务绑定的规范安装绝对路径：在改动目标文件前写入（prepared），
+    /// 中断恢复、校验、提交与回滚只允许作用于该目录，绝不把快照镜像到其它目录。
+    pub target_dir: Option<String>,
     /// 首次安装前目标目录是否已存在（用于失败回滚时决定是否移除本次创建的空目录）。
     pub fresh_dir_existed: Option<bool>,
     pub old_file_count: Option<u64>,
@@ -1238,6 +1241,116 @@ fn option_string(value: &str) -> Option<String> {
     } else {
         Some(value.to_string())
     }
+}
+
+/// 校验切换记录绑定的安装目录字符串必须已规范化：接受盘符绝对路径（Windows，反斜杠分隔，
+/// 无 `.`/`..`/空段/尾斜杠/引号/通配符）或 POSIX 绝对路径；拒绝相对路径、UNC/设备路径与非法字符。
+fn validate_canonical_target_dir(value: &str) -> Result<(), MaintenanceError> {
+    let invalid = |detail: &str| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            format!("版本切换记录的安装目录绑定无效：{detail}"),
+        )
+    };
+    if value.is_empty() || value.len() > 1024 {
+        return Err(invalid("为空或过长"));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        return Err(invalid("包含非法字符"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = value.as_bytes();
+        if bytes.len() < 4
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return Err(invalid("必须是盘符绝对路径"));
+        }
+        let rest = &value[3..];
+        if rest.is_empty() || rest.ends_with('\\') {
+            return Err(invalid("不能是盘符根目录或带尾斜杠"));
+        }
+        for part in rest.split('\\') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+                return Err(invalid("包含空路径段、相对段或冒号"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !value.starts_with('/') || value == "/" || value.ends_with('/') {
+            return Err(invalid("必须是已规范化的绝对路径"));
+        }
+        for part in value[1..].split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(invalid("包含空路径段或相对段"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 把调用方传入的安装目录规范化为绑定字符串（词法规范化，不解析符号链接）。
+fn canonical_install_dir_string(install_dir: &Path) -> Result<String, MaintenanceError> {
+    let absolute = std::path::absolute(install_dir)
+        .map_err(|error| io_err("解析安装目录绝对路径失败", error))?;
+    #[cfg(target_os = "windows")]
+    let text = absolute
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    #[cfg(not(target_os = "windows"))]
+    let text = absolute
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_string();
+    validate_canonical_target_dir(&text)?;
+    Ok(text)
+}
+
+/// 目录比较键：Windows 下忽略大小写并把 `/` 视同 `\\`；POSIX 下保持原样。
+fn target_dir_compare_key(value: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        value
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        value.trim_end_matches('/').to_string()
+    }
+}
+
+/// 进行中的版本切换记录（prepared/replacing）必须绑定规范 targetDir 且与本次安装目录规范相等；
+/// 不一致时拒绝恢复、校验、提交或回滚，绝不触碰任何目录。
+fn ensure_record_target_matches(
+    record: &SwitchRecord,
+    install_dir: &Path,
+) -> Result<(), MaintenanceError> {
+    let target_dir = record.target_dir.as_deref().ok_or_else(|| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "进行中的版本切换记录缺少绑定安装目录 targetDir",
+        )
+    })?;
+    validate_canonical_target_dir(target_dir)?;
+    let install_text = canonical_install_dir_string(install_dir)?;
+    if target_dir_compare_key(target_dir) != target_dir_compare_key(&install_text) {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "版本切换记录绑定的安装目录与本次安装目录不一致",
+        ));
+    }
+    Ok(())
 }
 
 fn option_u64_from_map(map: &BTreeMap<String, String>, key: &str) -> Result<Option<u64>, MaintenanceError> {
@@ -1271,6 +1384,7 @@ fn write_switch_record_locked(
         ("oldResourcesFile", record.old_resources_file.clone().unwrap_or_default()),
         ("newResourcesFile", record.new_resources_file.clone().unwrap_or_default()),
         ("snapshotMode", record.snapshot_mode.clone()),
+        ("targetDir", record.target_dir.clone().unwrap_or_default()),
         (
             "freshDirExisted",
             record
@@ -1304,6 +1418,7 @@ pub fn read_switch_record(maintenance_root: &Path) -> Result<Option<SwitchRecord
         old_resources_file: option_string(map.get("oldResourcesFile").map(String::as_str).unwrap_or("")),
         new_resources_file: option_string(map.get("newResourcesFile").map(String::as_str).unwrap_or("")),
         snapshot_mode: map.get("snapshotMode").cloned().unwrap_or_else(|| "legacy".to_string()),
+        target_dir: option_string(map.get("targetDir").map(String::as_str).unwrap_or("")),
         fresh_dir_existed: match map.get("freshDirExisted").map(String::as_str).unwrap_or("") {
             "" => None,
             "1" => Some(true),
@@ -1335,6 +1450,24 @@ pub fn read_switch_record(maintenance_root: &Path) -> Result<Option<SwitchRecord
         ));
     }
     Ok(Some(record))
+}
+
+/// 进行中的切换记录（prepared/replacing）必须带有规范且非重解析点的 targetDir 绑定。
+fn require_active_target_dir(record: &SwitchRecord) -> Result<(), MaintenanceError> {
+    let target_dir = record.target_dir.as_deref().ok_or_else(|| {
+        MaintenanceError::new(
+            MaintenanceErrorKind::InvalidState,
+            "进行中的版本切换记录缺少绑定安装目录 targetDir",
+        )
+    })?;
+    validate_canonical_target_dir(target_dir)?;
+    if is_reparse_point(Path::new(target_dir))? {
+        return Err(MaintenanceError::new(
+            MaintenanceErrorKind::UnsafePath,
+            "版本切换记录绑定的安装目录为链接或重解析点",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_switch_record_shape(
@@ -1414,6 +1547,7 @@ fn validate_switch_record_shape(
                     }
                     let _ = read_resource_set(&snapshot_path)?;
                 }
+                require_active_target_dir(record)?;
             }
             MaintenanceMode::Update => {
                 if record.snapshot_mode != "sha256" {
@@ -1449,10 +1583,14 @@ fn validate_switch_record_shape(
                     ));
                 }
                 let _ = read_resource_set(&snapshot_path)?;
+                require_active_target_dir(record)?;
             }
             MaintenanceMode::Uninstall => unreachable!("已在函数开头拒绝卸载模式"),
         },
         SwitchState::Committed | SwitchState::RolledBack => {
+            if let Some(target_dir) = record.target_dir.as_deref() {
+                validate_canonical_target_dir(target_dir)?;
+            }
             if record.mode == MaintenanceMode::Update
                 && record.snapshot_mode != "sha256"
                 && record.snapshot_mode != "legacy"
@@ -1479,6 +1617,10 @@ pub fn validate_switch_state_for_recovery(
         return Ok(None);
     };
     validate_switch_record_shape(maintenance_root, &record)?;
+    if matches!(record.state, SwitchState::Prepared | SwitchState::Replacing) {
+        // 进行中的事务必须绑定规范化 targetDir，且与本次要恢复/提交的安装目录规范相等。
+        ensure_record_target_matches(&record, install_dir)?;
+    }
     Ok(Some(record))
 }
 
@@ -1576,6 +1718,7 @@ pub fn prepare_update_switch(
     let old_resources_rel = format!("records/{maintenance_id}/old-resources.json");
     let old_resources_path = resolve_under(maintenance_root, &old_resources_rel)?;
     write_resource_set(&old_resources_path, &old_set)?;
+    let target_dir = canonical_install_dir_string(install_dir)?;
     let record = SwitchRecord {
         maintenance_id: maintenance_id.to_string(),
         mode: MaintenanceMode::Update,
@@ -1586,6 +1729,7 @@ pub fn prepare_update_switch(
         old_resources_file: Some(old_resources_rel),
         new_resources_file: None,
         snapshot_mode: "sha256".to_string(),
+        target_dir: Some(target_dir),
         fresh_dir_existed: None,
         old_file_count: Some(old_set.files.len() as u64),
         old_total_bytes: Some(old_set.total_bytes),
@@ -1726,6 +1870,7 @@ pub fn rollback_prepared_update(
     detail: &str,
 ) -> Result<SwitchRecord, MaintenanceError> {
     ensure_lock_matches(lock, maintenance_root)?;
+    ensure_record_target_matches(&prepared.record, install_dir)?;
     rollback_record_locked(maintenance_root, install_dir, &prepared.record, detail)
 }
 
@@ -1741,6 +1886,7 @@ where
     F: FnOnce(&Path) -> Result<(), MaintenanceError>,
 {
     ensure_lock_matches(lock, maintenance_root)?;
+    ensure_record_target_matches(&prepared.record, install_dir)?;
     let mut replacing = prepared.record.clone();
     replacing.state = SwitchState::Replacing;
     write_switch_record_locked(maintenance_root, &replacing)?;
@@ -1812,6 +1958,7 @@ where
             "版本切换记录不在可提交阶段",
         ));
     }
+    ensure_record_target_matches(&record, install_dir)?;
     let mut replacing = record.clone();
     replacing.state = SwitchState::Replacing;
     write_switch_record_locked(maintenance_root, &replacing)?;
@@ -1849,6 +1996,7 @@ fn require_installer_lock(maintenance_root: &Path) -> Result<(), MaintenanceErro
 
 fn load_active_switch_record(
     maintenance_root: &Path,
+    install_dir: &Path,
     maintenance_id: &str,
     new_version: &str,
 ) -> Result<SwitchRecord, MaintenanceError> {
@@ -1868,6 +2016,7 @@ fn load_active_switch_record(
         ));
     }
     validate_switch_record_shape(maintenance_root, &record)?;
+    ensure_record_target_matches(&record, install_dir)?;
     Ok(record)
 }
 
@@ -1906,7 +2055,7 @@ where
 {
     require_installer_lock(maintenance_root)?;
     reject_install_dir_reparse(install_dir)?;
-    let record = load_active_switch_record(maintenance_root, maintenance_id, new_version)?;
+    let record = load_active_switch_record(maintenance_root, install_dir, maintenance_id, new_version)?;
     let mut replacing = record.clone();
     replacing.state = SwitchState::Replacing;
     write_switch_record_locked(maintenance_root, &replacing)?;
@@ -1996,6 +2145,7 @@ pub fn commit_install_update(
         ));
     }
     validate_switch_record_shape(maintenance_root, &record)?;
+    ensure_record_target_matches(&record, install_dir)?;
     let validated_rel = record.new_resources_file.as_deref().ok_or_else(|| {
         MaintenanceError::new(
             MaintenanceErrorKind::InvalidState,
@@ -2102,6 +2252,7 @@ pub fn rollback_install_update(
     match record.state {
         SwitchState::Prepared | SwitchState::Replacing => {
             validate_switch_record_shape(maintenance_root, &record)?;
+            ensure_record_target_matches(&record, install_dir)?;
             let rolled = rollback_record_locked(maintenance_root, install_dir, &record, detail)?;
             let _ = fs::remove_file(maintenance_root.join(SWITCH_STATE_FILE));
             Ok(rolled)
@@ -2131,6 +2282,7 @@ fn recover_interrupted_update_locked(
         return Ok(None);
     }
     validate_switch_record_shape(maintenance_root, &record)?;
+    ensure_record_target_matches(&record, install_dir)?;
     let rolled = rollback_record_locked(
         maintenance_root,
         install_dir,
@@ -2293,10 +2445,11 @@ fn cli_validate_state(args: &[OsString]) -> Result<(), MaintenanceError> {
     let record = validate_switch_state_for_recovery(&maintenance_root, &install_dir)?;
     match record {
         Some(record) => println!(
-            "state={} mode={} maintenanceId={}",
+            "state={} mode={} maintenanceId={} targetDir={}",
             record.state.as_str(),
             record.mode.as_str(),
-            record.maintenance_id
+            record.maintenance_id,
+            record.target_dir.as_deref().unwrap_or("-")
         ),
         None => println!("state=none"),
     }

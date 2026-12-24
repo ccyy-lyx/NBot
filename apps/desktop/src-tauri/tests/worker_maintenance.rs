@@ -1382,10 +1382,11 @@ fn fresh_switch_text(
     backup_rel: &str,
     old_rel: &str,
     fresh_dir_existed: bool,
+    target_dir: &str,
 ) -> String {
     let flag = if fresh_dir_existed { "1" } else { "0" };
     format!(
-        "maintenanceId={id}\nmode=fresh\nstate={state}\noldVersion=\nnewVersion=0.2.0\nbackupDir={backup_rel}\noldResourcesFile={old_rel}\nnewResourcesFile=\nsnapshotMode=sha256\nfreshDirExisted={flag}\noldFileCount=0\noldTotalBytes=0\nstartedAtMs=1000\ncompletedAtMs=\n"
+        "maintenanceId={id}\nmode=fresh\nstate={state}\noldVersion=\nnewVersion=0.2.0\nbackupDir={backup_rel}\noldResourcesFile={old_rel}\nnewResourcesFile=\nsnapshotMode=sha256\ntargetDir={target_dir}\nfreshDirExisted={flag}\noldFileCount=0\noldTotalBytes=0\nstartedAtMs=1000\ncompletedAtMs=\n"
     )
 }
 
@@ -1415,9 +1416,14 @@ fn write_fresh_backup_fixture(
     }
     let backup_set = build_resource_set(&backup_dir, "0.1.0").unwrap();
     write_resource_set(&maint.join(&old_rel), &backup_set).unwrap();
+    let target_dir = if cfg!(windows) {
+        install.to_string_lossy().replace('/', "\\")
+    } else {
+        install.to_string_lossy().into_owned()
+    };
     fs::write(
         maint.join("switch-state.ini"),
-        fresh_switch_text(id, state, &backup_rel, &old_rel, fresh_dir_existed),
+        fresh_switch_text(id, state, &backup_rel, &old_rel, fresh_dir_existed, &target_dir),
     )
     .unwrap();
     (backup_rel, old_rel)
@@ -1716,4 +1722,258 @@ fn install_state_machine_requires_installer_held_lock() {
     let error = rollback_install_update(&maint, &install, &id, "0.2.0", "no-lock")
         .expect_err("no installer lock must refuse rollback");
     assert_eq!(error.kind, MaintenanceErrorKind::InvalidState);
+}
+
+// ---------------------------------------------------------------------------
+// 4. M3 R4：切换记录绑定规范 targetDir 与半写登记恢复（M3-ENG-06 / M3-SPEC-07）
+// ---------------------------------------------------------------------------
+
+fn canonical_target_text(path: &Path) -> String {
+    if cfg!(windows) {
+        path.to_string_lossy().replace('/', "\\")
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+#[test]
+fn switch_record_target_dir_binding_requires_canonical_match() {
+    let dir = TestDir::new("target-binding");
+    let install = dir.path().join("install");
+    let other = dir.path().join("other-dir");
+    let maint = dir.path().join("maintenance");
+    make_install(&install, "0.1.0", "old");
+    write_file(&other.join("keep.txt"), b"other-keep");
+    let before_other = build_resource_set(&other, "0.1.0").unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id = uuid_n(310);
+    let prepared = prepare_update_switch(
+        &lock,
+        &maint,
+        &install,
+        "0.1.0",
+        "0.2.0",
+        &id,
+        &receipt_for(&id, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    let expected = canonical_target_text(&install);
+    let state_text = fs::read_to_string(maint.join("switch-state.ini")).unwrap();
+    assert!(
+        state_text.contains(&format!("targetDir={expected}")),
+        "record must bind canonical targetDir: {state_text}"
+    );
+    assert_eq!(prepared.record.target_dir.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        read_switch_record(&maint).unwrap().unwrap().target_dir.as_deref(),
+        Some(expected.as_str())
+    );
+
+    // 规范相等（含大小写差异）通过；异目录拒绝，且不触碰异目录。
+    validate_switch_state_for_recovery(&maint, &install).expect("bound target matches");
+    let upper = PathBuf::from(expected.to_ascii_uppercase());
+    validate_switch_state_for_recovery(&maint, &upper).expect("case-insensitive canonical match");
+    let mismatch = validate_switch_state_for_recovery(&maint, &other)
+        .expect_err("other dir must be rejected");
+    assert_eq!(mismatch.kind, MaintenanceErrorKind::InvalidState);
+    verify_resource_set(&other, &before_other).expect("other dir untouched");
+
+    // 缺失 targetDir / 相对路径 / 含 .. / 尾斜杠 / 引号均拒绝。
+    let without_target = state_text
+        .lines()
+        .filter(|line| !line.starts_with("targetDir="))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(maint.join("switch-state.ini"), &without_target).unwrap();
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install)
+            .expect_err("missing targetDir must reject")
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+    for bad in ["relative\\dir", "C:\\a\\..\\b", "C:\\a\\", "\"C:\\a\\b\""] {
+        fs::write(
+            maint.join("switch-state.ini"),
+            format!("{without_target}targetDir={bad}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_switch_state_for_recovery(&maint, &install)
+                .expect_err("unsafe targetDir must reject")
+                .kind,
+            MaintenanceErrorKind::UnsafePath,
+            "bad targetDir={bad}"
+        );
+    }
+    fs::write(maint.join("switch-state.ini"), &state_text).unwrap();
+    let _ = prepared;
+    drop(lock);
+    verify_resource_set(&other, &before_other).unwrap();
+    assert_eq!(fs::read(other.join("keep.txt")).unwrap(), b"other-keep");
+}
+
+#[test]
+fn recovery_and_install_commands_reject_other_target_dir_and_preserve_both_dirs() {
+    let dir = TestDir::new("target-recovery");
+    let install_a = dir.path().join("DirA");
+    let install_b = dir.path().join("DirB");
+    let maint = dir.path().join("maintenance");
+    write_file(&install_a.join("notes.txt"), b"a-notes");
+    write_file(&install_a.join("user/data.bin"), b"a-data");
+    write_file(&install_b.join("notes.txt"), b"b-notes");
+    write_file(&install_b.join("user/data.bin"), b"b-data");
+    let before_a = build_resource_set(&install_a, "0.1.0").unwrap();
+    let before_b = build_resource_set(&install_b, "0.1.0").unwrap();
+
+    // 首次安装中断现场：绑定 targetDir=A，快照为 A 的安装前内容；换选 B 重试必须拒绝且 B 零改动。
+    let id = uuid_n(311);
+    write_fresh_backup_fixture(&maint, &install_a, &id, "replacing", true);
+    simulate_new_install_copy(&install_a);
+    fs::remove_file(install_a.join("notes.txt")).unwrap();
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let wrong = recover_interrupted_update(&lock, &maint, &install_b)
+        .expect_err("recovery must refuse another target dir");
+    assert_eq!(wrong.kind, MaintenanceErrorKind::InvalidState);
+    assert!(read_switch_record(&maint).unwrap().is_some(), "record preserved on mismatch");
+    verify_resource_set(&install_b, &before_b).expect("B must be untouched by refused recovery");
+    assert!(install_a.join("nbot-desktop.exe").exists(), "A untouched by refused recovery");
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install_b)
+            .expect_err("validate-state must refuse other dir")
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+
+    // 原目录 A 恢复成功，仅还原 A 安装前内容。
+    let recovered = recover_interrupted_update(&lock, &maint, &install_a)
+        .expect("recover bound target")
+        .expect("active record");
+    assert_eq!(recovered.state, SwitchState::RolledBack);
+    assert_eq!(
+        recovered.target_dir.as_deref(),
+        Some(canonical_target_text(&install_a).as_str())
+    );
+    verify_resource_set(&install_a, &before_a).expect("A restored to pre-install content");
+    assert!(!install_a.join("nbot-desktop.exe").exists());
+    drop(lock);
+
+    // 阶段 A 之后，validate/commit/rollback 传入异目录 B 一律拒绝且 A/B 与记录零改动。
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let id2 = uuid_n(312);
+    prepare_update_switch(
+        &lock,
+        &maint,
+        &install_a,
+        "0.1.0",
+        "0.2.0",
+        &id2,
+        &receipt_for(&id2, MaintenanceMode::Update),
+        false,
+        false,
+    )
+    .unwrap();
+    validate_install_update(&maint, &install_a, &id2, "0.2.0", |_| Ok(()))
+        .expect("phase A at bound target");
+    let before_state = fs::read_to_string(maint.join("switch-state.ini")).unwrap();
+    for error in [
+        validate_install_update(&maint, &install_b, &id2, "0.2.0", |_| Ok(()))
+            .expect_err("validate-install other dir refused"),
+        commit_install_update(&maint, &install_b, &id2, "0.2.0")
+            .expect_err("commit-install other dir refused"),
+        rollback_install_update(&maint, &install_b, &id2, "0.2.0", "wrong-dir")
+            .expect_err("rollback-install other dir refused"),
+    ] {
+        assert_eq!(error.kind, MaintenanceErrorKind::InvalidState);
+    }
+    assert_eq!(
+        fs::read_to_string(maint.join("switch-state.ini")).unwrap(),
+        before_state,
+        "record untouched by refused other-dir commands"
+    );
+    verify_resource_set(&install_b, &before_b).expect("B untouched by refused install commands");
+    verify_resource_set(&install_a, &before_a).expect("A untouched by refused install commands");
+    let rolled = rollback_install_update(&maint, &install_a, &id2, "0.2.0", "bound-dir")
+        .expect("rollback at bound target");
+    assert_eq!(rolled.state, SwitchState::RolledBack);
+    verify_resource_set(&install_a, &before_a).expect("A restored after bound-dir rollback");
+    drop(lock);
+}
+
+#[test]
+fn half_written_registration_recovery_uses_bound_target_dir_and_snapshot() {
+    let dir = TestDir::new("half-written");
+    let install_a = dir.path().join("DirA");
+    let install_b = dir.path().join("DirB");
+    let maint = dir.path().join("maintenance");
+    write_file(&install_a.join("notes.txt"), b"user-notes");
+    write_file(&install_a.join("user/data.bin"), b"user-data");
+    write_file(&install_b.join("notes.txt"), b"other-notes");
+    let before_a = build_resource_set(&install_a, "0.1.0").unwrap();
+    let before_b = build_resource_set(&install_b, "0.1.0").unwrap();
+
+    // 首次安装在写入单侧登记处中断：绑定 A、持久登记快照存在（此前无任何旧登记）。
+    let id = uuid_n(313);
+    let (backup_rel, old_rel) = write_fresh_backup_fixture(&maint, &install_a, &id, "replacing", true);
+    let snapshot_dir = maint.join("records").join(&id);
+    write_file(
+        &snapshot_dir.join("registration-snapshot.ini"),
+        b"version=1\nuninstKeyExisted=0\nmanuKeyExisted=0\ndisplayName=\ndisplayIcon=\ndisplayVersion=\npublisher=\ninstallLocation=\nuninstallString=\nmainBinaryName=\nestimatedSize=\nnoModify=\nnoRepair=\nurlInfoAbout=\nurlUpdateInfo=\nhelpLink=\nmanuDefault=\nstartMenuExisted=0\ndesktopExisted=0\nstartMenuPath=\ndesktopPath=\n",
+    );
+    simulate_new_install_copy(&install_a);
+    fs::remove_file(install_a.join("notes.txt")).unwrap();
+    fs::write(install_a.join("uninstall.exe"), b"partial-uninstaller").unwrap();
+
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    let active = validate_switch_state_for_recovery(&maint, &install_a)
+        .expect("bound record accepted")
+        .expect("active record");
+    assert_eq!(active.maintenance_id, id);
+    assert_eq!(
+        active.target_dir.as_deref(),
+        Some(canonical_target_text(&install_a).as_str())
+    );
+    assert_eq!(
+        validate_switch_state_for_recovery(&maint, &install_b)
+            .expect_err("other dir rejected before half-write recovery")
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+    assert_eq!(
+        recover_interrupted_update(&lock, &maint, &install_b)
+            .expect_err("recovery at other dir refused")
+            .kind,
+        MaintenanceErrorKind::InvalidState
+    );
+    verify_resource_set(&install_b, &before_b).expect("B untouched");
+
+    let recovered = recover_interrupted_update(&lock, &maint, &install_a)
+        .expect("recover bound target")
+        .expect("active record");
+    assert_eq!(recovered.state, SwitchState::RolledBack);
+    verify_resource_set(&install_a, &before_a).expect("A restored pre-install content");
+    assert!(!install_a.join("uninstall.exe").exists());
+    assert!(maint.join("records").join(&id).join("registration-snapshot.ini").is_file());
+    assert!(maint.join(&backup_rel).is_dir() && maint.join(&old_rel).is_file());
+    drop(lock);
+
+    // 恢复后按原目录 A 重新开始首次安装可正常校验并提交（模拟 PREINSTALL 探测后继续）。
+    let id2 = uuid_n(314);
+    write_fresh_backup_fixture(&maint, &install_a, &id2, "prepared", true);
+    let lock = acquire_maintenance_lock(&maint).unwrap();
+    simulate_new_install_copy(&install_a);
+    validate_install_update(&maint, &install_a, &id2, "0.2.0", |target| {
+        write_capability_marker(target, "0.2.0").map_err(|error| error.detail)
+    })
+    .expect("fresh phase A after recovery");
+    write_file(&install_a.join("uninstall.exe"), b"new-uninstaller");
+    let committed = commit_install_update(&maint, &install_a, &id2, "0.2.0")
+        .expect("fresh phase B after recovery");
+    assert_eq!(committed.state, SwitchState::Committed);
+    assert_eq!(fs::read(install_a.join("notes.txt")).unwrap(), b"user-notes");
+    assert_eq!(fs::read(install_a.join("user/data.bin")).unwrap(), b"user-data");
+    assert_eq!(fs::read(install_a.join("nbot-desktop.exe")).unwrap(), b"new-exe");
+    drop(lock);
 }

@@ -128,6 +128,29 @@ Var CmdLineInstallDir
 ; Functions built on top of the macros above
 !include "shortcuts.nsh"
 
+; NBot：文件关联与深链清理在 FINALIZE 钩子内（持锁且卸载器/空目录移除成功后）执行，
+; 因而宏需在钩子 include 之前定义；当前产品未配置文件关联/深链时循环为空，宏为空操作。
+{{#if deep_link_protocols}}
+; Command a deep link protocol is registered to open,
+; used to check whether the protocol belongs to this app
+Var DeepLinkCommand
+{{/if}}
+!macro NBotTemplateUnassociateAssociations
+  {{#each file_associations as |association| ~}}
+    {{#each association.ext as |ext| ~}}
+      {{#with (association-description association.description ext) as |description| ~}}
+         !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+      {{/with}}
+    {{/each}}
+  {{/each}}
+  {{#each deep_link_protocols as |protocol| ~}}
+    ReadRegStr $DeepLinkCommand SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
+    ${If} $DeepLinkCommand == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+      DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
+    ${EndIf}
+  {{/each}}
+!macroend
+
 ; NBot：安装钩子在全部产品 defines（PRODUCTNAME/UNINSTKEY/BUNDLEID 等）与上面这些辅助包含之后引入，
 ; 确保钩子函数内引用的宏与常量在解析时已定义；页面/安装段里通过 !insertmacro 展开时同样可见。
 {{#if installer_hooks}}
@@ -569,12 +592,6 @@ Function un.onInit
   ${EndIf}
 FunctionEnd
 
-{{#if deep_link_protocols}}
-; Command a deep link protocol is registered to open,
-; used to check whether the protocol belongs to this app
-Var DeepLinkCommand
-{{/if}}
-
 Section Uninstall
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
@@ -623,21 +640,9 @@ NBotUninstallResourceGone:
     !insertmacro NSIS_HOOK_PRECOMMITUNINSTALL
   !endif
 
-  ; NBot：FINALIZE（仍持同一维护锁）——仅在 PRECOMMIT 全部通过后才清理快捷方式/关联、
-  ; 删除 UNINSTKEY/MANUPRODUCTKEY、删除卸载器、移除空安装目录，最后删锁文件并释放维护锁。
-  {{#each file_associations as |association| ~}}
-    {{#each association.ext as |ext| ~}}
-      !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
-    {{/each}}
-  {{/each}}
-
-  {{#each deep_link_protocols as |protocol| ~}}
-    ReadRegStr $DeepLinkCommand SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    ${If} $DeepLinkCommand == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-      DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    ${EndIf}
-  {{/each}}
-
+  ; NBot：FINALIZE（仍持同一维护锁）——仅在 PRECOMMIT 全部通过后，在钩子内按序：暂存当前卸载器 →
+  ; 受检删除 uninstall.exe → 受检移除空 $INSTDIR → 快照并清理关联/快捷方式、注销 UNINSTKEY/MANUPRODUCTKEY →
+  ; 清理暂存与锁文件、释放维护锁；任一步失败都保留或补偿还原原 Windows 卸载入口以便从原入口重试。
   !ifmacrodef NSIS_HOOK_FINALIZEUNINSTALL
     !insertmacro NSIS_HOOK_FINALIZEUNINSTALL
   !endif

@@ -15,6 +15,24 @@ Var ReinstallMessage
 Var ReinstallDialog
 Var ReinstallLabel
 
+; 未完成安装切换记录（只读页面探测与 PREINSTALL 前置核对共用；只读不写）
+Var NBotActiveCheck        ; none=无未完成记录 | active | corrupt
+Var NBotActiveMode
+Var NBotActiveOldVersion
+Var NBotActiveId
+Var NBotActiveStateName
+Var NBotActiveTargetRaw
+Var NBotActiveTargetCanon
+Var NBotActiveTargetNorm
+Var NBotActiveStateFile
+Var NBotActiveMsg
+Var NBotActiveLine
+Var NBotActiveChar
+
+!ifndef NBOT_LOCAL_APP_DATA
+  !define NBOT_LOCAL_APP_DATA "$LOCALAPPDATA"
+!endif
+
 ; 与旧版比较使用的版本变量（模板 .onInit / 降级检查共用）
 Var ExistingVersion
 Var VersionCompareResult
@@ -416,6 +434,99 @@ NBot_pi_done:
   Pop $0
 FunctionEnd
 
+; 只读检查未完成的版本切换记录（prepared/replacing）及其绑定的规范安装目录 targetDir。
+; 输出：$NBotActiveCheck = none | active | corrupt
+;   active：$NBotActiveMode（fresh/update）、$NBotActiveId、$NBotActiveOldVersion、
+;           $NBotActiveTargetRaw、$NBotActiveTargetCanon（规范绝对路径）、$NBotActiveTargetNorm（小写比较键）；
+;   corrupt：$NBotActiveMsg 说明原因，调用方必须 fail closed 中止且不写任何目录或登记。
+; 本函数只读状态文件，不依赖安装器钩子函数，GUI 页面与 PREINSTALL 共用同一解析口径。
+Function NBotPageInspectActiveRecord
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $NBotActiveCheck "none"
+  StrCpy $NBotActiveMode ""
+  StrCpy $NBotActiveOldVersion ""
+  StrCpy $NBotActiveId ""
+  StrCpy $NBotActiveStateName ""
+  StrCpy $NBotActiveTargetRaw ""
+  StrCpy $NBotActiveTargetCanon ""
+  StrCpy $NBotActiveTargetNorm ""
+  StrCpy $NBotActiveMsg ""
+  StrCpy $NBotActiveStateFile "${NBOT_LOCAL_APP_DATA}\com.nbot.desktop\maintenance\switch-state.ini"
+  IfFileExists "$NBotActiveStateFile" NBot_pia_open NBot_pia_done
+NBot_pia_open:
+  ClearErrors
+  FileOpen $0 "$NBotActiveStateFile" r
+  IfErrors NBot_pia_corrupt
+NBot_pia_loop:
+  ClearErrors
+  FileRead $0 $1
+  IfErrors NBot_pia_close
+  StrCpy $2 $1 1 -1
+  StrCmp $2 "$\n" 0 NBot_pia_cr
+  StrCpy $1 $1 -1
+NBot_pia_cr:
+  StrCpy $2 $1 1 -1
+  StrCmp $2 "$\r" 0 NBot_pia_fields
+  StrCpy $1 $1 -1
+NBot_pia_fields:
+  StrCpy $2 $1 14
+  StrCmp $2 "maintenanceId=" 0 NBot_pia_state
+  StrCpy $NBotActiveId $1 "" 14
+  Goto NBot_pia_loop
+NBot_pia_state:
+  StrCpy $2 $1 6
+  StrCmp $2 "state=" 0 NBot_pia_mode
+  StrCpy $NBotActiveStateName $1 "" 6
+  Goto NBot_pia_loop
+NBot_pia_mode:
+  StrCpy $2 $1 5
+  StrCmp $2 "mode=" 0 NBot_pia_old
+  StrCpy $NBotActiveMode $1 "" 5
+  Goto NBot_pia_loop
+NBot_pia_old:
+  StrCpy $2 $1 11
+  StrCmp $2 "oldVersion=" 0 NBot_pia_target
+  StrCpy $NBotActiveOldVersion $1 "" 11
+  Goto NBot_pia_loop
+NBot_pia_target:
+  StrCpy $2 $1 10
+  StrCmp $2 "targetDir=" 0 NBot_pia_loop
+  StrCpy $NBotActiveTargetRaw $1 "" 10
+  Goto NBot_pia_loop
+NBot_pia_close:
+  FileClose $0
+  ; 仅 prepared/replacing 属于未完成事务；终态或无状态记录交由后续探测/校验处理
+  StrCmp $NBotActiveStateName "prepared" NBot_pia_is_active
+  StrCmp $NBotActiveStateName "replacing" NBot_pia_is_active NBot_pia_done
+NBot_pia_is_active:
+  StrCmp $NBotActiveId "" NBot_pia_corrupt 0
+  StrCmp $NBotActiveMode "fresh" NBot_pia_mode_ok
+  StrCmp $NBotActiveMode "update" NBot_pia_mode_ok NBot_pia_corrupt
+NBot_pia_mode_ok:
+  StrCmp $NBotActiveTargetRaw "" NBot_pia_corrupt 0
+  ; 与统一探测同口径：去成对引号/首尾空白后规范化，并校验各级已存在前缀不是重解析点
+  StrCpy $NBotProbeRaw "$NBotActiveTargetRaw"
+  Call NBotUnquotePath
+  StrCmp $NBotProbeOk "1" NBot_pia_tgt_clean NBot_pia_corrupt
+NBot_pia_tgt_clean:
+  Call NBotNormalizePath
+  StrCmp $NBotProbeOk "1" NBot_pia_tgt_norm NBot_pia_corrupt
+NBot_pia_tgt_norm:
+  StrCpy $NBotActiveTargetCanon "$NBotProbeCanon"
+  StrCpy $NBotActiveTargetNorm "$NBotProbeNorm"
+  StrCpy $NBotActiveCheck "active"
+  Goto NBot_pia_done
+NBot_pia_corrupt:
+  StrCpy $NBotActiveCheck "corrupt"
+  StrCpy $NBotActiveMsg "检测到损坏或未绑定原安装目录的 NBot 安装维护记录，已安全停止并保留现场；请保留本机并联系维护。"
+NBot_pia_done:
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; 检测到既有安装时展示非破坏性更新说明；没有旧安装则跳过本页。
 ; 本页不创建“先卸载再安装”选项，任何继续路径都进入安装 Section 的统一更新链。
 Function PageReinstall
@@ -425,6 +536,22 @@ Function PageReinstall
     Abort
   ${EndIf}
 
+  ; 未完成的安装切换记录优先：恢复只允许作用于记录绑定的原目录 targetDir。
+  ; 首装中断（fresh）跳过本页，目录页亦锁定原目录；更新中断（update）沿用既有升级页文案。
+  Call NBotPageInspectActiveRecord
+  StrCmp $NBotActiveCheck "corrupt" NBot_pr_active_corrupt
+  StrCmp $NBotActiveCheck "active" NBot_pr_active NBot_pr_probe
+NBot_pr_active_corrupt:
+  MessageBox MB_ICONSTOP "$NBotActiveMsg"
+  Abort
+NBot_pr_active:
+  StrCpy $INSTDIR "$NBotActiveTargetCanon"
+  StrCmp $NBotActiveMode "fresh" NBot_pr_no_install
+  ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  StrCmp $ExistingVersion "" 0 NBot_pr_have_version
+  StrCpy $ExistingVersion "$NBotActiveOldVersion"
+  Goto NBot_pr_have_version
+NBot_pr_probe:
   Call NBotProbeExistingInstall
   StrCmp $NBotProbeState "2" NBot_pr_probe_fail
   StrCmp $NBotProbeState "0" NBot_pr_no_install
@@ -432,6 +559,7 @@ Function PageReinstall
   ; 已有有效安装：锁定到已登记目录，后续目录页 PRE 亦会跳过，强制原地备份覆盖。
   StrCpy $INSTDIR "$NBotProbeDir"
   ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+NBot_pr_have_version:
   ${If} $ExistingVersion == ""
     StrCpy $ExistingVersionKind "未知版本"
     StrCpy $ReinstallMessage "本机已安装旧版 NBot。点击“安装”将保留本机身份、授权与待补交记录并原地覆盖升级；若升级中断，再次运行安装程序可恢复原版本。"
@@ -477,14 +605,24 @@ Function PageLeaveReinstall
   Return
 FunctionEnd
 
-; 目录页 PRE 回调：已有有效安装时锁定已登记目录并跳过选页；登记冲突/危险路径时提示并中止；
-; 全新安装按原行为（被动模式跳过，交互模式显示目录选择页）。
+; 目录页 PRE 回调：未完成切换记录绑定原目录时锁定原目录并跳过选页；已有有效安装时锁定已登记目录并跳过选页；
+; 登记冲突/危险路径时提示并中止；全新安装按原行为（被动模式跳过，交互模式显示目录选择页）。
 Function NBotDirectoryPagePre
+  Call NBotPageInspectActiveRecord
+  StrCmp $NBotActiveCheck "corrupt" NBot_dpp_active_corrupt
+  StrCmp $NBotActiveCheck "active" NBot_dpp_active
   Call NBotProbeExistingInstall
   StrCmp $NBotProbeState "2" NBot_dpp_fail
   StrCmp $NBotProbeState "1" NBot_dpp_existing
   StrCmp $PassiveMode "1" NBot_dpp_passive
   Return
+NBot_dpp_active:
+  ; 未完成事务只允许在原 targetDir 恢复：锁定原目录并跳过选页，绝不把恢复套到其它目录
+  StrCpy $INSTDIR "$NBotActiveTargetCanon"
+  Abort
+NBot_dpp_active_corrupt:
+  MessageBox MB_ICONSTOP "$NBotActiveMsg"
+  Abort
 NBot_dpp_passive:
   Abort
 NBot_dpp_existing:
