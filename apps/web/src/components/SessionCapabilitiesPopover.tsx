@@ -269,9 +269,9 @@ const skipLabels: Record<SkipReason, string> = {
   unsupported_format: '规则格式未识别', unknown_scope: '适用范围无法确认',
 };
 const failureLabels: Record<ContextFailure, string> = {
-  WORKER_OFFLINE: '主力电脑离线，连接后可以重新扫描。',
+  WORKER_OFFLINE: '电脑离线，连接后可以重新扫描。',
   WORKER_INSTALL_MISMATCH: '当前连接的电脑与会话归属不符，请连接授权这条会话的电脑。',
-  CONTEXT_UNSUPPORTED: '当前主力电脑暂不支持规则扫描，请更新后重试。',
+  CONTEXT_UNSUPPORTED: '当前电脑暂不支持规则扫描，请更新后重试。',
   CONTEXT_DIR_UNAVAILABLE: '暂时无法打开当前工作目录，请检查目录后重试。',
   CONTEXT_DIR_FORBIDDEN: '你无权查看这条会话的规则，请检查目录授权。',
   CONTEXT_SCAN_TIMEOUT: '扫描超时，请重试。',

@@ -131,7 +131,7 @@ describe('隔离目录与真实 App 接线', () => {
     );
     await user.click(await screen.findByRole('button', { name: '测试项目 工作区菜单' }));
     await user.click(screen.getByText('取消授权工作区'));
-    expect(await screen.findByText(deleted ? '已撤销授权，等待主力电脑确认停止和清理' : '等待确认撤权结果')).toBeInTheDocument();
+    expect(await screen.findByText(deleted ? '已撤销授权，等待电脑确认停止和清理' : '等待确认撤权结果')).toBeInTheDocument();
     expect(server.fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/projects/${project.id}/revocation`))).toHaveLength(1);
     expect(screen.queryByText('取消授权失败')).toBeNull();
     if (deleted) expect(screen.queryByText('隔离会话')).toBeNull();

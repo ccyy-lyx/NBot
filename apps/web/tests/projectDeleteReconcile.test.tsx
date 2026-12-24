@@ -573,7 +573,7 @@ describe('R8-BIZ-5 项目删除界面与续查', () => {
     const user = userEvent.setup();
     renderApp();
     await removeWorkspaceFromMenu(user);
-    expect(await screen.findByText('已撤销授权，等待主力电脑确认停止和清理')).toBeInTheDocument();
+    expect(await screen.findByText('已撤销授权，等待电脑确认停止和清理')).toBeInTheDocument();
     const banner = await waitFor(() => {
       const region = deleteBanner();
       expect(region).not.toBeNull();
@@ -613,7 +613,7 @@ describe('R8-BIZ-5 项目删除界面与续查', () => {
     expect(within(firstBanner).getByRole('button', { name: '重新核对删除结果' })).toBeInTheDocument();
 
     await user.click(within(firstBanner).getByRole('button', { name: '重新核对删除结果' }));
-    expect(await screen.findByText('已确认取消授权，仍在等待主力电脑确认停止和清理')).toBeInTheDocument();
+    expect(await screen.findByText('已确认取消授权，仍在等待电脑确认停止和清理')).toBeInTheDocument();
     const secondBanner = await waitFor(() => {
       const region = deleteBanner();
       expect(region).not.toBeNull();
@@ -655,7 +655,7 @@ describe('R8-BIZ-5 项目删除界面与续查', () => {
     expect(screen.getByRole('button', { name: '核对项目 工作区菜单' })).toBeInTheDocument();
 
     await user.click(within(banner).getByRole('button', { name: '重新删除' }));
-    expect(await screen.findByText('已撤销授权，等待主力电脑确认停止和清理')).toBeInTheDocument();
+    expect(await screen.findByText('已撤销授权，等待电脑确认停止和清理')).toBeInTheDocument();
     const pendingBanner = await waitFor(() => {
       const region = deleteBanner();
       expect(region).not.toBeNull();
@@ -681,7 +681,7 @@ describe('R8-BIZ-5 项目删除界面与续查', () => {
     const user = userEvent.setup();
     renderApp();
     await removeWorkspaceFromMenu(user);
-    expect(await screen.findByText('已撤销授权，等待主力电脑确认停止和清理')).toBeInTheDocument();
+    expect(await screen.findByText('已撤销授权，等待电脑确认停止和清理')).toBeInTheDocument();
     const banner = await waitFor(() => {
       const region = deleteBanner();
       expect(region).not.toBeNull();
@@ -766,7 +766,7 @@ describe('R8-BIZ-5 项目删除界面与续查', () => {
     const user = userEvent.setup();
     const app = renderApp({ loginInstanceId: 'login-switch-service-a', withProbe: true });
     await removeWorkspaceFromMenu(user);
-    expect(await screen.findByText('已撤销授权，等待主力电脑确认停止和清理')).toBeInTheDocument();
+    expect(await screen.findByText('已撤销授权，等待电脑确认停止和清理')).toBeInTheDocument();
     const banner = await waitFor(() => {
       const region = deleteBanner();
       expect(region).not.toBeNull();

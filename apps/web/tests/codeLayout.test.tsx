@@ -119,7 +119,6 @@ function renderThread(overrides: Record<string, unknown> = {}) {
       draft=""
       concurrentCount={1}
       onSelectSession={vi.fn()}
-      onCreateSession={vi.fn()}
       onWorkflowSkillChange={vi.fn()}
       onDraftChange={vi.fn()}
       onSend={vi.fn()}

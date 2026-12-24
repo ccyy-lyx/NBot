@@ -3,7 +3,7 @@
  * 职责：
  * 1) 草稿不落库：工作区 / Agent / 模型 / 思考强度 / 权限 / 工作流都在前端选好；
  * 2) 首条消息发送时才创建会话，创建后工作区立即锁定；
- * 3) 主力电脑离线、无工作区、无可用助手时明确禁用并说明原因。
+ * 3) 目标电脑离线、无工作区、无可用助手时明确禁用并说明原因。
  */
 import {
   ArrowUp,
@@ -33,6 +33,11 @@ import {
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import {
+  workerAddWorkspaceOfflineHint,
+  workerOfflineDraftBanner,
+  type WorkerSurfaceMode,
+} from '../lib/codeWorkerCopy';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
@@ -64,6 +69,8 @@ export interface CodeDraftCreateParams {
 
 export interface CodeDraftSessionProps {
   status: CodeWorkspaceStatusDto | null;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
   /** 语音转写需要；未传时保留麦克风但会提示不可用（测试/裸组件） */
   api?: NBotApiClient;
   workflowSkills?: readonly WorkflowSkillMeta[];
@@ -127,6 +134,7 @@ const fieldStyle = {
 
 export function CodeDraftSession({
   status,
+  workerSurface = 'remote',
   api,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   initialProjectId,
@@ -471,24 +479,6 @@ export function CodeDraftSession({
             首条消息发出后工作区将锁定
           </div>
         </div>
-        <span
-          role="status"
-          aria-label="主力电脑状态"
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
-          style={{
-            backgroundColor: 'var(--card-bg)',
-            borderColor: 'var(--border)',
-            color: online ? 'var(--green)' : 'var(--red)',
-          }}
-        >
-          <span
-            className="w-1.5 h-1.5 rounded-full"
-            style={{
-              backgroundColor: online ? 'var(--green)' : 'var(--red)',
-            }}
-          />
-          {status ? (online ? '主力电脑在线' : '主力电脑离线') : '正在读取主机状态'}
-        </span>
       </header>
       )}
 
@@ -523,7 +513,7 @@ export function CodeDraftSession({
                 borderColor: 'var(--warn-border)',
               }}
             >
-              主力电脑离线，请先开机连接；当前可以查看工作区与历史，但暂时不能添加工作区或发送任务。
+              {workerOfflineDraftBanner(workerSurface)}
             </div>
           )}
 
@@ -550,7 +540,7 @@ export function CodeDraftSession({
                 type="button"
                 onClick={onAddWorkspace}
                 disabled={!online}
-                title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
+                title={!online ? workerAddWorkspaceOfflineHint(workerSurface) : undefined}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: 'var(--ink-btn)',
@@ -573,7 +563,9 @@ export function CodeDraftSession({
                     borderColor: 'var(--warn-border)',
                   }}
                 >
-                  主力电脑在线，但 7 大外部代码助手都未就绪。请先在主力电脑检查安装与登录状态。
+                  {workerSurface === 'local'
+                    ? '本机在线，但 7 大外部代码助手都未就绪。请先在本机检查安装与登录状态。'
+                    : '电脑在线，但 7 大外部代码助手都未就绪。请先在电脑端检查安装与登录状态。'}
                 </div>
               )}
 
@@ -652,7 +644,7 @@ export function CodeDraftSession({
                     onClick={onAddWorkspace}
                     aria-label="添加工作区"
                     disabled={!online}
-                    title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
+                    title={!online ? workerAddWorkspaceOfflineHint(workerSurface) : undefined}
                     className="inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{
                       borderColor: 'var(--border)',

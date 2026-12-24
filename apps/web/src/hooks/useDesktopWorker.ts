@@ -48,6 +48,8 @@ export type DesktopWorkerHubCheck = 'idle' | 'pending' | 'verified' | 'mismatch'
 /** 供浮层渲染的脱敏视图：不含窗口桥接令牌、access token、设备凭证或连接票。 */
 export interface DesktopWorkerView {
   supported: boolean;
+  /** 桌面端本地模式：壳支持且当前登录身份为已完成装载的主人（Web/手机/家人为 false）。 */
+  localMode: boolean;
   /** 属于当前登录身份且已被接受的壳状态；身份切换、退出或未核验完成时立即为 null。 */
   status: WorkerShellStatus | null;
   /** 仅当壳状态 online（带 installId/connectionId）且本安装专属中枢查询返回 online 时为 true。 */
@@ -875,6 +877,7 @@ export function useDesktopWorker(input: DesktopWorkerAuthInput): DesktopWorkerVi
       : null;
 
   const ownerPrepared = currentIdentityKey !== null;
+  const localMode = supported && input.role === 'owner' && !input.authHydrating;
   const canRestart =
     supported &&
     ownerPrepared &&
@@ -901,6 +904,7 @@ export function useDesktopWorker(input: DesktopWorkerAuthInput): DesktopWorkerVi
   return useMemo<DesktopWorkerView>(
     () => ({
       supported,
+      localMode,
       status: visibleStatus,
       localOnline,
       hubCheck: visibleHubCheck,
@@ -918,6 +922,7 @@ export function useDesktopWorker(input: DesktopWorkerAuthInput): DesktopWorkerVi
     }),
     [
       supported,
+      localMode,
       visibleStatus,
       localOnline,
       visibleHubCheck,

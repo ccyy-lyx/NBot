@@ -6,9 +6,12 @@ import { Code2, X } from 'lucide-react';
 import { useState } from 'react';
 import type { AuthorizedProjectDto } from '@nbot/shared';
 import { ApiClientError } from '../lib/api';
+import { workerOfflineGateTitle, type WorkerSurfaceMode } from '../lib/codeWorkerCopy';
 
 export interface ChatToCodeModalProps {
   online: boolean;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
   projects: AuthorizedProjectDto[];
   sourceTitle: string;
   initialContent: string;
@@ -18,6 +21,7 @@ export interface ChatToCodeModalProps {
 
 export function ChatToCodeModal({
   online,
+  workerSurface = 'remote',
   projects,
   sourceTitle,
   initialContent,
@@ -87,7 +91,9 @@ export function ChatToCodeModal({
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
           {!online ? (
             <p className="text-xs" style={{ color: 'var(--red)' }}>
-              主力电脑离线，连接后才能创建 Code 会话。
+              {workerSurface === 'local'
+                ? '本机离线，连接后才能新建 Code 会话。'
+                : `${workerOfflineGateTitle(workerSurface)}，连接后才能创建 Code 会话。`}
             </p>
           ) : projects.length === 0 ? (
             <p className="text-xs" style={{ color: 'var(--muted)' }}>

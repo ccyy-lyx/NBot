@@ -9,6 +9,7 @@ import type { BotDto } from '@nbot/shared';
 import { isPathForbiddenForUser, useAuth } from '../context/AuthContext';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import type { ThemeMode } from '../hooks/useTheme';
+import type { WorkerSurfaceMode } from '../lib/codeWorkerCopy';
 import { ForbiddenPage } from '../pages/ForbiddenPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { BotAvatar } from './BotAvatar';
@@ -37,10 +38,16 @@ export interface AppShellProps {
     title: string;
     locked: boolean;
     online: boolean;
+    /** V5-WIN-02：统一的在线文案（本机在线 / 电脑在线 / N 台电脑在线 等）。 */
+    onlineLabel?: string;
   };
   /** 新建草稿后自动收起手机抽屉 */
   codeDraftOpen?: boolean;
   workerOnline?: boolean;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
+  /** V5-WIN-02：左下角头像旁的可点击电脑状态浮层。 */
+  codeWorkerStatusSlot?: ReactNode;
   /** Code 待审批/待回答的全局未读数量；>0 时显示铃铛 */
   codeAttentionCount?: number;
   onOpenCodeAttention?: () => void;
@@ -76,6 +83,8 @@ export function AppShell({
   codeMobileHeader,
   codeDraftOpen = false,
   workerOnline = false,
+  workerSurface = 'remote',
+  codeWorkerStatusSlot,
   codeAttentionCount = 0,
   onOpenCodeAttention,
   archivedCount = 0,
@@ -176,7 +185,7 @@ export function AppShell({
             <BotAvatar color="slate" size={44} label="Code 工作台" />
             <h2 className="text-base font-bold">Code 远程工作台</h2>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-              主力电脑连接后即可在此选择已授权本地项目目录与 7 大外部代码助手开展远程开发。
+              电脑在线后即可在此选择已授权本地项目目录与 7 大外部代码助手开展远程开发。
             </p>
           </div>
         </div>
@@ -237,6 +246,8 @@ export function AppShell({
       onCloseMobileNav={() => setMobileDrawerOpen(false)}
       onLogout={() => logout(null)}
       workerOnline={workerOnline}
+      workerSurface={workerSurface}
+      codeWorkerStatusSlot={codeWorkerStatusSlot}
       archivedCount={archivedCount}
       codeArchivedCount={codeArchivedCount}
       onOpenCodeArchived={
@@ -326,7 +337,7 @@ export function AppShell({
               )}
               <span
                 role="status"
-                aria-label="手机端主力电脑状态"
+                aria-label="手机端电脑状态"
                 className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold"
                 style={{
                   color: codeMobileHeader?.online
@@ -342,7 +353,8 @@ export function AppShell({
                       : 'var(--red)',
                   }}
                 />
-                {codeMobileHeader?.online ? '在线' : '离线'}
+                {codeMobileHeader?.onlineLabel ??
+                  (codeMobileHeader?.online ? '电脑在线' : '电脑离线')}
               </span>
             </>
           ) : (

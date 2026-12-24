@@ -23,6 +23,7 @@ import {
   type CodeAgentQueueStateDto,
   type CodeSessionDto,
 } from '@nbot/shared';
+import { workerWorkspaceOfflineHint, type WorkerSurfaceMode } from '../lib/codeWorkerCopy';
 import { CodeSessionMenu } from './CodeSessionMenu';
 
 const COLLAPSED_STORAGE_KEY = 'nbot.code.collapsedWorkspaces';
@@ -89,8 +90,10 @@ export interface CodeWorkspaceListProps {
   /** 旧版 Code 侧栏归档入口；O2 起由 Sidebar footer 统一渲染，保留字段兼容旧调用方 */
   archivedCount?: number;
   onOpenArchived?: () => void;
-  /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
+  /** 目标电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
   workerOnline?: boolean;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
   /** B2-2：agy 等活动锁状态；用于会话行「运行中」徽标 */
   agentActivity?: CodeAgentActivityDto | null;
   /** B2-2 S3：按会话的 agy 排队态 */
@@ -111,11 +114,12 @@ export function CodeWorkspaceList({
   onDeleteSession,
   onCopySessionId,
   workerOnline = true,
+  workerSurface = 'remote',
   agentActivity = null,
   agentQueueBySession = {},
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
-  const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
+  const offlineHint = workerWorkspaceOfflineHint(workerSurface);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(readCollapsed);
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
   const [menuSessionId, setMenuSessionId] = useState<string | null>(null);

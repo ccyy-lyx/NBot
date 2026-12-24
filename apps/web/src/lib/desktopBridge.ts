@@ -6,7 +6,7 @@
  * 3. 提供一键「选择本地目录并注册到云端 authorized_projects」的组合方法，同步手机端立即可见。
  */
 import type { AuthorizedProjectDto } from '@nbot/shared';
-import type { NBotApiClient } from './api';
+import { legacyClaimableProjectId, type NBotApiClient } from './api';
 import type { WorkerShellStatus } from './desktopWorker';
 
 export type DesktopWorkerState = 'starting' | 'running' | 'stopped' | 'error';
@@ -195,6 +195,14 @@ export async function restartWorkerRuntime(): Promise<DesktopWorkerRuntimeStatus
   }
 }
 
+/** V5-WIN-02：添加目录命中旧命令行遗留同路径工作区时的确认上下文（供上层弹出接管确认）。 */
+export interface LegacyProjectClaimableInfo {
+  projectId: string;
+  name: string;
+  absPath: string;
+  installId: string;
+}
+
 export interface PickAndAuthorizeOptions {
   installId?: string | null;
   /**
@@ -202,6 +210,8 @@ export interface PickAndAuthorizeOptions {
    * 返回 blocked 时抛错并中止，绝不退回无选择器请求；缺省保持旧兼容行为。
    */
   verifyLocalTarget?: () => LocalDirectoryTargetState;
+  /** 命中 409 LEGACY_PROJECT_CLAIMABLE 时回调确认上下文并返回 null（不改动任何数据）。 */
+  onLegacyClaimable?: (info: LegacyProjectClaimableInfo) => void;
 }
 
 function normalizeTargetInstallId(value: string | null | undefined): string {
@@ -246,9 +256,24 @@ export async function pickAndAuthorizeProject(
   // 选择器返回后、真正提交前再次核验当前本机身份；状态切换导致未确认时中止提交。
   const submitInstallId = resolveAuthorizeInstallId(target, initialInstallId, desktopLocal);
   const name = extractFolderDisplayName(absPath);
-  return api.createAuthorizedProject({
-    name,
-    absPath,
-    ...(submitInstallId ? { installId: submitInstallId } : {}),
-  });
+  try {
+    return await api.createAuthorizedProject({
+      name,
+      absPath,
+      ...(submitInstallId ? { installId: submitInstallId } : {}),
+    });
+  } catch (error) {
+    // 旧命令行遗留同路径工作区：交上层确认是否由目标电脑接管，此处零改动、零授权。
+    const claimProjectId = legacyClaimableProjectId(error);
+    if (claimProjectId && submitInstallId && target?.onLegacyClaimable) {
+      target.onLegacyClaimable({
+        projectId: claimProjectId,
+        name,
+        absPath,
+        installId: submitInstallId,
+      });
+      return null;
+    }
+    throw error;
+  }
 }

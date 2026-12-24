@@ -308,15 +308,41 @@ export class ApiClientError extends Error {
   public readonly userMessage: string;
   /** 写请求响应头已到但正文未完整读回：结果可能已提交，必须按未知回执只读核对。 */
   public readonly outcomeUnknown: boolean;
+  /**
+   * 部分 409 响应会在顶层附带结构化字段（如 LEGACY_PROJECT_CLAIMABLE 的原项目 projectId）；
+   * 缺失时为 null，调用方必须同时核对状态码与 error.code 后才可使用。
+   */
+  public readonly projectId: string | null;
 
-  constructor(status: number, body: ApiErrorBody, options?: { outcomeUnknown?: boolean }) {
+  constructor(
+    status: number,
+    body: ApiErrorBody,
+    options?: { outcomeUnknown?: boolean; projectId?: string | null }
+  ) {
     super(body.message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = body.code;
     this.userMessage = body.userMessage;
     this.outcomeUnknown = options?.outcomeUnknown === true;
+    this.projectId =
+      typeof options?.projectId === 'string' && options.projectId.trim()
+        ? options.projectId.trim()
+        : null;
   }
+}
+
+/** 旧命令行遗留工作区可接管标记（POST /api/v1/code/projects 命中同路径离线旧 CLI 项目时返回 409）。 */
+export const LEGACY_PROJECT_CLAIMABLE_CODE = 'LEGACY_PROJECT_CLAIMABLE';
+
+/**
+ * V5-WIN-02：识别「旧命令行遗留同路径工作区可由目标电脑接管」的 409。
+ * 仅当状态码 409、error.code 精确匹配且顶层携带非空 projectId 时返回该 ID，其余情况一律 null。
+ */
+export function legacyClaimableProjectId(error: unknown): string | null {
+  if (!(error instanceof ApiClientError)) return null;
+  if (error.status !== 409 || error.code !== LEGACY_PROJECT_CLAIMABLE_CODE) return null;
+  return error.projectId;
 }
 
 /** S18：发送/决议冲突只返回固定中文反馈，页面随后按服务端资格重取。 */
@@ -1353,6 +1379,16 @@ export class NBotApiClient {
               message: `HTTP ${res.status}`,
               userMessage: '网络不太顺畅，请稍后再试',
             };
+      // V5-WIN-02：409 LEGACY_PROJECT_CLAIMABLE 等响应可能在顶层附带结构化 projectId；
+      // 只读取字符串形态并原样透出，畸形值忽略（绝不猜测或从 message 解析）。
+      const rawTopLevelProjectId =
+        payload && !payload.ok
+          ? (payload as { projectId?: unknown }).projectId
+          : undefined;
+      const topLevelProjectId =
+        typeof rawTopLevelProjectId === 'string' && rawTopLevelProjectId.trim()
+          ? rawTopLevelProjectId.trim()
+          : null;
 
       const replay = await this.refreshForRequest(res.status, errBody, skipRefresh, requestIdentity, base, serviceGeneration);
       if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
@@ -1378,7 +1414,11 @@ export class NBotApiClient {
         this.hooks.onForbidden?.(errBody.userMessage || '无访问权限');
       }
 
-      throw new ApiClientError(res.status, errBody);
+      throw new ApiClientError(
+        res.status,
+        errBody,
+        topLevelProjectId ? { projectId: topLevelProjectId } : undefined
+      );
     }
 
     if (expectedQueueIdentity) {
@@ -2237,7 +2277,7 @@ export class NBotApiClient {
   // ---------- M5 Code 远程工作台、内置工作流、永久审批与备用提醒接口（仅主人） ----------
 
   /**
-   * 查询主力电脑在线状态与授权目录。
+   * 查询 Code 工作台在线状态与授权目录。
    * 桌面端必须传入壳状态里的本机 installId（走 `?installId=` 专属查询），避免把其他电脑在线或历史心跳当成本机在线；
    * 不传参数时保持旧调用方路径与语义完全不变。
    */
@@ -2313,9 +2353,11 @@ export class NBotApiClient {
   /**
    * S11：授权本机目录入口。
    * 桌面主窗口自动附带已确认本机的完整 installId（调用方显式传入时优先），Web/手机端保持原请求不变。
+   * V5-WIN-02：命中旧命令行遗留同路径工作区时返回 409 LEGACY_PROJECT_CLAIMABLE（顶层 projectId），
+   * 由调用方经 legacyClaimableProjectId(error) 识别并提示确认后调用 claimCodeProject。
    */
   public createAuthorizedProject(
-    body: AuthorizedProjectCreateReq & { installId?: string }
+    body: AuthorizedProjectCreateReq & { installId?: string; claimLegacy?: boolean }
   ): Promise<AuthorizedProjectDto> {
     let installId: string | undefined;
     if (body.installId !== undefined) {
@@ -2336,11 +2378,37 @@ export class NBotApiClient {
       name: body.name,
       absPath: body.absPath,
       ...(installId ? { installId } : {}),
+      ...(body.claimLegacy === true ? { claimLegacy: true } : {}),
     };
     return this.request('/api/v1/code/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  }
+
+  /**
+   * V5-WIN-02：显式接管旧命令行遗留工作区（POST /api/v1/code/projects/:id/claim { installId }）。
+   * 成功后保留原项目 id 与全部历史会话，归属切换到目标电脑节点；幂等且并发由服务端事务串行。
+   */
+  public claimCodeProject(
+    projectId: string,
+    installId: string
+  ): Promise<AuthorizedProjectDto> {
+    const normalizedProjectId = normalizeRequiredWorkerTargetUuid(
+      projectId,
+      '工作区标识格式不正确'
+    );
+    const normalizedInstallId = normalizeRequiredWorkerTargetUuid(
+      installId,
+      '电脑安装标识格式不正确'
+    );
+    return this.request(
+      `/api/v1/code/projects/${encodeURIComponent(normalizedProjectId)}/claim`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ installId: normalizedInstallId }),
+      }
+    );
   }
 
   public async deleteAuthorizedProject(id: string): Promise<{ deletedId: string; workerCleanupPending?: boolean }> {
@@ -3143,7 +3211,7 @@ export class NBotApiClient {
     });
   }
 
-  /** S11：上传附件到主力电脑 NBot 数据目录（Hub 仅中转，不长期保存） */
+  /** S11：上传附件到目标电脑的 NBot 数据目录（Hub 仅中转，不长期保存） */
   public async uploadCodeAttachment(
     sessionId: string,
     file: File

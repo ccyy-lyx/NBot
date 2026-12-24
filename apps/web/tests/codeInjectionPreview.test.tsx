@@ -37,7 +37,7 @@ describe('S9 设置页注入内容只读预览', () => {
     previewMock.mockRejectedValue(new Error('offline'));
     render(<InjectionPreviewModal open onClose={vi.fn()} />);
     expect(
-      await screen.findByText(/无法读取注入内容，请确认主力电脑在线后重试/)
+      await screen.findByText(/无法读取注入内容，请确认电脑在线后重试/)
     ).toBeTruthy();
   });
 

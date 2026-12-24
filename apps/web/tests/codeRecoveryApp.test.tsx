@@ -178,7 +178,7 @@ const workspaceStatus: CodeWorkspaceStatusDto = {
   online: true,
   nodeId: 'node-1',
   nodeKey: 'primary',
-  hostname: '主力电脑',
+  hostname: '开发电脑',
   platform: 'win32',
   lastSeenAt: '2026-12-12T00:00:00.000Z',
   pendingApprovalsCount: 0,

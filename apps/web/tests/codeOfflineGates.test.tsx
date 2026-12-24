@@ -10,7 +10,7 @@ import { CodeWorkspaceList } from '../src/components/CodeWorkspaceList';
 import { CodeDraftSession } from '../src/components/CodeDraftSession';
 
 /**
- * S2：主力电脑离线时，新建会话 / 添加工作区入口必须置灰并给出原因；
+ * S2：电脑离线时，新建会话 / 添加工作区入口必须置灰并给出原因；
  * 历史会话浏览不受影响，恢复在线后自动可点。
  */
 const ownerUser: UserSummary = {
@@ -66,13 +66,13 @@ function renderSidebar(workerOnline: boolean) {
   );
 }
 
-describe('S2 主力电脑离线门禁', () => {
+describe('S2 电脑离线门禁', () => {
   it('侧栏「新建会话」离线置灰并提示原因，在线恢复可点', () => {
     const { rerender } = renderSidebar(false);
     const offlineButton = screen.getByRole('button', { name: '新建会话' });
     expect(offlineButton).toBeDisabled();
     expect(
-      screen.getByText('主力电脑离线，连接后才能新建会话')
+      screen.getByText('当前暂无在线电脑，请先在电脑端打开并登录 NBot')
     ).toBeInTheDocument();
 
     rerender(
@@ -120,7 +120,7 @@ describe('S2 主力电脑离线门禁', () => {
       expect(button).toBeDisabled();
     }
     expect(
-      screen.getByText('主力电脑离线，连接后才能添加工作区或新建会话')
+      screen.getByText('当前暂无在线电脑，请先在电脑端打开并登录 NBot')
     ).toBeInTheDocument();
 
     rerender(
@@ -152,7 +152,7 @@ describe('S2 主力电脑离线门禁', () => {
 
     expect(screen.getByRole('button', { name: '添加工作区' })).toBeDisabled();
     expect(
-      screen.getByText(/主力电脑离线.*添加工作区/)
+      screen.getByText(/当前暂无在线电脑.*添加工作区/)
     ).toBeInTheDocument();
 
     rerender(

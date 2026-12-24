@@ -179,7 +179,7 @@ export function ApprovalDiffCard({
           <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
             {workerOnline
               ? '绝不超时自动放行，等待你确认后再改动本地文件'
-              : '主力电脑离线，暂无法批准或执行'}
+              : '电脑离线，暂无法批准或执行'}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             <button

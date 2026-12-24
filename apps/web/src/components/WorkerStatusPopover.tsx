@@ -1,20 +1,23 @@
 /**
- * 主力电脑在线态与 7 大外部代码助手状态悬浮浮层（apps/web，仅主人挂载）
+ * 电脑在线态与 7 大外部代码助手状态悬浮浮层（apps/web，仅主人挂载）
  * 职责：
- * 1. 在 Tauri 桌面端原入口展示当前中枢地址、本机识别状态、连接状态（仅壳状态与当前中枢核验一致才显示「本机在线」）、
+ * 1. 在 Tauri 桌面端展示当前中枢地址、本机识别状态、连接状态（仅壳状态与当前中枢核验一致才显示「本机在线」）、
  *    通俗原因与上次确认时间；主人可显式重启/重新配对，家人与未登录状态不展示主人详情或控制按钮；
  * 2. needs_repair / revoked 只提供明确确认重配入口，先进入等待中枢确认态，再依中枢确认与专属状态查询上线；
- * 3. 手机、纯 Web 与非桌面入口继续沿用既有主力电脑/7 大助手展示与目录授权，不触发任何本机代理命令。
+ * 3. 手机、纯 Web 与非桌面入口沿用远端电脑在线态/7 大助手展示，可选已配对电脑作当前操作目标，不触发任何本机代理命令；
+ * 4. V5-WIN-02：统一挂在左侧栏左下角头像旁，弹窗按视口向上/向右展开并用 fixed 定位避免被侧栏或窄高度窗口裁切。
  */
 import { ChevronDown, FolderPlus, Laptop, Plus, RefreshCw } from 'lucide-react';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CODE_AGENT_IDS,
   type CodeAgentId,
@@ -29,6 +32,13 @@ import {
 } from '../hooks/useChatWorkerTarget';
 import type { DesktopWorkerHubCheck, DesktopWorkerView } from '../hooks/useDesktopWorker';
 import type { WorkerShellStatus } from '../lib/desktopWorker';
+import { normalizeCodeInstallId } from '../lib/codeStatusSource';
+import {
+  REMOTE_NO_ONLINE_COMPUTER_HINT,
+  UNCONNECTED_HOSTNAME_PLACEHOLDER,
+  workerOfflinePillLabel,
+  workerOnlinePillLabel,
+} from '../lib/codeWorkerCopy';
 import {
   getWorkerRuntimeStatus,
   isTauriDesktop,
@@ -51,6 +61,14 @@ export interface WorkerStatusPopoverProps {
   }) => Promise<void>;
   /** S14 仅在 Tauri 2 桌面壳环境触发系统原生文件夹选择器授权本地项目目录 */
   onAuthorizeLocalDir?: (target?: { installId?: string }) => Promise<void>;
+  /** V5-WIN-02 远程（浏览器/手机）模式：已配对电脑列表与当前操作目标。 */
+  remoteDevices?: WorkerDeviceStatus[] | null;
+  remoteDevicesLoading?: boolean;
+  remoteDevicesError?: string | null;
+  selectedRemoteInstallId?: string | null;
+  remoteOnlineCount?: number;
+  onSelectRemoteDevice?: (installId: string | null) => void;
+  onRefreshRemoteDevices?: () => void;
 }
 
 type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral';
@@ -262,6 +280,13 @@ export function WorkerStatusPopover({
   status,
   onCreateSession,
   onAuthorizeLocalDir,
+  remoteDevices = null,
+  remoteDevicesLoading = false,
+  remoteDevicesError = null,
+  selectedRemoteInstallId = null,
+  remoteOnlineCount,
+  onSelectRemoteDevice,
+  onRefreshRemoteDevices,
 }: WorkerStatusPopoverProps) {
   const [open, setOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
@@ -286,7 +311,8 @@ export function WorkerStatusPopover({
   const authHydrating = Boolean(auth?.authHydrating);
   const isOwnerAuth = Boolean(auth?.user && auth.user.role === 'owner');
   const isDeniedAuth = Boolean(auth && !auth.authHydrating && !isOwnerAuth);
-  const localMode = Boolean(desktopEnv && worker?.supported && isOwnerAuth && auth);
+  // V5-WIN-02：桌面本地模式由 desktopWorker.localMode（壳支持 + 已装载主人身份）统一判定。
+  const localMode = Boolean(worker?.localMode);
   const apiClient = auth?.api ?? null;
   const ownerDeviceIdentityKey =
     localMode && auth?.user && auth.loginInstanceId
@@ -468,7 +494,10 @@ export function WorkerStatusPopover({
     ? Boolean(worker?.localOnline && effectiveStatus?.online)
     : Boolean(status?.online);
   const projects = effectiveStatus?.projects ?? [];
-  const effectiveProjectId = selectedProjectId || projects[0]?.id || '';
+  // 选中项目若因切换电脑/撤销授权已不存在，回到当前列表首个有效项目，避免提交陈旧 projectId。
+  const effectiveProjectId = projects.some((p) => p.id === selectedProjectId)
+    ? selectedProjectId
+    : projects[0]?.id || '';
 
   const readyAgentIds = CODE_AGENT_IDS.filter(
     (id) => effectiveStatus?.agents?.[id]?.ready
@@ -612,7 +641,7 @@ export function WorkerStatusPopover({
           }}
         >
           <span>
-            尚未授权任何本地项目目录。请先在主力电脑桌面端选择并授权首个本地项目目录，授权后手机端即可随时远程派活。
+            尚未授权任何本地项目目录。请先在目标电脑的桌面端选择并授权首个本地项目目录，授权后手机端即可随时远程派活。
           </span>
           {allowAuthorize && onAuthorizeLocalDir && (
             <button
@@ -756,9 +785,44 @@ export function WorkerStatusPopover({
   const localHostname =
     localMode &&
     worker?.hubStatus?.hostname &&
-    worker.hubStatus.hostname !== '未连接主力电脑'
+    worker.hubStatus.hostname !== UNCONNECTED_HOSTNAME_PLACEHOLDER
       ? worker.hubStatus.hostname
       : null;
+  // V5-WIN-02 远程模式：当前选中的已配对电脑与在线数（浮层内可切换操作目标电脑）。
+  const remoteDeviceList = remoteDevices ?? [];
+  const activeRemoteDevices = remoteDeviceList.filter(
+    (device) => device.phase === 'active'
+  );
+  const normalizedSelectedRemoteId = selectedRemoteInstallId
+    ? normalizeCodeInstallId(selectedRemoteInstallId)
+    : null;
+  const selectedRemoteDevice = normalizedSelectedRemoteId
+    ? activeRemoteDevices.find(
+        (device) =>
+          normalizeCodeInstallId(device.installId) === normalizedSelectedRemoteId
+      ) ?? null
+    : null;
+  const remoteStatusHostname =
+    status?.hostname && status.hostname !== UNCONNECTED_HOSTNAME_PLACEHOLDER
+      ? status.hostname
+      : null;
+  const remoteDisplayHostname =
+    selectedRemoteDevice?.hostname || remoteStatusHostname || null;
+  const remoteOnlineDevices = activeRemoteDevices.filter(
+    (device) => device.online && device.canDispatch !== false
+  ).length;
+  const effectiveRemoteOnlineCount =
+    typeof remoteOnlineCount === 'number'
+      ? remoteOnlineCount
+      : remoteOnlineDevices;
+  const showRemoteSwitcher = Boolean(
+    auth &&
+      !localMode &&
+      (onSelectRemoteDevice ||
+        remoteDevicesLoading ||
+        remoteDevicesError ||
+        remoteDevices !== null)
+  );
   const localConfirmedAt = formatConfirmedAt(shellStatus?.lastConfirmedAt);
   const hubText = formatHubAddress(auth?.apiBase ?? '');
   const confirmBusy = localMode && worker?.busyAction === 'confirm';
@@ -964,12 +1028,12 @@ export function WorkerStatusPopover({
       </>
     );
   } else {
-    // 非桌面（手机/纯 Web）或脱离 AuthProvider 的既有入口：保持原有远端主力电脑展示。
+    // 非桌面（手机/纯 Web）或脱离 AuthProvider 的既有入口：展示远端在线态、可切换已配对电脑与 7 大助手。
     panelContent = (
       <>
         <div className="flex items-center justify-between">
-          <span className="font-bold text-sm">
-            {status?.hostname || '主力开发电脑'}
+          <span className="font-bold text-sm truncate">
+            {remoteDisplayHostname || UNCONNECTED_HOSTNAME_PLACEHOLDER}
           </span>
           <span
             className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
@@ -987,6 +1051,117 @@ export function WorkerStatusPopover({
         {status?.lastSeenAt && (
           <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
             上次心跳：{new Date(status.lastSeenAt).toLocaleString('zh-CN')}
+          </div>
+        )}
+
+        {!online && (
+          <p
+            role="status"
+            className="text-[11px] leading-relaxed"
+            style={{ color: 'var(--muted)' }}
+          >
+            {REMOTE_NO_ONLINE_COMPUTER_HINT}
+          </p>
+        )}
+
+        {showRemoteSwitcher && (
+          <div
+            className="pt-2 border-t flex flex-col gap-1.5"
+            style={{ borderColor: 'var(--border-soft)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">
+                已配对电脑
+                {effectiveRemoteOnlineCount > 0
+                  ? `（${effectiveRemoteOnlineCount} 台在线）`
+                  : ''}
+              </span>
+              {onRefreshRemoteDevices && (
+                <button
+                  type="button"
+                  disabled={remoteDevicesLoading}
+                  onClick={onRefreshRemoteDevices}
+                  aria-label="刷新已配对电脑"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--subtle-bg)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <RefreshCw size={10} />
+                  <span>{remoteDevicesLoading ? '刷新中…' : '刷新'}</span>
+                </button>
+              )}
+            </div>
+            {remoteDevicesError && (
+              <p role="alert" className="text-[11px]" style={{ color: 'var(--red)' }}>
+                {remoteDevicesError}
+              </p>
+            )}
+            {remoteDevicesLoading && activeRemoteDevices.length === 0 ? (
+              <span role="status" className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                正在读取已配对电脑…
+              </span>
+            ) : activeRemoteDevices.length === 0 ? (
+              <span className="text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                尚未配对任何电脑，请先在电脑端打开并登录 NBot 完成自动配对。
+              </span>
+            ) : (
+              <div className="flex flex-col gap-1">
+                {activeRemoteDevices.map((device) => {
+                  const normalizedId = normalizeCodeInstallId(device.installId);
+                  const selected =
+                    Boolean(normalizedSelectedRemoteId) &&
+                    normalizedId === normalizedSelectedRemoteId;
+                  const hostname = device.hostname || '未命名电脑';
+                  const deviceOnline =
+                    device.online && device.canDispatch !== false;
+                  return (
+                    <div
+                      key={device.installId}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border"
+                      style={{
+                        backgroundColor: selected
+                          ? 'var(--active-row)'
+                          : 'var(--subtle-bg)',
+                        borderColor: selected
+                          ? 'var(--ink-btn)'
+                          : 'var(--border-soft)',
+                      }}
+                    >
+                      <div className="min-w-0 flex flex-col">
+                        <span className="font-semibold truncate">{hostname}</span>
+                        <span
+                          className="text-[10px]"
+                          style={{
+                            color: deviceOnline
+                              ? 'var(--green)'
+                              : 'var(--muted)',
+                          }}
+                        >
+                          {deviceOnline ? '在线，可派活' : '离线或暂不可派活'}
+                        </span>
+                      </div>
+                      {onSelectRemoteDevice && (
+                        <button
+                          type="button"
+                          disabled={selected}
+                          aria-label={`选择电脑 ${hostname}`}
+                          onClick={() => onSelectRemoteDevice(device.installId)}
+                          className="shrink-0 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                          style={{
+                            backgroundColor: 'var(--card-bg)',
+                            borderColor: 'var(--border)',
+                          }}
+                        >
+                          {selected ? '当前操作' : '切换'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1062,11 +1237,11 @@ export function WorkerStatusPopover({
             ? '本机连接异常'
             : localPillLabel(shellStatus, localOnline, hubCheck)
           : online
-            ? '主力电脑在线'
-            : '主力电脑离线'
+            ? workerOnlinePillLabel('remote', effectiveRemoteOnlineCount)
+            : workerOfflinePillLabel('remote')
     : online
-      ? '主力电脑在线'
-      : '主力电脑离线';
+      ? workerOnlinePillLabel('remote', effectiveRemoteOnlineCount)
+      : workerOfflinePillLabel('remote');
   const pillDotColor =
     pillTone === 'ok'
       ? 'var(--green)'
@@ -1076,43 +1251,141 @@ export function WorkerStatusPopover({
           ? 'var(--muted)'
           : 'var(--red)';
 
+  // V5-WIN-02：浮层挂到 body 并用 fixed 相对触发按钮向上/向右展开，侧栏与窄高度窗口都不裁切。
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [panelStyle, setPanelStyle] = useState<CSSProperties>({
+    position: 'fixed',
+    visibility: 'hidden',
+    width: 340,
+    maxWidth: 'calc(100vw - 16px)',
+    maxHeight: 'calc(100vh - 16px)',
+  });
+
+  const updatePanelPosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger || typeof window === 'undefined') return;
+    const rect = trigger.getBoundingClientRect();
+    const margin = 8;
+    const gap = 8;
+    const viewportWidth = window.innerWidth || 1024;
+    const viewportHeight = window.innerHeight || 768;
+    const width = Math.min(340, Math.max(220, viewportWidth - margin * 2));
+    const left = Math.min(
+      Math.max(margin, rect.left),
+      Math.max(margin, viewportWidth - width - margin)
+    );
+    const spaceAbove = rect.top - gap - margin;
+    const spaceBelow = viewportHeight - rect.bottom - gap - margin;
+    // 优先向上展开（左下角头像旁）；上方空间确实不足时才改为向下，保证面板不越界。
+    if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+      setPanelStyle({
+        position: 'fixed',
+        left,
+        bottom: Math.max(margin, viewportHeight - rect.top + gap),
+        width,
+        maxWidth: `calc(100vw - ${margin * 2}px)`,
+        maxHeight: Math.max(160, Math.min(560, spaceAbove)),
+        visibility: 'visible',
+      });
+    } else {
+      setPanelStyle({
+        position: 'fixed',
+        left,
+        top: rect.bottom + gap,
+        width,
+        maxWidth: `calc(100vw - ${margin * 2}px)`,
+        maxHeight: Math.max(160, Math.min(560, spaceBelow)),
+        visibility: 'visible',
+      });
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePanelPosition();
+    window.addEventListener('resize', updatePanelPosition);
+    window.addEventListener('scroll', updatePanelPosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePanelPosition);
+      window.removeEventListener('scroll', updatePanelPosition, true);
+    };
+  }, [open, updatePanelPosition]);
+
+  // Escape 关闭并把焦点还给触发按钮；点击浮层与按钮之外关闭。
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (rootRef.current?.contains(target) || panelRef.current?.contains(target)) {
+        return;
+      }
+      setOpen(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [open]);
+
   return (
-    <div className="relative">
+    <div className="relative min-w-0 max-w-full" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label="主力电脑与 7 大外部助手状态"
-        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold cursor-pointer"
+        aria-label="电脑与 7 大外部助手状态"
+        title={pillLabel}
+        className="inline-flex items-center gap-1.5 max-w-full px-2 py-1 rounded-full border text-[11px] font-semibold cursor-pointer"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-pill)',
         }}
       >
-        <Laptop size={13} />
+        <Laptop size={12} className="shrink-0" />
         <span
-          className="w-2 h-2 rounded-full"
+          className="w-2 h-2 rounded-full shrink-0"
           style={{
             backgroundColor: pillDotColor,
           }}
         />
-        <span>{pillLabel}</span>
-        <ChevronDown size={13} />
+        <span className="truncate">{pillLabel}</span>
+        <ChevronDown size={12} className="shrink-0" />
       </button>
 
-      {open && (
-        <div
-          className="absolute right-0 top-full mt-2 w-80 max-w-[92vw] rounded-3xl border p-4 z-40 flex flex-col gap-3 text-xs"
-          style={{
-            backgroundColor: 'var(--card-bg)',
-            borderColor: 'var(--border)',
-            boxShadow: 'var(--shadow-pill)',
-          }}
-        >
-          {panelContent}
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={panelRef}
+            role="dialog"
+            aria-label="电脑与 7 大外部助手状态详情"
+            className="rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+            style={{
+              ...panelStyle,
+              backgroundColor: 'var(--card-bg)',
+              borderColor: 'var(--border)',
+              boxShadow: 'var(--shadow-pill)',
+              overflowY: 'auto',
+              overscrollBehavior: 'contain',
+            }}
+          >
+            {panelContent}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

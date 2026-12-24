@@ -57,7 +57,7 @@ export interface AgentModelControlProps {
   status: CodeWorkspaceStatusDto | null;
   session: CodeSessionDto;
   rules: CodePermissionRuleDto[];
-  /** 主力电脑离线时禁止调整，但仍展示当前设置 */
+  /** 目标电脑离线时禁止调整，但仍展示当前设置 */
   disabled?: boolean;
   onApply: (params: CodeAgentSettingsParams) => Promise<void>;
   /** 点模型/档位立即生效；不传时保留“改完再点应用”的旧行为 */
@@ -823,7 +823,7 @@ export function AgentModelControl({
           >
             <div className="text-[10px] min-w-0" style={{ color: 'var(--muted)' }}>
               {disabled
-                ? '主力电脑离线，恢复连接后才能调整会话设置。'
+                ? '电脑离线，恢复连接后才能调整会话设置。'
                 : agentChanged
                   ? '切换 Agent 会生成交接摘要，旧 Agent 的消息仍保留。'
                   : '写文件、删文件、执行命令等敏感操作按所选权限执行。'}

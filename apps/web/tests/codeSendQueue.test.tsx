@@ -993,7 +993,7 @@ describe('S3 运行中发送队列', () => {
   it('队首发送失败保留原位并暂停；重试只重发队首，不跳过', async () => {
     const sendCodeMessage = vi
       .fn()
-      .mockRejectedValueOnce(new Error('主力电脑离线'))
+      .mockRejectedValueOnce(new Error('电脑离线'))
       .mockResolvedValueOnce(okResult);
     const { result, onError } = setup(sendCodeMessage);
 
@@ -1010,9 +1010,9 @@ describe('S3 运行中发送队列', () => {
 
     const failed = result.current.bySession['s1'];
     expect(failed[0].status).toBe('failed');
-    expect(failed[0].error).toBe('主力电脑离线');
+    expect(failed[0].error).toBe('电脑离线');
     expect(failed.map((item) => item.content)).toEqual(['第一条', '第二条']);
-    expect(onError).toHaveBeenCalledWith('s1', '主力电脑离线');
+    expect(onError).toHaveBeenCalledWith('s1', '电脑离线');
 
     // 未重试前再次 flush 不得跳过失败队首
     await act(async () => {

@@ -389,7 +389,7 @@ describe('S5 Code 模式切换、工作区侧栏与新会话草稿页', () => {
     }
   });
 
-  it('主力电脑离线时草稿页明确禁用发送并提示原因', async () => {
+  it('电脑离线时草稿页明确禁用发送并提示原因', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async (input) => {
@@ -421,15 +421,15 @@ describe('S5 Code 模式切换、工作区侧栏与新会话草稿页', () => {
       renderApp('/code');
 
       expect(
-        await screen.findByText(/主力电脑离线，请先开机连接/)
-      ).toBeInTheDocument();
+        (await screen.findAllByText(/当前暂无在线电脑，请先在电脑端打开并登录 NBot/)).length
+      ).toBeGreaterThan(0);
       expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
       expect(
         screen.getByRole('button', { name: '发送第一条任务' })
       ).toBeDisabled();
       expect(
-        screen.getByRole('status', { name: 'Code 主力电脑状态' })
-      ).toHaveTextContent('主力电脑离线');
+        screen.getByRole('button', { name: '电脑与 7 大外部助手状态' })
+      ).toHaveTextContent('电脑离线');
     } finally {
       fetchMock.mockRestore();
     }

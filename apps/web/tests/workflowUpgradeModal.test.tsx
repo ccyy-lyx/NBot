@@ -268,7 +268,7 @@ describe('S3 工作区菜单升级入口', () => {
     expect(onUpgradeWorkflow).toHaveBeenCalledWith('proj-demo');
   });
 
-  it('主力电脑离线时升级入口禁用', async () => {
+  it('电脑离线时升级入口禁用', async () => {
     const user = userEvent.setup();
     render(
       <CodeWorkspaceList

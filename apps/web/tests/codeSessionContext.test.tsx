@@ -90,7 +90,7 @@ it('显示三种规则关系、范围及独立的扫描、读取和文件修改�
 });
 
 // M3-A 首次缓存为空，刷新从扫描中进入成功；随后的离线失败保留原时间并允许重试。
-it('区分首次无记录、扫描中、成功更新和本机离线的旧结果', async () => {
+it('区分首次无记录、扫描中、成功更新和电脑离线的旧结果', async () => {
   let finishScan!: (value: CodeSessionContext) => void;
   const scan = vi.fn<() => Promise<CodeSessionContext>>()
     .mockImplementationOnce(() => new Promise((resolve) => { finishScan = resolve; }))
@@ -105,12 +105,12 @@ it('区分首次无记录、扫描中、成功更新和本机离线的旧结果'
   await act(async () => finishScan({ ...context, source: 'fresh' }));
   expect(dialog.getByText('上次扫描成功').parentElement?.querySelector('time')).toHaveAttribute('datetime', scannedAt);
   await userEvent.click(dialog.getByRole('button', { name: '刷新扫描' }));
-  expect(dialog.getByText(/主力电脑离线/)).toBeVisible();
+  expect(dialog.getByText(/电脑离线/)).toBeVisible();
   expect(dialog.getByText('上次结果')).toBeVisible();
   expect(dialog.getByText('上次扫描成功').parentElement?.querySelector('time')).toHaveAttribute('datetime', scannedAt);
   await userEvent.click(dialog.getByRole('button', { name: '刷新扫描' }));
   expect(dialog.getByText('上次扫描成功').parentElement?.querySelector('time')).toHaveAttribute('datetime', rescannedAt);
-  expect(dialog.queryByText(/主力电脑离线/)).toBeNull();
+  expect(dialog.queryByText(/电脑离线/)).toBeNull();
 });
 
 // M3-C 同一个文件的原生读取行是证据，NBot 真正可控的路径提示才提供选择。

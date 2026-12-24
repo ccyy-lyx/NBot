@@ -61,10 +61,10 @@ describe('B2-4 CodeRecoveryBanner', () => {
   it('待恢复时保留并显示服务端说明的阻断原因', () => {
     render(
       <CodeRecoveryBanner
-        recovery={recovery({ status: 'pending', error: '主力电脑离线，无法恢复' })}
+        recovery={recovery({ status: 'pending', error: '电脑离线，无法恢复' })}
       />
     );
-    expect(screen.getByText(/主力电脑离线，无法恢复/)).toBeInTheDocument();
+    expect(screen.getByText(/电脑离线，无法恢复/)).toBeInTheDocument();
   });
 
   it('恢复中只展示进度，不提供操作', () => {

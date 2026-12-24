@@ -50,7 +50,7 @@ export function InjectionPreviewModal({
         setError(
           err instanceof ApiClientError
             ? err.userMessage
-            : '无法读取注入内容，请确认主力电脑在线后重试'
+            : '无法读取注入内容，请确认电脑在线后重试'
         );
       })
       .finally(() => {
@@ -134,7 +134,7 @@ export function InjectionPreviewModal({
         <div className="flex-1 min-h-0 overflow-auto px-4 py-3 flex flex-col gap-2">
           {loading ? (
             <div className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
-              正在从主力电脑读取注入内容…
+              正在从电脑读取注入内容…
             </div>
           ) : error ? (
             <div
@@ -182,7 +182,7 @@ export function InjectionPreviewModal({
             </>
           ) : (
             <div className="text-[11.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-              当前没有可预览的注入内容。请先在主力电脑点击「刷新内置工作流」，失败时会保留上次版本。
+              当前没有可预览的注入内容。请先在电脑端点击「刷新内置工作流」，失败时会保留上次版本。
             </div>
           )}
         </div>

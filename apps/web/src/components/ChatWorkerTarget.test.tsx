@@ -1062,14 +1062,14 @@ describe('S11 App 普通聊天目标选择、发送、切换、取消与失效�
       );
 
     await screen.findByRole('button', { name: '选择读取本机文件的电脑' });
-    // 未打开选择器前不发设备列表请求，更不能有任何本机代理/专属状态查询。
-    expect(deviceFetches).toHaveLength(0);
+    // V5-WIN-02：纯 Web 远程工作台挂载后会解析已配对电脑并以选中设备读取状态；仍不得有任何本机代理调用。
+    expect(deviceFetches().length).toBeGreaterThan(0);
     expect(
       hub.calls.some(
         (call) =>
           call.path === '/api/v1/code/status' && call.search.includes('installId=')
       )
-    ).toBe(false);
+    ).toBe(true);
     expect(
       (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
     ).toBeUndefined();
@@ -1209,12 +1209,6 @@ describe('S11 App 普通聊天目标选择、发送、切换、取消与失效�
     expect(
       (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
     ).toBeUndefined();
-    expect(
-      hub.calls.some(
-        (call) =>
-          call.path === '/api/v1/code/status' && call.search.includes('installId=')
-      )
-    ).toBe(false);
     expect(
       hub.calls.some((call) => call.path.endsWith('/revoke'))
     ).toBe(false);

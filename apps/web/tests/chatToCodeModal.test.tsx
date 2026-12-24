@@ -47,7 +47,7 @@ describe('B4-4 Chat 转交 Code', () => {
         onSubmit={async () => undefined}
       />
     );
-    expect(screen.getByText(/主力电脑离线/)).toBeInTheDocument();
+    expect(screen.getByText(/当前暂无在线电脑，连接后才能创建 Code 会话/)).toBeInTheDocument();
     expect(screen.getByText('创建 Code 会话')).toBeDisabled();
 
     rerender(

@@ -142,7 +142,7 @@ export function WorkflowUpgradeModal({
       if (seq !== requestSeq.current) return;
       setPhase('preview');
       setErrorMsg(
-        errorMessage(err, '无法读取升级预览，请确认主力电脑在线后重试')
+        errorMessage(err, '无法读取升级预览，请确认电脑在线后重试')
       );
     }
   }, [open, projectId]);

@@ -62,7 +62,6 @@ function renderThread(overrides: Record<string, unknown> = {}) {
     draft: '把登录跳转也一起修了',
     concurrentCount: 1,
     onSelectSession: vi.fn(),
-    onCreateSession: vi.fn(),
     onWorkflowSkillChange: vi.fn(),
     onDraftChange: vi.fn(),
     onSend: vi.fn(),
@@ -134,13 +133,13 @@ describe('S3 运行中发送三选一', () => {
           workflowSkill: 'auto',
           createdAt: '2026-12-09T10:01:00.000Z',
           status: 'failed',
-          error: '主力电脑离线',
+          error: '电脑离线',
         },
       ],
     });
 
     expect(screen.getByText(/排队 2 条/)).toBeInTheDocument();
-    expect(screen.getByText(/主力电脑离线/)).toBeInTheDocument();
+    expect(screen.getByText(/电脑离线/)).toBeInTheDocument();
 
     await userEvent.click(
       screen.getByRole('button', { name: '删除排队任务 第一条排队任务' })

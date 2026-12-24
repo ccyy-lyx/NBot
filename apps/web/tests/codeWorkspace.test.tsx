@@ -363,9 +363,9 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       expect(screen.getByText('永久等待人工审批')).toBeInTheDocument();
       expect(screen.getAllByText(demoSession1.title).length).toBeGreaterThan(0);
 
-      // 2. 展开主力电脑状态浮层，核对全部 7 大外部代码助手及不可用原因展示齐备
+      // 2. 展开电脑状态浮层，核对全部 7 大外部代码助手及不可用原因展示齐备
       await user.click(
-        screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
+        screen.getByRole('button', { name: '电脑与 7 大外部助手状态' })
       );
       for (const agentName of ['Codex', 'Claude Code', 'Cursor', 'WorkBuddy', 'agy', 'dsh']) {
         expect(screen.getAllByText(agentName).length).toBeGreaterThan(0);
@@ -374,7 +374,7 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       expect(screen.getByText('未安装')).toBeInTheDocument();
       // 关浮层
       await user.click(
-        screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
+        screen.getByRole('button', { name: '电脑与 7 大外部助手状态' })
       );
 
       // 3. 展开内置工作流下拉列表：包含全部 10 项及其通俗简短描述，中途切 wf-review 发送
@@ -411,13 +411,13 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       expect(within(approvedHistory).getByText('已批准')).toBeInTheDocument();
       expect(within(approvedHistory).queryByRole('button')).toBeNull();
 
-      // 5. 推送主力电脑离线事件：发送与语音按钮立刻禁用，离线提示清晰，历史消息依然完整可读
+      // 5. 推送电脑离线事件：发送与语音按钮立刻禁用，离线提示清晰，历史消息依然完整可读
       act(() => {
         emitWorkerOffline?.();
       });
       expect(
-        await screen.findByText(/主力电脑离线，请先开机连接/)
-      ).toBeInTheDocument();
+        (await screen.findAllByText(/当前暂无在线电脑，请先在电脑端打开并登录 NBot/)).length
+      ).toBeGreaterThan(0);
       expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
       expect(
         screen.getByText('历史改动摘要：已分析 README.md 结构。')

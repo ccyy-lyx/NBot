@@ -25,6 +25,12 @@ import {
   type ReactNode,
 } from 'react';
 import type { BotDto, UserSummary } from '@nbot/shared';
+import {
+  workerNewSessionOfflineHint,
+  workerOfflinePillLabel,
+  workerOnlinePillLabel,
+  type WorkerSurfaceMode,
+} from '../lib/codeWorkerCopy';
 import logoUrl from '../assets/nbot-logo.png';
 import type { ThemeMode } from '../hooks/useTheme';
 import { BotAvatar } from './BotAvatar';
@@ -75,6 +81,10 @@ export interface SidebarProps {
   onCloseMobileNav?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
+  /** V5-WIN-02：Code 模式左下角头像旁的可点击电脑状态浮层（由 App 注入 WorkerStatusPopover）。 */
+  codeWorkerStatusSlot?: ReactNode;
   /** 会话右键菜单动作；未传的动作会自动隐藏对应菜单项 */
   onCopyConversationId?: (id: string) => void;
   onRequestRename?: (id: string) => void;
@@ -142,6 +152,8 @@ export function Sidebar({
   onCloseMobileNav,
   onLogout,
   workerOnline = false,
+  workerSurface = 'remote',
+  codeWorkerStatusSlot,
   onCopyConversationId,
   onRequestRename,
   onPinConversation,
@@ -530,7 +542,7 @@ export function Sidebar({
                 title={
                   workerOnline
                     ? undefined
-                    : '主力电脑离线，连接后才能新建会话'
+                    : workerNewSessionOfflineHint(workerSurface)
                 }
                 className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
@@ -547,7 +559,7 @@ export function Sidebar({
                   className="px-1 pt-1 text-[10.5px] leading-relaxed"
                   style={{ color: 'var(--muted)' }}
                 >
-                  主力电脑离线，连接后才能新建会话
+                  {workerNewSessionOfflineHint(workerSurface)}
                 </p>
               )}
             </>
@@ -888,28 +900,36 @@ export function Sidebar({
         </div>
 
         {isCodeMode ? (
-          <div
-            role="status"
-            aria-label="Code 主力电脑状态"
-            className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold"
-            style={{
-              backgroundColor: 'var(--card-bg)',
-              borderColor: 'var(--border)',
-              color: workerOnline ? 'var(--green)' : 'var(--muted)',
-            }}
-          >
-            <span
-              className="w-1.5 h-1.5 rounded-full shrink-0"
+          codeWorkerStatusSlot ? (
+            <div className="flex-1 min-w-0 flex items-center">
+              {codeWorkerStatusSlot}
+            </div>
+          ) : (
+            <div
+              role="status"
+              aria-label="Code 电脑状态"
+              className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold"
               style={{
-                backgroundColor: workerOnline
-                  ? 'var(--green)'
-                  : 'var(--red)',
+                backgroundColor: 'var(--card-bg)',
+                borderColor: 'var(--border)',
+                color: workerOnline ? 'var(--green)' : 'var(--muted)',
               }}
-            />
-            <span className="truncate">
-              {workerOnline ? '主力电脑在线' : '主力电脑离线'}
-            </span>
-          </div>
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{
+                  backgroundColor: workerOnline
+                    ? 'var(--green)'
+                    : 'var(--red)',
+                }}
+              />
+              <span className="truncate">
+                {workerOnline
+                  ? workerOnlinePillLabel(workerSurface)
+                  : workerOfflinePillLabel(workerSurface)}
+              </span>
+            </div>
+          )
         ) : (
           <div
             role="tablist"

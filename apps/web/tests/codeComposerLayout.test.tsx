@@ -60,7 +60,7 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
         layout="code"
         draft=""
         disabled
-        disabledHint="主力电脑离线，请先开机连接"
+        disabledHint="电脑离线，请先开机连接"
         onDraftChange={() => undefined}
         onSend={vi.fn()}
       />
@@ -70,6 +70,6 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
     expect(
       (screen.getByLabelText('发送消息') as HTMLButtonElement).disabled
     ).toBe(true);
-    expect(screen.getAllByText('主力电脑离线，请先开机连接').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('电脑离线，请先开机连接').length).toBeGreaterThan(0);
   });
 });

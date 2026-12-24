@@ -347,7 +347,7 @@ function renderOwnerPopover(options: {
 
 async function openPopover() {
   const user = userEvent.setup();
-  await user.click(screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' }));
+  await user.click(screen.getByRole('button', { name: '电脑与 7 大外部助手状态' }));
 }
 
 afterEach(() => {

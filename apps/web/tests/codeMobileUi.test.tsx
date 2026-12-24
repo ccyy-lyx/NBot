@@ -323,7 +323,7 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
         screen.getByRole('img', { name: '工作区已锁定' })
       ).toBeInTheDocument();
       expect(
-        screen.getByRole('status', { name: '手机端主力电脑状态' })
+        screen.getByRole('status', { name: '手机端电脑状态' })
       ).toHaveTextContent('在线');
 
       await user.click(
@@ -492,7 +492,7 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     }
   });
 
-  it('主力电脑离线时手机端顶部显示离线，输入与发送禁用', async () => {
+  it('电脑离线时手机端顶部显示离线，输入与发送禁用', async () => {
     setViewport(390);
     const fetchMock = installFetch({
       status: makeStatus({
@@ -507,10 +507,10 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     try {
       renderApp();
       expect(
-        await screen.findByText(/主力电脑离线，请先开机连接/)
+        await screen.findByText(/当前暂无在线电脑，请先在电脑端打开并登录 NBot/)
       ).toBeInTheDocument();
       expect(
-        screen.getByRole('status', { name: '手机端主力电脑状态' })
+        screen.getByRole('status', { name: '手机端电脑状态' })
       ).toHaveTextContent('离线');
       expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
       expect(

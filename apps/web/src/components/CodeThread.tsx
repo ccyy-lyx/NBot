@@ -1,10 +1,10 @@
 /**
  * Code 远程工作台主会话视图（apps/web，仅主人挂载）
  * 职责：
- * 1) 顶部展示主力电脑在线/离线态、7 大外部代码助手浮层、当前授权项目与按需接入工作流入口；
+ * 1) 顶部展示当前授权项目与按需接入工作流入口（电脑状态统一在左下角头像旁）；
  * 2) 当同目录存在 >=2 活跃会话时醒目提示并发覆盖风险（通过审批把控写入顺序）；
  * 3) 嵌入逐行彩色 Diff 永久审批卡片、消息工作流技能标签、10 项带描述下拉；
- * 4) 主力电脑离线时明确禁用发送与语音并提示「主力电脑离线，请先开机连接」，但允许完整查阅历史记录与 Diff。
+ * 4) 目标电脑离线时明确禁用发送与语音并按当前模式提示原因，但允许完整查阅历史记录与 Diff。
  */
 import {
   AlertTriangle,
@@ -57,11 +57,9 @@ import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { deriveCodeTimelineItems } from '../lib/codeTimeline';
 import {
-  isTauriDesktop,
-  pickAndAuthorizeProject,
-  resolveLocalDirectoryTarget,
-} from '../lib/desktopBridge';
-import { useOptionalAuth } from '../context/AuthContext';
+  workerOfflineComposerHint,
+  type WorkerSurfaceMode,
+} from '../lib/codeWorkerCopy';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { ApprovalTargetPreview } from './ApprovalTargetPreview';
@@ -86,7 +84,6 @@ import { ComposerBar } from './ComposerBar';
 import { InjectWorkflowModal } from './InjectWorkflowModal';
 import { OutsideApprovalCard } from './OutsideApprovalCard';
 import { PermissionRulesDialog } from './PermissionRulesDialog';
-import { WorkerStatusPopover } from './WorkerStatusPopover';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
 
 /** O9：消息旁的模式标签；历史消息无值时省略 */
@@ -218,6 +215,8 @@ function CodeQuestionHistoryCard({ question }: { question: CodeQuestionDto }) {
 export interface CodeThreadProps {
   api: NBotApiClient;
   status: CodeWorkspaceStatusDto | null;
+  /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
+  workerSurface?: WorkerSurfaceMode;
   /** B2-2：agy 等活动锁状态；其他会话运行中时显示提示条 */
   agentActivity?: CodeAgentActivityDto | null;
   /** B2-2 S3：当前会话的 agy 排队态 */
@@ -245,11 +244,6 @@ export interface CodeThreadProps {
   codeError?: string | null;
   concurrentCount: number;
   onSelectSession: (sessionId: string) => void;
-  onCreateSession: (params: {
-    projectId: string;
-    agentId: CodeAgentId;
-    title?: string;
-  }) => Promise<void>;
   onWorkflowSkillChange: (skill: WorkflowSkillId) => void;
   onDraftChange: (next: string) => void;
   onSend: (
@@ -338,8 +332,6 @@ export interface CodeThreadProps {
   onCopySessionId?: (sessionId: string) => void;
   /** Cursor 无正文时：打开 cursor-agent 草稿（不自动重放上一轮） */
   onFallbackCursorAgent?: () => void;
-  /** S14 桌面端原生授权新本地目录后回调刷新状态 */
-  onProjectsChanged?: () => void;
 }
 
 export function CodeThread({
@@ -364,7 +356,6 @@ export function CodeThread({
   codeError,
   concurrentCount,
   onSelectSession,
-  onCreateSession,
   onWorkflowSkillChange,
   onDraftChange,
   onSend,
@@ -407,7 +398,7 @@ export function CodeThread({
   onDeleteSession,
   onCopySessionId,
   onFallbackCursorAgent,
-  onProjectsChanged,
+  workerSurface = 'remote',
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
@@ -420,13 +411,6 @@ export function CodeThread({
   const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
     'queue'
   );
-  // S11 回修：浮层目录入口在真实提交前按最新桌面视图复核本机确认状态，绝不退回无选择器请求。
-  const optionalAuth = useOptionalAuth();
-  const desktopWorkerRef = useRef(optionalAuth?.desktopWorker ?? null);
-  desktopWorkerRef.current = optionalAuth?.desktopWorker ?? null;
-  const desktopEnvRef = useRef(isTauriDesktop());
-  desktopEnvRef.current = isTauriDesktop();
-
   // M1 S16：停止请求 15 秒内显示“正在停止”；超时显示“待确认”，不永久卡住
   useEffect(() => {
     const requestedAt = activeSession?.stopRequestedAt;
@@ -876,23 +860,6 @@ export function CodeThread({
               />
             </>
           )}
-          <WorkerStatusPopover
-            status={status}
-            onCreateSession={onCreateSession}
-            onAuthorizeLocalDir={async (target) => {
-              const created = await pickAndAuthorizeProject(api, {
-                installId: target?.installId,
-                verifyLocalTarget: () =>
-                  resolveLocalDirectoryTarget(
-                    desktopWorkerRef.current,
-                    desktopEnvRef.current
-                  ),
-              });
-              if (created) {
-                onProjectsChanged?.();
-              }
-            }}
-          />
         </div>
       </header>
       )}
@@ -1210,7 +1177,7 @@ export function CodeThread({
             <Terminal size={32} style={{ color: 'var(--muted)' }} />
             <p className="text-sm font-semibold">尚未选择 Code 会话</p>
             <p className="text-xs max-w-sm" style={{ color: 'var(--muted)' }}>
-              点击右上角主力电脑状态胶囊，选择已授权本地项目与任意就绪外部助手即可开始远程开发。
+              点击左下角头像旁的电脑状态，选择已授权本地项目与任意就绪外部助手即可开始远程开发。
             </p>
           </div>
         ) : normalizedMessages.length === 0 &&
@@ -1751,7 +1718,7 @@ export function CodeThread({
           disabledHint={
             activeSession?.archivedAt
               ? '该会话已归档，请先在「已归档」中恢复后再发送（历史仍可查看）'
-              : '主力电脑离线，请先开机连接（当前仅可浏览历史记录）'
+              : workerOfflineComposerHint(workerSurface)
           }
           placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           metaSlot={

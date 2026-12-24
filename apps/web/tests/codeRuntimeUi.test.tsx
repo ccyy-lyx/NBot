@@ -191,7 +191,6 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
         draft=""
         concurrentCount={1}
         onSelectSession={() => undefined}
-        onCreateSession={async () => undefined}
         onWorkflowSkillChange={() => undefined}
         onDraftChange={() => undefined}
         onSend={async () => undefined}
@@ -230,7 +229,6 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
         concurrentCount={1}
         connectionState="offline"
         onSelectSession={() => undefined}
-        onCreateSession={async () => undefined}
         onWorkflowSkillChange={() => undefined}
         onDraftChange={() => undefined}
         onSend={async () => undefined}
@@ -260,7 +258,6 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
         concurrentCount={1}
         connectionState="syncing"
         onSelectSession={() => undefined}
-        onCreateSession={async () => undefined}
         onWorkflowSkillChange={() => undefined}
         onDraftChange={() => undefined}
         onSend={async () => undefined}
@@ -293,7 +290,6 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
         draft=""
         concurrentCount={1}
         onSelectSession={() => undefined}
-        onCreateSession={async () => undefined}
         onWorkflowSkillChange={() => undefined}
         onDraftChange={() => undefined}
         onSend={async () => undefined}
