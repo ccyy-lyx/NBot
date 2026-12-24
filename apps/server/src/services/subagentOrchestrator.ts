@@ -615,6 +615,10 @@ export class SubagentOrchestrator {
   /** 派发当前满足条件的 queued 子任务 */
   async dispatchReadyChildren(parentSessionId: string): Promise<number> {
     if (this.isPaused()) return 0;
+    // 旧 Hub 无按节点能力时保留原单机快速门：离线或未就绪时在入父锁前直接返回 0，
+    // 避免创建子任务触发的后台补派排队到锁内后才观察到刚恢复的在线态，抢在显式对账派发之前执行。
+    if (typeof this.workerHub.captureCodeDispatchConnectionForNode !== 'function' &&
+        (!this.workerHub.isOnline() || this.workerHub.isRunDispatchReady?.() === false)) return 0;
     return this.withParentLock(parentSessionId, async () => {
       const parentRows = await this.db.query<{ status: string; worker_node_id: string }>(
         `SELECT s.status, p.worker_node_id FROM code_sessions s

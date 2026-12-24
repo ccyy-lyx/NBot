@@ -537,6 +537,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       }
 
       await waitFor(async () => openCalls === 1 ? true : null);
+      const rawCallWorkerRpc = bundle.workerHub.callWorkerRpc.bind(bundle.workerHub);
       const workerRpc = vi.spyOn(bundle.workerHub, 'callWorkerRpc');
       const isReplay = scenario.startsWith('replay-');
       if (isReplay) {
@@ -591,9 +592,18 @@ describe('M1 S14 发送队列 Worker 回执', () => {
             expect(changed.json().data).toEqual({ deletedId: projectId, workerCleanupPending: true });
             expect((await readRevocation()).json().data).toEqual({ deleted: true, workerCleanupPending: true });
             expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toHaveLength(1);
+            // 登记期重放必须在连接尚不可派发时发出 projects.revoke：在重放调用瞬间记录就绪态，
+            // 避免同步完成后再采样造成的竞态（保留原断言“重放撤权发生在派发就绪之前”的语义）。
+            let replayRevokeReady: boolean | null = null;
+            workerRpc.mockImplementation(((method: string, params: Record<string, unknown>, timeoutMs?: number, expectedConnection?: object) => {
+              if (method === 'projects.revoke' && replayRevokeReady === null) {
+                replayRevokeReady = bundle.workerHub.isRunDispatchReady();
+              }
+              return rawCallWorkerRpc(method, params, timeoutMs, expectedConnection);
+            }) as typeof bundle.workerHub.callWorkerRpc);
             replay.release();
             await vi.waitFor(() => expect(workerRpc.mock.calls.filter(([method]) => method === 'projects.revoke')).toHaveLength(2));
-            expect(bundle.workerHub.isRunDispatchReady()).toBe(false);
+            expect(replayRevokeReady).toBe(false);
             preparation.release();
             await reconnect(current);
           } else {
@@ -614,7 +624,11 @@ describe('M1 S14 发送队列 Worker 回执', () => {
             expect(await workerRpc.mock.results[sync].value).toMatchObject({ authorizationApplied: true, projectId });
           }
           if (scenario !== 'replay-revoke') {
-            expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]);
+            // 精确 stopEpoch ACK 由 Worker 后台清理后异步到达（重连场景在派发就绪后仍可能在途）；
+            // 与 replay-revoke 分支同样等待持久待办被真实结清，再断言列表为空。
+            await vi.waitFor(async () => {
+              expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]);
+            }, { timeout: 5000 });
           }
           await readLocalNotes();
           await readInChat?.();

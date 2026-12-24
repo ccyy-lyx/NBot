@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { createApp } from '../src/app.js';
 import { buildMemoryContext } from '../src/services/memoryContext.js';
@@ -277,7 +277,10 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
           resolve();
         });
       });
-      await new Promise((r) => setTimeout(r, 60));
+      // 等真实 ws.connected 回执再继续，避免高负载下固定睡眠不足导致鉴权未完成、推送漏收。
+      await vi.waitFor(() => {
+        expect(ownerWsEvents.some((e) => e.type === 'ws.connected')).toBe(true);
+      }, { timeout: 5000 });
 
       await bundle.app.inject({
         method: 'POST',
@@ -290,7 +293,10 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
       });
       await bundle.activeDmStreams.waitForIdle(ownerDmId);
       await bundle.memoryExtractor.waitForIdle();
-      await new Promise((r) => setTimeout(r, 50));
+      // 提炼在 waitForIdle 前已发出推送；回环 WS 帧投递受事件循环调度影响，改为条件等待后再断言。
+      await vi.waitFor(() => {
+        expect(ownerWsEvents.some((e) => e.type === 'memory.extracted')).toBe(true);
+      }, { timeout: 5000 });
 
       // 核查实际发给对话大模型的系统提示词
       const chatReq = mock.capturedPayloads.find((p) => p.model === 'chat-main');
@@ -685,7 +691,11 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
           })
         ),
       ]);
-      await new Promise((r) => setTimeout(r, 60));
+      // 两端都等真实 ws.connected 回执再发消息，避免高负载下固定睡眠不足导致鉴权未完成、推送漏收。
+      await vi.waitFor(() => {
+        expect(ownerEvs.some((e) => e.type === 'ws.connected')).toBe(true);
+        expect(partnerEvs.some((e) => e.type === 'ws.connected')).toBe(true);
+      }, { timeout: 5000 });
 
       await bundle.app.inject({
         method: 'POST',
@@ -698,7 +708,17 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
       });
       await bundle.activeDmStreams.waitForIdle(dmId);
       await bundle.memoryExtractor.waitForIdle();
-      await new Promise((r) => setTimeout(r, 60));
+      // 归属人已收到真实推送后再留出短观察窗，确认其他在线家人连接没有收到任何对应帧。
+      await vi.waitFor(() => {
+        expect(
+          ownerEvs.some(
+            (e) =>
+              e.type === 'memory.extracted' &&
+              JSON.stringify(e.payload).includes('惊喜戒指')
+          )
+        ).toBe(true);
+      }, { timeout: 5000 });
+      await new Promise((r) => setTimeout(r, 100));
 
       expect(
         ownerEvs.some(

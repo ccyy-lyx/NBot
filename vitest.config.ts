@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +21,18 @@ export default defineConfig({
       {
         extends: true,
         test: {
+          // 真实耗时预算套件（S21 连续更新含 800/1400/250/500ms 实测预算断言）依赖无并发争用的运行环境；
+          // groupOrder 0 让该组先独占跑完再启动其余项目，避免与重负载套件并行时把调度延迟误报成超窗。
+          name: 'timing-suites',
+          environment: 'node',
+          include: ['apps/server/tests/codeAttentionCompatibility.integration.test.ts'],
+          sequence: { groupOrder: 0 },
+          testTimeout: 30000,
+        },
+      },
+      {
+        extends: true,
+        test: {
           name: 'node-suites',
           environment: 'node',
           include: [
@@ -28,6 +40,12 @@ export default defineConfig({
             'packages/worker/tests/**/*.test.ts',
             'apps/server/tests/**/*.test.ts',
           ],
+          // 时序预算套件已单独归入 timing-suites（groupOrder 0），此处排除避免重复执行。
+          exclude: [
+            ...configDefaults.exclude,
+            'apps/server/tests/codeAttentionCompatibility.integration.test.ts',
+          ],
+          sequence: { groupOrder: 1 },
           testTimeout: 30000,
         },
       },
@@ -43,6 +61,7 @@ export default defineConfig({
             'apps/web/tests/**/*.test.{ts,tsx}',
             'apps/web/src/**/*.test.{ts,tsx}',
           ],
+          sequence: { groupOrder: 1 },
           testTimeout: 20000,
         },
       },

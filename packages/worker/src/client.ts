@@ -1903,6 +1903,10 @@ export class WorkerClient {
       if (!sessionId || !epoch) throw new Error('Worker 项目撤权停止目标无效');
       return { sessionId, epoch, runId: typeof entry.runId === 'string' ? entry.runId : undefined };
     });
+    // 撤权自身会先中止在途轮次；若等停止版本落盘后再判断繁忙，刚被本撤权中止的轮次可能已经收尾而被误判为
+    // 空闲，跳过后台清理确认并当场回报 stoppedSessionIds。这里在主动中止前冻结分类快照，确保撤权到达时仍有
+    // 在途工作的目标始终走后台清理与精确 stopEpoch ACK 的延迟确认路径。
+    const busyAtRevoke = new Map(stops.map(({ sessionId }) => [sessionId, this.hasInFlightWorkForRevoke(sessionId)]));
     if (!this.revokedCodeProjects.has(projectId)) {
       this.revokedCodeProjects.add(projectId);
       // 后续批次也先封住起跑。该项目的本机运行在准确的会话停止版本到来前开始取消。
@@ -1938,16 +1942,20 @@ export class WorkerClient {
     });
     if (pending.length) {
       // 没有在途任务/准备的目标当场清理确认；仍挂起的目标交给后台，目录收紧确认不必等它。
-      const busy = (sessionId: string) =>
-        (this.runningBySession.get(sessionId)?.size ?? 0) > 0 || this.recoveringSessions.has(sessionId) ||
-        this.dispatchCommands.has(sessionId) || this.creatingWorktrees.has(sessionId) ||
-        this.blockedSessions.has(sessionId) || this.sessionManager.get(sessionId) !== null;
-      const immediate = pending.filter(({ sessionId }) => !busy(sessionId));
-      const deferred = pending.filter(({ sessionId }) => busy(sessionId));
+      // 繁忙判定使用撤权到达时的冻结快照，不受本撤权主动中止后轮次收尾的先后影响。
+      const immediate = pending.filter(({ sessionId }) => !busyAtRevoke.get(sessionId));
+      const deferred = pending.filter(({ sessionId }) => busyAtRevoke.get(sessionId));
       if (immediate.length) confirmed.push(...await this.confirmProjectStops(immediate));
       if (deferred.length) this.scheduleProjectStopCleanup(projectId, deferred);
     }
     return [...new Set(confirmed)];
+  }
+
+  /** 撤权分类依据：会话在撤权到达时是否仍有在途轮次、恢复、准备或挂起工作。 */
+  private hasInFlightWorkForRevoke(sessionId: string): boolean {
+    return (this.runningBySession.get(sessionId)?.size ?? 0) > 0 || this.recoveringSessions.has(sessionId) ||
+      this.dispatchCommands.has(sessionId) || this.creatingWorktrees.has(sessionId) ||
+      this.blockedSessions.has(sessionId) || this.sessionManager.get(sessionId) !== null;
   }
 
   /** 执行一批撤权停止的取消与清理；只有清理完成的会话才落盘确认并逐个回精确 stopEpoch 的 ACK。 */
