@@ -123,10 +123,7 @@ pub struct WorkerSupervisorConfig {
 impl WorkerSupervisorConfig {
     /// 生产默认：`%LOCALAPPDATA%/com.nbot.desktop/worker`、WinHTTP、系统主机名与退避。
     pub fn production() -> Self {
-        let storage_root = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|base| base.join("com.nbot.desktop").join("worker"))
-            .unwrap_or_default();
+        let storage_root = production_storage_root(env::var_os("LOCALAPPDATA"));
         let hostname = env::var("COMPUTERNAME")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -151,6 +148,16 @@ impl Default for WorkerSupervisorConfig {
     fn default() -> Self {
         Self::production()
     }
+}
+
+/// 生产存储根（同时决定托管 Worker 的 `cwd` 与 `NBOT_HOME`）：由 `%LOCALAPPDATA%` 推导，
+/// 在 Windows 上先归一化可能存在的 `\\?\` 逐字前缀，确保传给子进程的工作目录为标准路径。
+fn production_storage_root(local_app_data: Option<std::ffi::OsString>) -> PathBuf {
+    local_app_data
+        .map(PathBuf::from)
+        .map(normalize_windows_path)
+        .map(|base| base.join("com.nbot.desktop").join("worker"))
+        .unwrap_or_default()
 }
 
 struct PendingConnection {
@@ -439,8 +446,19 @@ impl WorkerSupervisor {
     /// 发布构建只从该固定根解析 `worker/node.exe` 与 `worker/worker.mjs`，忽略 PATH/仓库/环境变量回退。
     pub fn set_resource_dir(&self, resource_dir: PathBuf) {
         if let Ok(mut slot) = self.inner.resource_root.lock() {
-            *slot = Some(resource_dir);
+            // 发布构建 Tauri `resource_dir()` 可能是 `\\?\C:\...` 逐字路径；入口即归一化，避免传给子进程。
+            *slot = Some(normalize_windows_path(resource_dir));
         }
+    }
+
+    /// 测试观察口：当前注入的随包资源根目录（用于验证 `\\?\` 逐字前缀在入口即被归一化）。
+    #[cfg(test)]
+    fn resource_root_for_test(&self) -> Option<PathBuf> {
+        self.inner
+            .resource_root
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// 仅测试：强制按发布严格策略校验指定资源根与预期清单摘要。
@@ -452,7 +470,7 @@ impl WorkerSupervisor {
     ) {
         if let Ok(mut slot) = self.inner.strict_bundle_override.lock() {
             *slot = Some(StrictBundleOverride {
-                resource_dir,
+                resource_dir: normalize_windows_path(resource_dir),
                 expected_manifest_sha256,
             });
         }
@@ -645,6 +663,64 @@ fn is_safe_bundle_rel_path(value: &str) -> bool {
         })
 }
 
+/// Windows 传统路径长度上限（`MAX_PATH`，按 UTF-16 码元计并包含终止 NUL）。
+const WINDOWS_MAX_PATH_UNITS: usize = 260;
+
+/// Windows 逐字（verbatim）路径前缀；Tauri `app.path().resource_dir()` 在 Windows 发布构建中
+/// 会返回 `\\?\C:\...` 形式。
+const WINDOWS_VERBATIM_PREFIX: &str = r"\\?\";
+
+/// 将 Windows 逐字路径归一化为 `CreateProcessW` 与 Node 可直接识别的传统写法：
+/// - `\\?\UNC\server\share\...` → `\\server\share\...`；
+/// - `\\?\C:\...` → `C:\...`；
+/// - 卷 GUID 等其他逐字形态、畸形 UNC、以及归一化后按 UTF-16 码元达到/超过 260 的路径原样保留，
+///   以免超长路径失去逐字前缀后在传统 Win32 API 下失效。
+///
+/// 该函数是纯字符串变换（便于跨平台单测）；调用方 `normalize_windows_path` 仅在 Windows 上启用。
+fn normalize_windows_verbatim_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(WINDOWS_VERBATIM_PREFIX) else {
+        return path.to_string();
+    };
+    let rest_bytes = rest.as_bytes();
+    let candidate = if rest_bytes.len() >= 4 && rest_bytes[..4].eq_ignore_ascii_case(b"UNC\\") {
+        let tail = &rest[4..];
+        let mut parts = tail.splitn(3, '\\');
+        let server = parts.next().unwrap_or_default();
+        let share = parts.next().unwrap_or_default();
+        if server.is_empty() || share.is_empty() {
+            None
+        } else {
+            Some(format!(r"\\{tail}"))
+        }
+    } else if rest_bytes.len() >= 3
+        && rest_bytes[0].is_ascii_alphabetic()
+        && rest_bytes[1] == b':'
+        && rest_bytes[2] == b'\\'
+    {
+        Some(rest.to_string())
+    } else {
+        None
+    };
+    match candidate {
+        Some(stripped) if stripped.encode_utf16().count() < WINDOWS_MAX_PATH_UNITS => stripped,
+        _ => path.to_string(),
+    }
+}
+
+/// 仅在 Windows 上归一化资源目录等传给子进程的路径；其他平台与无法按 UTF-8 表示的原路径保持不变。
+fn normalize_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(text) = path.to_str() {
+            let normalized = normalize_windows_verbatim_path(text);
+            if normalized != text {
+                return PathBuf::from(normalized);
+            }
+        }
+    }
+    path
+}
+
 fn join_resource_path(resource_dir: &Path, relative: &str) -> PathBuf {
     let mut path = resource_dir.to_path_buf();
     for segment in relative.split('/') {
@@ -675,6 +751,10 @@ pub fn resolve_bundled_worker_launch(
     resource_dir: &Path,
     expected_manifest_sha256: &str,
 ) -> Result<BundledWorkerLaunch, BundleResolveError> {
+    // 无论来自 Tauri 资源目录还是维护工具传入的安装目录，入口先归一化逐字路径，
+    // 确保后续返回的 node.exe 与 worker.mjs 都是标准 Windows 路径（超长路径保留 `\\?\`）。
+    let normalized_resource_dir = normalize_windows_path(resource_dir.to_path_buf());
+    let resource_dir = normalized_resource_dir.as_path();
     if !is_valid_sha256_hex(expected_manifest_sha256) {
         return Err(BundleResolveError::new(
             BundleResolveErrorKind::ManifestNotEmbedded,
@@ -3473,5 +3553,111 @@ mod bundle_tests {
             .expect("debug build keeps dev env override");
         assert_eq!(launch.node, dev_node);
         assert_eq!(launch.entry, dev_entry);
+    }
+
+    /// 纯函数单测：盘符/UNC 逐字前缀、其他逐字形态与 260 码元边界。
+    #[test]
+    fn windows_verbatim_path_normalization_handles_drive_unc_and_boundary() {
+        // 普通路径与无逐字前缀的 UNC 路径保持不变。
+        assert_eq!(
+            normalize_windows_verbatim_path(r"C:\Users\NBot\resources"),
+            r"C:\Users\NBot\resources"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\fileserver\share\NBot\worker"),
+            r"\\fileserver\share\NBot\worker"
+        );
+        // 盘符逐字路径与 UNC 逐字路径剥离前缀。
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\C:\Users\NBot\resources"),
+            r"C:\Users\NBot\resources"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\c:\Users\NBot\resources"),
+            r"c:\Users\NBot\resources"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\UNC\fileserver\share\NBot\worker"),
+            r"\\fileserver\share\NBot\worker"
+        );
+        // 卷 GUID 等非盘符/UNC 形态、畸形 UNC 与缺少分隔符的盘符保持原样，避免破坏有效路径。
+        assert_eq!(
+            normalize_windows_verbatim_path(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\worker"
+            ),
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\worker"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\UNC\fileserver"),
+            r"\\?\UNC\fileserver"
+        );
+        assert_eq!(normalize_windows_verbatim_path(r"\\?\C:"), r"\\?\C:");
+
+        // 长度边界：归一化结果 259 个 UTF-16 码元可剥离；达到 260（MAX_PATH）保留逐字前缀。
+        let prefix = r"C:\";
+        let path_259 = format!("{prefix}{}", "a".repeat(259 - prefix.len()));
+        assert_eq!(path_259.encode_utf16().count(), 259);
+        assert_eq!(
+            normalize_windows_verbatim_path(&format!(r"\\?\{path_259}")),
+            path_259
+        );
+        let path_260 = format!("{prefix}{}", "a".repeat(260 - prefix.len()));
+        assert_eq!(path_260.encode_utf16().count(), 260);
+        assert_eq!(
+            normalize_windows_verbatim_path(&format!(r"\\?\{path_260}")),
+            format!(r"\\?\{path_260}")
+        );
+    }
+
+    /// 回归 V5-WIN-01：`set_resource_dir` 与 `resolve_bundled_worker_launch` 真实接收 `\\?\` 前缀时，
+    /// 仍能校验资源清单，且返回给 `CreateProcessW`/argv 的 node.exe 与 worker.mjs 均为标准 Windows 路径。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verbatim_resource_dir_is_normalized_for_set_and_bundle_resolution() {
+        let temp = TempDir::new("verbatim-resource");
+        let root = temp.path.join("resources");
+        fs::create_dir_all(&root).unwrap();
+        let (resource_dir, expected) =
+            write_fixture_bundle(&root, b"fixture-node", b"fixture-worker");
+        let verbatim_root = PathBuf::from(format!(r"\\?\{}", resource_dir.display()));
+        assert!(verbatim_root.to_string_lossy().starts_with(r"\\?\"));
+
+        // 1) resolve_bundled_worker_launch 直接接收 `\\?\` 前缀输入：仍能读取清单与校验摘要，并输出标准路径。
+        let launch =
+            resolve_bundled_worker_launch(&verbatim_root, &expected).expect("verbatim bundle");
+        assert_eq!(launch.node, resource_dir.join("worker").join("node.exe"));
+        assert_eq!(launch.entry, resource_dir.join("worker").join("worker.mjs"));
+        assert!(!launch.node.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!launch.entry.to_string_lossy().starts_with(r"\\?\"));
+
+        // 2) set_resource_dir 注入 `\\?\` 前缀后，资源根在入口即归一化为标准路径。
+        let supervisor = make_supervisor(temp.path.join("storage-verbatim"));
+        supervisor.set_resource_dir(verbatim_root.clone());
+        assert_eq!(supervisor.resource_root_for_test(), Some(resource_dir.clone()));
+
+        // 3) 严格随包策略使用的强制入口同样得到标准路径（与发布构建解析分支共用同一函数）。
+        let supervisor_strict = make_supervisor(temp.path.join("storage-verbatim-strict"));
+        supervisor_strict.force_strict_bundle_for_test(verbatim_root, expected);
+        let launch_strict = supervisor_strict
+            .inner
+            .resolve_default_worker_launch()
+            .expect("strict policy should resolve verbatim bundle fixture");
+        assert_eq!(
+            launch_strict.node,
+            resource_dir.join("worker").join("node.exe")
+        );
+        assert_eq!(
+            launch_strict.entry,
+            resource_dir.join("worker").join("worker.mjs")
+        );
+
+        // 4) 工作目录与 NBOT_HOME 的生产来源（LOCALAPPDATA）若为 `\\?\` 前缀，同样归一化为标准路径。
+        let storage_root = production_storage_root(Some(std::ffi::OsString::from(
+            r"\\?\C:\Users\NBot\AppData\Local",
+        )));
+        assert_eq!(
+            storage_root,
+            PathBuf::from(r"C:\Users\NBot\AppData\Local\com.nbot.desktop\worker")
+        );
     }
 }

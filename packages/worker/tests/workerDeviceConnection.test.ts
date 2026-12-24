@@ -25,7 +25,9 @@ import {
   CLI_AUTH_MODE_ENV,
   DEVICE_TICKET_AUTH_MODE,
   createDeviceTicketPipeBridge,
+  isDirectWorkerExecution,
   resolveWorkerCliConfig,
+  stripWindowsVerbatimPrefix,
 } from '../src/cli.js';
 
 const AGENT_IDS: CodeAgentId[] = [
@@ -521,5 +523,42 @@ describe('Worker CLI 设备票模式配置与私有管道桥接（M1/S2）', () 
     const pendingClose = bridge.requestTicket();
     bridge.close();
     await expect(pendingClose).rejects.toThrow(/关闭/);
+  });
+});
+
+/** 回归 V5-WIN-01：Windows 逐字（`\\?\`）路径作为入口时，CLI 仍能识别自己并进入 main()。 */
+describe('Windows 逐字路径入口识别（V5-WIN-01）', () => {
+  it('盘符与 UNC 逐字前缀归一化后与标准路径一致，Windows 忽略大小写', () => {
+    const modulePath = 'C:\\Program Files\\NBot\\worker\\worker.mjs';
+    expect(isDirectWorkerExecution(modulePath, modulePath, 'win32')).toBe(true);
+    expect(isDirectWorkerExecution('\\\\?\\C:\\Program Files\\NBot\\worker\\worker.mjs', modulePath, 'win32')).toBe(true);
+    expect(
+      isDirectWorkerExecution('\\\\?\\c:\\program files\\nbot\\worker\\WORKER.MJS', modulePath, 'win32')
+    ).toBe(true);
+    expect(
+      isDirectWorkerExecution(
+        '\\\\?\\C:\\Program Files\\NBot\\worker\\..\\worker\\worker.mjs',
+        modulePath,
+        'win32'
+      )
+    ).toBe(true);
+    expect(stripWindowsVerbatimPrefix('\\\\?\\UNC\\fileserver\\share\\worker\\worker.mjs')).toBe(
+      '\\\\fileserver\\share\\worker\\worker.mjs'
+    );
+    expect(
+      isDirectWorkerExecution(
+        '\\\\?\\UNC\\fileserver\\share\\worker\\worker.mjs',
+        '\\\\fileserver\\share\\worker\\worker.mjs',
+        'win32'
+      )
+    ).toBe(true);
+  });
+
+  it('其他入口、缺失 argv 与非 Windows 的大小写差异不会误判为直接执行', () => {
+    const modulePath = 'C:\\Program Files\\NBot\\worker\\worker.mjs';
+    expect(isDirectWorkerExecution(undefined, modulePath, 'win32')).toBe(false);
+    expect(isDirectWorkerExecution('C:\\Program Files\\NBot\\worker\\other.mjs', modulePath, 'win32')).toBe(false);
+    expect(isDirectWorkerExecution('/opt/nbot/worker/worker.mjs', '/opt/nbot/worker/worker.mjs', 'linux')).toBe(true);
+    expect(isDirectWorkerExecution('/opt/nbot/worker/WORKER.MJS', '/opt/nbot/worker/worker.mjs', 'linux')).toBe(false);
   });
 });

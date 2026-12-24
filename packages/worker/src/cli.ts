@@ -407,15 +407,52 @@ async function runWorkerSelfCheck(): Promise<void> {
   if (!result) process.exitCode = 1;
 }
 
+/**
+ * 去掉 Windows 逐字（`\\?\`）路径前缀，便于与 `import.meta.url` 规范化后的路径比较：
+ * - `\\?\UNC\server\share\...` → `\\server\share\...`；
+ * - `\\?\C:\...` → `C:\...`；
+ * 其他形态原样返回。作为纵深防御：即使超长路径保留逐字前缀，或外部调用方直接以 `\\?\` 拉起
+ * `worker.mjs`，入口仍能与模块自身路径对齐并进入 main()，绝不静默退出。
+ */
+export function stripWindowsVerbatimPrefix(value: string): string {
+  if (value.length > 8 && value.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') {
+    return `\\\\${value.slice(8)}`;
+  }
+  if (value.startsWith('\\\\?\\')) {
+    return value.slice(4);
+  }
+  return value;
+}
+
+/**
+ * 判断模块是否被直接执行为 CLI 入口：先归一化两端 Windows 逐字前缀，再按目标平台规则 resolve；
+ * Windows 下忽略大小写。导出为纯函数便于单测覆盖 `\\?\` 盘符/UNC/大小写与缺失 argv 场景。
+ */
+export function isDirectWorkerExecution(
+  entry: string | undefined,
+  moduleFilePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!entry) return false;
+  try {
+    const resolver = platform === 'win32' ? path.win32 : path.posix;
+    const normalize = (value: string) =>
+      resolver.resolve(platform === 'win32' ? stripWindowsVerbatimPrefix(value) : value);
+    const current = normalize(moduleFilePath);
+    const invoked = normalize(entry);
+    return platform === 'win32'
+      ? current.toLowerCase() === invoked.toLowerCase()
+      : current === invoked;
+  } catch {
+    return false;
+  }
+}
+
 function isDirectExecution(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
-    const current = path.resolve(fileURLToPath(import.meta.url));
-    const invoked = path.resolve(entry);
-    return process.platform === 'win32'
-      ? current.toLowerCase() === invoked.toLowerCase()
-      : current === invoked;
+    return isDirectWorkerExecution(entry, fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

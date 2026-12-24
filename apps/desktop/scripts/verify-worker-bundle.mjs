@@ -11,7 +11,7 @@
  * 退出码：0 = 全部通过；1 = 校验失败（带修复提示）。只读取与哈希本地文件，不上传任何数据。
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -508,6 +508,93 @@ function probeCursorSubEntry(nodeExe, workerEntry, env, cwd, timeoutMs = 25000) 
   });
 }
 
+/** 将 Windows 绝对路径转为逐字（`\\?\`）写法，用于复现 V5-WIN-01 发布版资源目录形态。 */
+function toWindowsVerbatimPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  if (resolved.startsWith('\\\\?\\') || resolved.startsWith('\\\\.\\')) return resolved;
+  if (resolved.startsWith('\\\\')) return `\\\\?\\UNC\\${resolved.slice(2)}`;
+  return `\\\\?\\${resolved}`;
+}
+
+/**
+ * 回归 V5-WIN-01：以给定入口路径直接拉起随包 Worker（设备票模式），验证其进入 main() 并发出
+ * `ticket.request`。修复前 Windows 逐字路径会与 `import.meta.url` 比较不相等而静默 exit 0。
+ * 只在本机隔离环境运行，不请求真实中枢。
+ */
+function probeDeviceTicketRequest(nodeExe, workerEntry, env, cwd, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const child = spawn(nodeExe, [workerEntry], {
+      cwd,
+      env: {
+        ...env,
+        NBOT_WORKER_AUTH_MODE: 'device-ticket',
+        NBOT_HUB_WS_URL: 'ws://127.0.0.1:9/ws/worker',
+        NBOT_WORKER_INSTALL_ID: randomUUID(),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let requested = false;
+    let settled = false;
+    let exitCode = null;
+    let stopTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (stopTimer) clearTimeout(stopTimer);
+      resolve({ requested, exitCode, stdout: stdout.slice(0, 500), stderr: stderr.slice(0, 800) });
+    };
+    const stopChild = () => {
+      try {
+        child.stdin.end();
+      } catch {
+        // 子进程可能已退出
+      }
+      if (!stopTimer) {
+        stopTimer = setTimeout(() => {
+          try {
+            child.kill();
+          } catch {
+            // 尽力回收
+          }
+        }, 1500);
+      }
+    };
+    const timer = setTimeout(() => {
+      stopChild();
+      finish();
+    }, timeoutMs);
+    child.on('error', (error) => {
+      stderr += `spawn error: ${error.message}`;
+      finish();
+    });
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const message = JSON.parse(trimmed);
+          if (message?.type === 'ticket.request') requested = true;
+        } catch {
+          // 继续等待完整行
+        }
+      }
+      if (requested) stopChild();
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8');
+    });
+    child.on('exit', (code) => {
+      exitCode = code;
+      finish();
+    });
+  });
+}
+
 /** 将随包资源复制到仓库外临时目录，验证自包含运行不依赖系统 Node 或仓库源码。 */
 async function runSelfTest(bundleDir, manifest, lock) {
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'nbot-bundle-selftest-'));
@@ -565,6 +652,42 @@ async function runSelfTest(bundleDir, manifest, lock) {
 
     const cursor = await probeCursorSubEntry(nodeExe, workerEntry, env, cwd);
     assert(cursor.ready === true, `Cursor 固定子入口未就绪：${cursor.reason ?? 'unknown'}`);
+
+    // V5-WIN-01：Windows 发布版 `resource_dir()` 为 `\\?\` 逐字路径；标准与逐字入口都必须进入 main()。
+    if (process.platform === 'win32') {
+      const standardProbe = await probeDeviceTicketRequest(nodeExe, workerEntry, env, cwd);
+      assert(
+        standardProbe.requested === true,
+        `标准路径未进入 main() 并发出 ticket.request（exitCode=${standardProbe.exitCode}，stderr=${standardProbe.stderr}）`
+      );
+      const verbatimEntry = toWindowsVerbatimPath(workerEntry);
+      const verbatimProbe = await probeDeviceTicketRequest(nodeExe, verbatimEntry, env, cwd);
+      assert(
+        verbatimProbe.requested === true,
+        `Windows 逐字路径未进入 main() 并发出 ticket.request（entry=${verbatimEntry}，exitCode=${verbatimProbe.exitCode}，stderr=${verbatimProbe.stderr}）`
+      );
+      // 逐字入口下的只读自检同样须按清单定址内置工作流，证明 workflows 路径不依赖入口前缀。
+      const verbatimSelfCheckRaw = execFileSync(
+        nodeExe,
+        [verbatimEntry, lock.worker.subModes.selfCheck],
+        {
+          env,
+          cwd,
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 30000,
+          maxBuffer: 4 * 1024 * 1024,
+        }
+      );
+      const verbatimPayload = parseLastJsonLine(verbatimSelfCheckRaw);
+      assert(
+        verbatimPayload && verbatimPayload.ok === true && verbatimPayload.workflow?.ok === true,
+        `Windows 逐字路径下随包自检/工作流定址失败：${verbatimSelfCheckRaw.slice(0, 500)}`
+      );
+      info(
+        `Windows 逐字路径入口回归通过：标准与逐字入口均进入 main() 并发出 ticket.request；workflow=${verbatimPayload.workflow?.dir}`
+      );
+    }
 
     info(`自包含实测通过：node=${payload.node.version}/${payload.node.arch}，sqlite=ok，claudeModels=${payload.claudeManifest.modelCount}，workflow=${payload.workflow.dir}（${payload.workflow.skillCount} 技能，${payload.workflow.agentsMdBytes} 字节入口），cursor.ready=${cursor.ready}（version=${cursor.version ?? 'n/a'}）`);
     return { payload, cursor };
