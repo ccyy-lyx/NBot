@@ -516,10 +516,31 @@ function toWindowsVerbatimPath(targetPath) {
   return `\\\\?\\${resolved}`;
 }
 
+/** 关闭 stdin 后等待子进程自行退出的宽限（毫秒）；宽限到期仍未退出则强制结束并回收进程树。 */
+const PROBE_STOP_GRACE_MS = 1500;
+/** 强制结束或子进程退出后等待 close（stdio 全部关闭）的上限（毫秒），避免管道被占用时自检永久挂住。 */
+const PROBE_FORCE_CLOSE_TIMEOUT_MS = 3000;
+
+/** 判断给定 PID 的进程是否仍存活（仅用于探针负例核对子进程是否真正回收）。 */
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM 表示进程存在但当前无权限操作；其余（如 ESRCH）视为已退出。
+    return error?.code === 'EPERM';
+  }
+}
+
 /**
  * 回归 V5-WIN-01：以给定入口路径直接拉起随包 Worker（设备票模式），验证其进入 main() 并发出
  * `ticket.request`。修复前 Windows 逐字路径会与 `import.meta.url` 比较不相等而静默 exit 0。
  * 只在本机隔离环境运行，不请求真实中枢。
+ *
+ * M3-ENG-08：超时或收到 ticket.request 后只关闭 stdin 进入宽限回收；宽限到期仍未退出则强制结束
+ * （Windows 以 `taskkill /T /F` 回收整棵进程树），并始终等子进程 `close`（全部 stdio 关闭）或
+ * 有界超时后才结算，绝不提前清除回收定时器，避免留下孤儿进程或未关闭管道阻塞自检与临时目录清理。
  */
 function probeDeviceTicketRequest(nodeExe, workerEntry, env, cwd, timeoutMs = 15000) {
   return new Promise((resolve) => {
@@ -534,42 +555,110 @@ function probeDeviceTicketRequest(nodeExe, workerEntry, env, cwd, timeoutMs = 15
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    const pid = child.pid;
     let stdout = '';
     let stderr = '';
     let requested = false;
     let settled = false;
+    let exited = false;
+    let closed = false;
     let exitCode = null;
-    let stopTimer = null;
-    const finish = () => {
+    let exitSignal = null;
+    let timedOut = false;
+    let forcedKill = false;
+    let stopReason = null;
+    let timeoutTimer = null;
+    let graceTimer = null;
+    let boundTimer = null;
+
+    const settle = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      if (stopTimer) clearTimeout(stopTimer);
-      resolve({ requested, exitCode, stdout: stdout.slice(0, 500), stderr: stderr.slice(0, 800) });
+      clearTimeout(timeoutTimer);
+      clearTimeout(graceTimer);
+      clearTimeout(boundTimer);
+      resolve({
+        requested,
+        exitCode,
+        signal: exitSignal,
+        timedOut,
+        forcedKill,
+        closed,
+        stillRunning: !exited,
+        pid,
+        stdout: stdout.slice(0, 500),
+        stderr: stderr.slice(0, 800),
+      });
     };
-    const stopChild = () => {
+
+    // 宽限到期仍未退出：强制结束并回收整棵进程树；之后仍等 close，或有界超时后收尾。
+    const forceStopChild = () => {
+      if (exited || forcedKill) return;
+      forcedKill = true;
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0) {
+        // Windows 普通 child.kill 只作用于直接子进程，无法保证回收整棵进程树。
+        try {
+          spawnSync(
+            path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+            ['/PID', String(pid), '/T', '/F'],
+            { windowsHide: true, stdio: 'ignore', timeout: 10000 }
+          );
+        } catch {
+          // taskkill 不可用时退回 child.kill
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // 子进程可能已退出
+      }
+      if (!boundTimer) {
+        // 强制结束后仍以 close 为准；若管道被子孙进程占用导致 close 不来，有界结算避免挂死。
+        boundTimer = setTimeout(() => {
+          if (!closed && !exited) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // 尽力回收
+            }
+          }
+          settle();
+        }, PROBE_FORCE_CLOSE_TIMEOUT_MS);
+      }
+    };
+
+    const stopChild = (reason) => {
+      if (stopReason) return;
+      stopReason = reason;
+      clearTimeout(timeoutTimer);
       try {
         child.stdin.end();
       } catch {
         // 子进程可能已退出
       }
-      if (!stopTimer) {
-        stopTimer = setTimeout(() => {
-          try {
-            child.kill();
-          } catch {
-            // 尽力回收
-          }
-        }, 1500);
+      if (!graceTimer) {
+        // 宽限期内保留回收定时器；子进程真正退出（exit/close）前绝不撤销。
+        graceTimer = setTimeout(() => {
+          if (!exited) forceStopChild();
+        }, PROBE_STOP_GRACE_MS);
       }
     };
-    const timer = setTimeout(() => {
-      stopChild();
-      finish();
+
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      stopChild('timeout');
     }, timeoutMs);
+
+    child.stdin.on('error', () => {
+      // 子进程可能已退出，忽略关闭 stdin 时的 EPIPE。
+    });
     child.on('error', (error) => {
       stderr += `spawn error: ${error.message}`;
-      finish();
+      // 仅启动失败（没有 pid）时可直接结算；kill 失败等错误仍交由宽限/有界定时器收尾。
+      if (!pid) {
+        exited = true;
+        settle();
+      }
     });
     child.stdout.on('data', (chunk) => {
       stdout += chunk.toString('utf8');
@@ -578,19 +667,35 @@ function probeDeviceTicketRequest(nodeExe, workerEntry, env, cwd, timeoutMs = 15
         if (!trimmed.startsWith('{')) continue;
         try {
           const message = JSON.parse(trimmed);
-          if (message?.type === 'ticket.request') requested = true;
+          // 已超时后到达的迟到取票消息不改变失败结论。
+          if (message?.type === 'ticket.request' && !timedOut && !stopReason) {
+            requested = true;
+            stopChild('ticket');
+          }
         } catch {
           // 继续等待完整行
         }
       }
-      if (requested) stopChild();
     });
     child.stderr.on('data', (chunk) => {
       if (stderr.length < 4096) stderr += chunk.toString('utf8');
     });
-    child.on('exit', (code) => {
+    child.on('exit', (code, signal) => {
+      exited = true;
       exitCode = code;
-      finish();
+      exitSignal = signal;
+      clearTimeout(graceTimer);
+      if (!closed && !boundTimer) {
+        // 子进程已退出但 stdio 可能被子孙进程占用；有界收尾，避免永久等待 close。
+        boundTimer = setTimeout(settle, PROBE_FORCE_CLOSE_TIMEOUT_MS);
+      }
+    });
+    child.on('close', (code, signal) => {
+      closed = true;
+      exited = true;
+      if (exitCode === null && typeof code === 'number') exitCode = code;
+      if (!exitSignal && signal) exitSignal = signal;
+      settle();
     });
   });
 }
@@ -844,6 +949,102 @@ async function runNegativeTests(bundleDir, context) {
       message: runtimePassed ? '随包运行明确报错并提示修复' : '删除工作流后未给出修复提示或意外成功',
     });
     if (!runtimePassed) allPassed = false;
+
+    // 探针超时回收负例（M3-ENG-08）：真实 Windows Node 子进程忽略 stdin 结束且不输出 ticket.request，
+    // 探针必须超时返回失败、宽限到期后强制回收进程树，并在返回后不再有存活子进程或未关闭管道。
+    const hangDir = path.join(tempRoot, 'probe-timeout');
+    mkdirSync(hangDir, { recursive: true });
+    const hangFixture = path.join(hangDir, 'hang-child.mjs');
+    const hangPidFile = path.join(hangDir, 'hang-child.pid');
+    writeFileSync(
+      hangFixture,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        'writeFileSync(process.env.NBOT_PROBE_FIXTURE_PID_FILE, String(process.pid));',
+        '// 模拟启动卡住：持续保活并忽略 stdin 结束，也不输出 ticket.request。',
+        'process.stdin.resume();',
+        "process.stdin.on('end', () => {});",
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n')
+    );
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let hangPid = null;
+    let hangProbeResult = null;
+    let hangProbeElapsedMs = 0;
+    let stillRunningAfterGrace = null;
+    try {
+      const hangEnv = {
+        ...runtimeEnv,
+        NBOT_PROBE_FIXTURE_PID_FILE: hangPidFile,
+      };
+      const startedAt = Date.now();
+      hangProbeResult = await probeDeviceTicketRequest(
+        process.execPath,
+        hangFixture,
+        hangEnv,
+        path.join(tempRoot, 'runtime-cwd'),
+        500
+      );
+      hangProbeElapsedMs = Date.now() - startedAt;
+      // 夹具启动后立即写入 PID；轮询等待文件落盘，避免启动较慢时误判为未启动。
+      for (let i = 0; i < 40 && hangPid === null; i += 1) {
+        if (existsSync(hangPidFile)) {
+          const parsed = Number.parseInt(readFileSync(hangPidFile, 'utf8').trim(), 10);
+          if (Number.isInteger(parsed) && parsed > 0) hangPid = parsed;
+        }
+        if (hangPid === null) await wait(50);
+      }
+      // 复现审查员的反向验证：探针返回后再等一个宽限 + 余量，确认没有残留存活子进程。
+      await wait(PROBE_STOP_GRACE_MS + 300);
+      stillRunningAfterGrace = hangPid === null ? null : isProcessAlive(hangPid);
+      const bounded =
+        hangProbeElapsedMs <= 500 + PROBE_STOP_GRACE_MS + PROBE_FORCE_CLOSE_TIMEOUT_MS + 1500;
+      const probePassed =
+        hangProbeResult?.requested === false &&
+        hangProbeResult?.timedOut === true &&
+        hangProbeResult?.forcedKill === true &&
+        hangProbeResult?.closed === true &&
+        hangProbeResult?.stillRunning === false &&
+        stillRunningAfterGrace === false &&
+        bounded;
+      const summary = {
+        requested: hangProbeResult?.requested ?? null,
+        timedOut: hangProbeResult?.timedOut ?? null,
+        exitCode: hangProbeResult?.exitCode ?? null,
+        forcedKill: hangProbeResult?.forcedKill ?? null,
+        closed: hangProbeResult?.closed ?? null,
+        elapsedMs: hangProbeElapsedMs,
+        stillRunningAfterGrace,
+      };
+      results.push({
+        name: 'probe-timeout-reaps-child',
+        passed: probePassed,
+        message: probePassed
+          ? `探针超时后已强制回收子进程（elapsedMs=${hangProbeElapsedMs}，stillRunningAfterGrace=false）`
+          : `探针超时后未按预期失败或子进程未回收：${JSON.stringify(summary)}`,
+      });
+      if (!probePassed) allPassed = false;
+    } finally {
+      // 先红复现时旧探针不会回收子进程，这里兜底清理，避免残留进程锁住临时目录。
+      if (hangPid !== null && isProcessAlive(hangPid)) {
+        if (process.platform === 'win32') {
+          spawnSync(
+            path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+            ['/PID', String(hangPid), '/T', '/F'],
+            { windowsHide: true, stdio: 'ignore', timeout: 10000 }
+          );
+        }
+        try {
+          process.kill(hangPid, 'SIGKILL');
+        } catch {
+          // 进程可能已退出
+        }
+        for (let i = 0; i < 100 && isProcessAlive(hangPid); i += 1) {
+          await wait(50);
+        }
+      }
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
