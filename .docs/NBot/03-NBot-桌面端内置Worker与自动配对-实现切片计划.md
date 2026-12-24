@@ -86,14 +86,14 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M3` + `整体` 第 5 轮双轴终审收口：**全批 15/15 切片代码与自动化项 100% 清零（0 阻塞 / 0 必须修复）**，仅余外部 V5 门禁 `M2-SPEC-05`/`M2-ENG-07`（同源 `E-M1-02`/`e1114`）；正式进入阶段 6 交付沉淀 |
-| 当前验收状态 | `待人工测试`（代码与自动化双轴清零，最新候选 NSIS `4161a8e4…`；`release_ready=false`，待阶段 6 交付沉淀后交主人执行最终 V5 双实机与签名验收） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3 第 5 轮 `80f815a9…`、整体第 5 轮 `dc4c559a…`（均 `delivery_matched=true`） |
-| 当前关联审查报告状态 | `M1.md`、`M2.md`、`M3.md` 与整批 `最新审查.md` 已合稿归档（全批双轴 0 阻塞 / 0 必须修复，14/14 `MECH-SEC-01` 误报，保留外部 V5 待核实） |
-| 本轮改动摘要与人工前置 | 代码终点 `89ba14cf`；最终候选 NSIS `4161a8e4…`（`NotSigned`，333,507,219 B）；待主人 V5 双实机/签名及推送合并授权 |
+| 最近停机模块与切片 | `M3` + `整体` 第 5 轮双轴终审收口；V5 实机首轮发现 `V5-WIN-01`（Windows 发布版 `resource_dir()` 返回 `\\?\C:\...` 逐字路径，随包 `worker.mjs` 入口比较不相等而静默 exit 0）已按第 1 轮极窄根因修复（`7cc43df`，4 文件），待定向复审与双实机复测 |
+| 当前验收状态 | `待人工测试`（V5-WIN-01 第 1 轮修复完成，最新候选 NSIS `554a8d75…`；`release_ready=false`，仍待主人 V5 双实机与受信签名验收） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3 第 5 轮 `80f815a9…`、整体第 5 轮 `dc4c559a…`（均 `delivery_matched=true`；上述报告基于 `d61f530`，不覆盖 V5-WIN-01 修复，待复审） |
+| 当前关联审查报告状态 | `M1.md`、`M2.md`、`M3.md` 与整批 `最新审查.md` 已合稿归档（第 5 轮全批代码与自动化项清零，14/14 `MECH-SEC-01` 误报，保留外部 V5 待核实）；V5-WIN-01 第 1 轮修复待主管派独立复审 |
+| 本轮改动摘要与人工前置 | V5-WIN-01 修复 `7cc43df`（4 文件：Rust 逐字路径归一化与资源根/工作目录防御、Worker 入口比较归一化、`verify-worker-bundle` 逐字入口回归）；新候选 NSIS `554a8d75…`（`NotSigned`，333,499,745 B）；待主人 V5 双实机/签名及推送合并授权 |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | 阶段 6 `NBot交付沉淀员`（wf-ship 模式 A：使用指南、发布/回滚与 V5 实机清单、经验回流三档提案）→ 主人最终验收与授权 |
-| 更新日期 | 2026-12-23 |
+| 下一轮续跑入口 | 主管安排 V5-WIN-01 第 1 轮修复定向独立复审 → 主人用新候选 `554a8d75…` 在双机覆盖升级复测（既有 `phase=pending` 绑定经 `/ticket` 自动转 `active`，无需清库）→ 最终验收与授权 |
+| 更新日期 | 2026-12-24 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
 
@@ -122,6 +122,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | E-M3-11 | `M3-ENG-06` / `M3-SPEC-07` | `installer-template.nsi` + `nbot-reinstall.nsh` + `worker_maintenance.rs` 升版提交边界与防改目录 | 同攻坚蓝图 → 第 2 轮实质回修（`2bcb29bb`） | `SetOutPath` 后移至 `PREINSTALL` 核验后；`VERIFYINSTALL`→`PREREGISTER` 快照→`WriteUninstaller`→`POSTINSTALL` 回读 `commit-install` 或完整回滚旧文件/旧卸载器/旧登记（fresh 失败保护用户预存文件且零登记）；统一探测跳过已有安装目录页并拒静默 `/D=` 改目录；Rust `102/102`、新候选 NSIS `50ebc169…` | `../desktop-bundled-worker-review/evidence/M3/R3-fe/README.md` |
 | E-M3-12 | `M3-ENG-02` / `M3-SPEC-06` | 第 4 轮复审触发 3 轮实质回修上限熔断 | 停机登记报主人（严禁擅自派第 4 轮） | 22/22 常规占用二次重试与回滚全过；仅源码审出两处双故障边缘：① `FINALIZE` 先注销注册表再删 `uninstall.exe`，若后者恰被占用会丢系统入口；② 首次安装写登记前崩溃、重试换另一目录时未绑定原目录可能对新目录执行 `/MIR`。已挂「需要你」卡片请主人拍板 | `M3-axis1-r4.md`、`M3-axis2-r4.md` |
 | E-M3-13 | `M3-ENG-02` / `M3-SPEC-06`、`M3-ENG-06` / `M3-SPEC-07` | 主人 `e1135` 书面特批第 4 轮极窄收口（5 文件 `89ba14cf`） | 第 4 轮特批实质回修（`M3-ENG-06/SPEC-07` 第 3 轮） | ① `FINALIZE` 暂存卸载器→先受检删卸载器/空目录→再注销登记（任一步失败补偿还原，用例 A/B 解锁沿 `UninstallString` 二次重试通过）；② `SwitchRecord` 绑定规范 `targetDir` 且 `PREINSTALL` 先恢复有效快照下的半写登记（用例 C 异目录 B 零触碰、用例 D/D2 双侧半写恢复、GUI 09c/09d 通过）；27/27 + GUI 4/4 + Rust `105/105` + 新 NSIS `4161a8e4…` | `../desktop-bundled-worker-review/evidence/M3/R4-fe/README.md` |
+| E-M3-14 | `V5-WIN-01` | M3/S15 V5 实机：Windows 发布版逐字路径致随包 Worker 静默退出 | 第 1 轮极窄根因修复（`7cc43df`，4 文件） | 根因：Tauri 2.13.1 `app.path().resource_dir()` 返回 `\\?\C:\...`，看护器原样传入 `node.exe`/`worker.mjs`，`cli.ts` 入口比较 `fileURLToPath(import.meta.url)` 与 `argv[1]` 不相等→不进 `main()`、静默 exit 0→壳进 `worker_exited` 退避、界面显示离线。修复：① `worker_supervisor.rs` 新增纯函数逐字路径归一化（`\\?\UNC\`→`\\`、`\\?\<盘符>:\`→`<盘符>:\`；归一化后 UTF-16 码元 ≥260 保留原前缀；其他逐字/畸形形态原样），在 `set_resource_dir`、`resolve_bundled_worker_launch`（含维护校验共用入口）、严格策略入口与 `production_storage_root`（`cwd`/`NBOT_HOME` 来源）统一应用；② `packages/worker/src/cli.ts` 入口比较前归一化两端逐字前缀，再按平台 `resolve` 与 Windows 大小写归一比较；③ `verify-worker-bundle.mjs` 自检新增标准/逐字入口 `ticket.request` 与逐字 `--nbot-self-check` 工作流回归。先红后绿：修复前旧随包 `worker.mjs` 以 `\\?\` 入口 exit 0 且无输出；修复后逐字入口与逐字 node+entry 均进入 `main()` 并发出 `ticket.request`，逐字自检 workflow 正常；`cargo test --locked` 113/113、Worker 全量 39 文件 267/267 + Web 定向 2 文件 37/37、`verify-worker-bundle` 404 文件/8 负例全过、新候选 NSIS `554a8d75…`（333,499,745 B，`NotSigned`，`nsis-inspect` PASS）。全局排查无第二处传给 Node/Worker 的 `\\?\` 路径源；`phase=pending` 升级后经 `/ticket` 自动激活并 hello 绑定节点，无需清库 | `../desktop-bundled-worker-review/evidence/V5-WIN-01/README.md` |
 
 ### 2.3 模块基线与审查索引
 

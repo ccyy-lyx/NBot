@@ -9,7 +9,7 @@
 > - 独立检查：`.docs/NBot/桌面端内置Worker与自动配对/审查/验收场景.md`（SHA-256 `E05265D3…BF6BC`）、`.docs/NBot/桌面端内置Worker与自动配对/审查/设计审查.md`（SHA-256 `BC8DEAE6…094A9`）
 > - 正式双轴报告：`../desktop-bundled-worker-review/审查/模块审查/M1.md`、`M2.md`、`M3.md`、`../desktop-bundled-worker-review/审查/最新审查.md`、`../desktop-bundled-worker-review/审查/最新提测.md`
 > 批次协议：`desktop-bundled-worker-auto` / `auto-review-v2` / `version=1` / `modules=[M1,M2,M3]` / `choice=standard` / 来源 `item 74 event e1075 (2026-12-22)`；完整选择原话见 `03` 文首。
-> 分支与版本：`feat/desktop-bundled-worker`；当前 HEAD `c91d97f731a9f6f13b423587229ee41a35cf3127`（只更新 `03` 记录）；代码终点 `89ba14cf2951154250f6b30adb1cd6b065495bc7`；相对 `origin/main`（`689aef73c60f9c6e876ee5247bb747db42e0208c`）领先 36 个提交。**尚未 `git push`、未合并 `main`、未触发 Android APK、未部署测试服或生产。**
+> 分支与版本：`feat/desktop-bundled-worker`；当前 HEAD 为记录 V5-WIN-01 修复的文档提交（代码终点 `7cc43df83dab9818d0e115c7127545679e8d94fa`，V5-WIN-01 第 1 轮极窄修复 4 文件；此前代码终点 `89ba14cf`）；相对 `origin/main`（`689aef73c60f9c6e876ee5247bb747db42e0208c`）领先 38 个提交。**尚未 `git push`、未合并 `main`、未触发 Android APK、未部署测试服或生产。**
 
 ---
 
@@ -18,18 +18,18 @@
 > ### 🔴 红灯阻断：本批不具备发布条件（`release_ready=false` / `ready=false` / `test_ready=false`）
 > 严禁把本卡当作发布放行。以下阻断项须全部核销后，才可由研发主管按原授权推进；生产部署每次仍须主人单独批准。
 >
-> 1. **外部 V5 未执行（实质阻断，唯一未核销审查门禁）**：受信代码签名证书与时间戳缺失；最新候选 `NBot_0.1.0_x64-setup.exe`（`4161a8e4…`）与 `nbot-desktop.exe` 均为 `NotSigned`；两台物理 Windows PC 的同包 G1–G3、托盘、运行中升级、失败回滚、断网卸载、独立 CLI 连续性均未执行。对应 `E-M1-02` / `M2-SPEC-05` / `M2-ENG-07`（同源），详见 §4。
+> 1. **外部 V5 尚未完成（实质阻断，唯一未核销审查门禁）**：V5 实机首轮发现 `V5-WIN-01`（Windows 发布版 `resource_dir()` 返回 `\\?\C:\...` 逐字路径，致随包 `worker.mjs` 静默 exit 0），已按第 1 轮极窄根因修复（`7cc43df`）并重编候选 `554a8d75…`；受信代码签名证书与时间戳仍缺失，最新候选 `NBot_0.1.0_x64-setup.exe`（`554a8d75…`）与 `nbot-desktop.exe` 均为 `NotSigned`；两台物理 Windows PC 需用新候选复测 G1–G3、托盘、运行中升级、失败回滚、断网卸载、独立 CLI 连续性。对应 `E-M1-02` / `M2-SPEC-05` / `M2-ENG-07`（同源），详见 §4。
 > 2. **人工验收未完成（实质阻断）**：`03` 六态账本共 15 片，全部仍为 `自测通过`（`已验收 0` / `待人工测试 0` / `进行中 0` / `待开工 0` / `受阻 0`）；主人未执行最终验收，尚无切片进入 `待人工测试`。
 > 3. **`handoff_audit.py` 机械门禁全部为 false（真实告警 + 格式不兼容并存）**：`review_gates` 为 `{模块: M1/M2/M3 全 false, 整体: false, 合并: false, 测试部署: false}`；`warnings` 含 4 份未跟踪 Tauri 生成 schema（脏工作区）、36 条宽口径脱敏告警、1 条上游模板 `TODO` 注释、事件表无法被新版协议机器解析（`E-M1-01`）、M1/M2/M3/整体合并报告被脚本判 `unknown`、计划与审查材料分属不同目录、15 片未验收/未待人工测试等。逐条原样见 §5。
 > 4. **文档与口径缺口**：`03` §2.4 质量与耗时表只有「设计提前发现」列有值，其余列为空（脚本 `metrics` 对应项均为 null）；`02` §6.5 关于「失败保留原库、原数据代」的旧表述尚未回写为 `03` §5 已拍板的 S21 对齐口径；`03` §2.2 逐问题事件表是叙事格式，不能被新版脚本作为事件消费。
 >
-> **可以确认、但不得越界的结论**：M1、M2、M3 与整体（107 路径）在 `standard` 档的独立双轴审查中，**代码与自动化项 100% 清零（0 阻塞 / 0 必须修复）**；整体 14/14、M1 13/13、M2 1 条、M3 0 条 `MECH-SEC-01` 命中已逐条回源确认为误报；R4-fe 在最终未签名候选上通过真实生成脚本流程 27/27、GUI 4/4、Rust 105/105、V1 三项与包校验。**但双轴正式结论仍带外部 V5 待核实项（不通过），且机械门禁与人工验收均未通过，故本批只能停在阶段 6 交付沉淀，继续保留 `release_ready=false`。**
+> **可以确认、但不得越界的结论**：M1、M2、M3 与整体（107 路径）在 `standard` 档的独立双轴审查中，**代码与自动化项 100% 清零（0 阻塞 / 0 必须修复）**；整体 14/14、M1 13/13、M2 1 条、M3 0 条 `MECH-SEC-01` 命中已逐条回源确认为误报；R4-fe 在未签名候选上通过真实生成脚本流程 27/27、GUI 4/4、Rust 105/105、V1 三项与包校验；V5 实机首轮发现 `V5-WIN-01` 后已第 1 轮极窄修复并重编候选 `554a8d75…`（先红后绿：Rust 113/113、Worker 全量 267/267 + Web 定向 37/37、`verify-worker-bundle` 8 负例 + 逐字入口回归、`nsis-inspect` PASS），当前范围 108 路径待定向复审。**但双轴正式结论仍带外部 V5 待核实项（不通过），且机械门禁与人工验收均未通过，故本批只能停在阶段 6 交付沉淀，继续保留 `release_ready=false`。**
 
 ### 0.1 仓库快照（`handoff_audit.py` 与 `git` 实查）
 
 | 角色 | 仓库目录 | 当前分支 | HEAD | 工作区状态 | 相对基线 |
 | --- | --- | --- | --- | --- | --- |
-| 全栈 Monorepo（Hub + Web + Tauri 桌面端 + Worker + 共享契约） | `.` | `feat/desktop-bundled-worker` | `c91d97f731a9…` | ⚠️ 存在未提交改动：Stage 0 运行时为 4 份**未跟踪**生成物 `apps/desktop/src-tauri/gen/schemas/{acl-manifests,capabilities,desktop-schema,windows-schema}.json`；已跟踪修改 0。本卡落盘后 `git status` 会另含本卡自身（未提交，留待主管按授权提交） | `origin/main` = `689aef73c6…`（领先 36 提交）；审计实际比较基线取 `03` §2.3 的 M1 起点 `697eec828b…`（领先 35 提交）；`merge-base(origin/main, HEAD)` = `689aef73c6…` |
+| 全栈 Monorepo（Hub + Web + Tauri 桌面端 + Worker + 共享契约） | `.` | `feat/desktop-bundled-worker` | 文档提交（父 `7cc43df`） | ⚠️ 存在未提交改动：4 份**未跟踪**生成物 `apps/desktop/src-tauri/gen/schemas/{acl-manifests,capabilities,desktop-schema,windows-schema}.json`；已跟踪修改 0 | `origin/main` = `689aef73c6…`（领先 38 提交）；审计实际比较基线取 `03` §2.3 的 M1 起点 `697eec828b…`（领先 37 提交）；`merge-base(origin/main, HEAD)` = `689aef73c6…` |
 
 - **涉及 SQL 脚本**：`apps/server/drizzle/0058_worker_device_bindings.sql`（仅此一份；`03` §1.2 约定为可重复执行、只扩展）。
 - **模块起点**：M1 `697eec828bcada5a8ee836d8da18325d844377ca`；M2 `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd`；M3 `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19`。
@@ -44,7 +44,8 @@
 | M3 | `../desktop-bundled-worker-review/审查/模块审查/M3.md` | 第 5 轮定向复审（第 1 轮完整 + 第 2～4 轮见 `M3-axis*-r*.md`） | `d61f5300e815…` | 36 路径；指纹 `80f815a9d535…`；`delivery_matched=true` | 轴 1 `通过`（0/0/0，`M3-SPEC-06/07` 核销）；轴 2 不通过（0 阻塞 / 1 重要 待核实 `M2-ENG-07`，`M3-ENG-02/06` 已核销）；`MECH=0`；第 4 轮曾因 `M3-ENG-02/M3-SPEC-06` 第 3 次实质回修未过触发熔断（`E-M3-12`），主人 `e1135` 书面特批第 4 轮极窄收口（5 文件 `89ba14cf`）后第 5 轮清零 |
 | 整体 | `../desktop-bundled-worker-review/审查/最新审查.md` | 第 5 轮定向复审（第 1～4 轮见 `整体-axis*-r*.md`） | `d61f5300e815…` | 107 路径（含 4 未跟踪 schema）；指纹 `dc4c559a1b6c…`；`delivery_matched=true`；contract `8921c0f2…` | 全批代码与自动化项清零；轴 1 不通过（0 阻塞 / 1 重要 待核实 `M2-SPEC-05`），轴 2 不通过（0/1/0 待核实 `M2-ENG-07`）；`MECH-SEC-01` 14/14 误报；建议进入阶段 6 交付沉淀并保留 `release_ready=false` |
 
-- **旧版/合并报告处理说明**：上述报告为“双轴分稿合并”的详细叙事格式；其 `审查快照` 指纹经本角色只读重算全部一致（见 §5.4），且当前 `contract_digest`、工作区摘要、HEAD 审查记录更新均与第 5 轮快照一致。但脚本 `review_records.py` 不能解析该格式，机械状态按 `unknown` 保留，**本卡不以人工重算替代脚本通过**。
+- **旧版/合并报告处理说明**：上述报告为“双轴分稿合并”的详细叙事格式；其 `审查快照` 指纹经本角色只读重算全部一致（见 §5.4），且当时 `contract_digest`、工作区摘要、HEAD 审查记录更新均与第 5 轮快照一致。但脚本 `review_records.py` 不能解析该格式，机械状态按 `unknown` 保留，**本卡不以人工重算替代脚本通过**。
+- **V5-WIN-01 第 1 轮修复不在上述第 5 轮审查快照内**：代码终点由 `89ba14cf` 前进到 `7cc43df`（4 文件：`worker_supervisor.rs`、`cli.ts`、`workerDeviceConnection.test.ts`、`verify-worker-bundle.mjs`），整体范围由 107 增至 108 路径（含本卡 `04`）。既有双轴结论仅对旧快照有效；V5-WIN-01 修复待主管按受影响范围派独立定向复审，`release_ready=false` 保持不变。
 - **模块报告之外的关键证据**：`../desktop-bundled-worker-review/evidence/M3/S13/07-m3-api-samples.md`、`evidence/M3/S15/README.md`（29 AC / 9 DR / G1–G3 映射）、`evidence/M3/R4-fe/README.md`。
 
 ---
@@ -124,15 +125,15 @@
 
 | 产物 | 路径（相对工作区根；构建产物已被 `.gitignore` 忽略） | 字节数 | SHA-256 | Authenticode / 说明 |
 | --- | --- | ---: | --- | --- |
-| NSIS 安装包（最终候选） | `apps/desktop/src-tauri/target/release/bundle/nsis/NBot_0.1.0_x64-setup.exe` | 333,507,219 | `4161a8e47696bef10267490ac8798048a57e125ccdb0e52af6f18703d8b63f02` | **NotSigned**（本角色重算哈希一致；未签名，V5 待签） |
-| 桌面主程序 | `apps/desktop/src-tauri/target/release/nbot-desktop.exe` | 15,550,976 | `904bdcd391dbe37efcde3c4b92bbfd01d03cd09dff8bf573bc12452eec947aa8` | **NotSigned**（本角色重算哈希一致） |
+| NSIS 安装包（最新候选，含 V5-WIN-01 修复 `7cc43df`） | `apps/desktop/src-tauri/target/release/bundle/nsis/NBot_0.1.0_x64-setup.exe` | 333,499,745 | `554a8d75bd06c1f2e66455f6e00f340a2aeb72d1c4ac71eb9c99e845c1079423` | **NotSigned**（本角色重算哈希一致；未签名，V5 待签） |
+| 桌面主程序 | `apps/desktop/src-tauri/target/release/nbot-desktop.exe` | 15,547,904 | `7b142cafa4a54ef5172ce50dbdc4dd1d1c1d8411346c422235dfb7f3222ec543` | **NotSigned**（本角色重算哈希一致） |
 | 随包 Node（便携） | `apps/desktop/src-tauri/dist/resources/worker/node.exe` | 91,081,032 | `48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e` | **Valid**：CN=OpenJS Foundation；Issuer CN=Microsoft ID Verified CS EOC CA 03；时间戳 CN=Microsoft Public RSA Time Stamping Authority；版本 `v24.24.0` |
-| 随包 Worker 入口 | `apps/desktop/src-tauri/dist/resources/worker/worker.mjs` | 1,066,672 | `ef446c7d5386c63b6e4b985acf97f4feb6b6e73ceacb85ecfe55285ea54aa57e` | ESM 单入口（含 Claude manifest 内联、Cursor 固定子模式、内置工作流等资源由清单约定） |
-| 随包清单 | `apps/desktop/src-tauri/dist/resources/worker/bundle-manifest.json` | 93,713 | `fc64efb4244b5634b3935781015ce648abf2437767a43a1f0e037ddb6cfa0ae0` | 404 个文件 / 112,086,430 B 的逐文件摘要清单 |
-| 最终生成的 NSIS 脚本 | `apps/desktop/src-tauri/target/release/nsis/x64/installer.nsi` | 166,585（1,558 行） | `5e7ea38f1578b46fbd425d4cbd45676f7f9272a9e4cd3fbe176e8a8cff12c070` | 本角色重算哈希与行数一致；静态核对与 405/405 资源/删除对账见 R4-fe |
+| 随包 Worker 入口 | `apps/desktop/src-tauri/dist/resources/worker/worker.mjs` | 1,067,370 | `b8ada57e55b2c14dd9e1f620e5ccf5a7277d254f3bca5b4a1b9119687507ca73` | ESM 单入口（含 V5-WIN-01 入口归一化；Claude manifest 内联、Cursor 固定子模式、内置工作流等资源由清单约定） |
+| 随包清单 | `apps/desktop/src-tauri/dist/resources/worker/bundle-manifest.json` | 93,713 | `6ba34db2fb8b4483ff989bd5c2a356df9b52e8621427efe0ce97f47f1bcaccb6` | 404 个文件 / 112,087,128 B 的逐文件摘要清单（摘要已编入 `nbot-desktop.exe`） |
+| 最终生成的 NSIS 脚本 | `apps/desktop/src-tauri/target/release/nsis/x64/installer.nsi` | 166,585（1,558 行） | `86fc05d40e3d3a8824c6497eff6dfb472a655a221458b03bfbeee43be98d2bad` | 本角色重算哈希与行数一致；静态核对与 405/405 资源/删除对账见 `evidence/V5-WIN-01/`（R4 模板/钩子未改动） |
 | 安装器定制源文件 | `apps/desktop/src-tauri/windows/{installer-template.nsi,installer-hooks.nsh,nbot-reinstall.nsh}` | — | 见 `evidence/M3/R4-fe/README.md` §1 | 已由 R4 提交 `89ba14cf` 定稿，未再改动 |
 
-- **旧候选均已作废，不得用于验收**：S5 `7416f2e5…`、S12 `1a9d7a7e…`、S15 `351d6ac3…`、R1 `aecf8152…`、R2 `823b3eea…`、R3 `50ebc169…` 等均被最终 R4 候选 `4161a8e4…` 取代。**签名会改变文件字节**：V5 必须对签名后的新候选重新记录字节数与 SHA-256，并绑定全部实机证据，不能沿用 `4161a8e4…` 作为已签名包哈希。
+- **旧候选均已作废，不得用于验收**：S5 `7416f2e5…`、S12 `1a9d7a7e…`、S15 `351d6ac3…`、R1 `aecf8152…`、R2 `823b3eea…`、R3 `50ebc169…`、R4 `4161a8e4…` 均被 V5-WIN-01 候选 `554a8d75…` 取代。**签名会改变文件字节**：V5 必须对签名后的新候选重新记录字节数与 SHA-256，并绑定全部实机证据，不能沿用 `554a8d75…` 作为已签名包哈希。
 
 ### 2.2 双轴审查指纹总账（`standard` / `auto-review-v2`）
 
@@ -143,20 +144,21 @@
 | M3 | 5 | 0 阻塞 / 0 必须修复 | `80f815a9d535dd2b6e960fd2422a87a626bf3c8d7451db7699e4d431b394e396` | `M2-ENG-07`（V5，结转） |
 | 整体 | 5 | 0 阻塞 / 0 必须修复；107 路径；`delivery_matched=true` | `dc4c559a1b6cbd59538aa64a64a0d2d210713e58b016d1e3b27d92934e604658` | `M2-SPEC-05` / `M2-ENG-07`（V5） |
 
-- 当前 `contract_digest` `8921c0f209c406ca1d9813ff5832dd5c06f3478c4e15a106820bcf2cedf55ae6` 与 M3/整体第 5 轮快照一致；当前工作区摘要 `6a70631b5de6605429c5ecb182081e3f80aa305999a3cd1130ce876e2ab7264e` 与第 5 轮快照一致；当前 HEAD 相对第 5 轮快照 HEAD `d61f530` 的增量仅改 `03` 记录（`only_review_updates=true`）。
+- 当前 `contract_digest` 仍为 `8921c0f209c406ca1d9813ff5832dd5c06f3478c4e15a106820bcf2cedf55ae6`（V5-WIN-01 只改 `03` §2.2 运行记录，不改契约段）；当前 HEAD 相对第 5 轮快照 HEAD `d61f530` 新增代码修复 `7cc43df`（4 文件）与文档记录，工作区摘要已变化（`only_review_updates=false`），第 5 轮双轴报告不覆盖新提交，须按 V5-WIN-01 受影响范围定向复审后再议发布。
 - 机械复核：M1 13/13、M2 第 2 轮 1/1、M3 第 5 轮 0、整体 14/14 `MECH-SEC-01` 均逐条回源为“登录态字段/内存传递/测试夹具”类误报（详见各报告）。
 
 ### 2.3 自动化与静态验证新鲜证据
 
 | 证据批次 | 对应候选 | 实测结果（原始日志路径见证据 README） |
 | --- | --- | --- |
+| **V5-WIN-01 第 1 轮修复（`7cc43df`，候选 `554a8d75…`）** | `554a8d75…` | 先红后绿：修复前旧随包 `worker.mjs` 以 `\\?\` 入口（含逐字 `node.exe`+入口）静默 exit 0、无输出；修复后标准与逐字入口均进入 `main()` 并发出 `ticket.request`，逐字 `--nbot-self-check` 工作流正常；`cargo test --locked` **113/113**（14 unit + 27 execution + 38 maintenance + 34 pairing，含新增 2 单测）；Worker 全量 **39 文件 / 267 用例** + Web 定向 **2 文件 / 37 用例** = 41 文件 / 304 passed；`verify-worker-bundle` 静态 404 文件 / 112,087,128 B + 自包含实测 + **8/8** 负例 + Windows 逐字入口回归；`nsis-inspect` PASS（405/405 资源与删除对账，模板/钩子未改）；`npm run typecheck` / `lint` / `build` 退出 0；`git diff --check 697eec8..HEAD` 退出 0；脱敏 0 命中。证据：`evidence/V5-WIN-01/README.md` |
 | **R4-fe（最终候选 `4161a8e4…`，`89ba14cf`）** | `4161a8e4…` | 真实生成 `installer.nsi` 的 `Section Install`/`Section Uninstall` 流程 **27/27**（原 22 + 新增 A 卸载器被锁二次重试、B RMDir 失败补偿还原二次重试、C 首装中断换目录 B 零触碰回 A 成功、D/D2 双侧半写登记恢复）；GUI 页面回调 **4/4**（09a–09d）；`cargo test --locked` **105/105**（12 unit + 25 execution + 36 maintenance + 32 pairing）；`npm run typecheck` / `lint` / `build` 均退出 0；`verify-worker-bundle` 静态 404 文件 / 112,086,430 B + 自包含实测 + **8/8** 负例；`nsis-inspect` PASS（405/405 资源与删除对账、失败补偿顺序、`targetDir` 绑定、页面自包含）；`git diff --check 697eec8..HEAD` 退出 0；提交/证据脱敏扫描 secret hits=0、非回环 IPv4=0 |
 | **S15（最终整批回归，候选 `351d6ac3…`）** | `351d6ac3…`（R4 前 5 文件安装器改动之前） | 隔离 PG16.13：`codeAttentionVisits` **22/22**（含 100,000 规模；S20 读耗时峰值 674 ms < 2500 ms 原阈值未改）、`workerDeviceMatrix` **8/8**（G1/G2/G3/DR-06 等）、`workerDeviceRestore` **6/6**、`codeAttentionProtocol` **11/11**、`codeAttentionCompatibility` **45/45**；核心服务端 suites 合计 84 passed（含 `workerDevicePairing` 22、`workerDeviceConnections` 25 等）+ `codeDispatchMigration` 6/6 + `auth` 2/2；Rust **92/92**、Worker **39/39**、Web **75 文件 / 785 用例**；V1 三项退出 0。**29 AC / 9 DR / G1–G3** 自动化与隔离真库映射见 `evidence/M3/S15/README.md` §5；所有真实双机、签名、默认防护项归入“待 V5 实机” |
 | **S13（迁移/恢复/退版往返）** | `0057` 旧基线 `689aef7` 与 `0058` 新应用 | 真实旧 0057 应用 → 0058 → 受控退回旧 0057 → 再升 0058：5 条旧输入全部入台账并保留原键/正文（未发封 `canceled`，可能已发标未确认，终态保留）；旧键直发 `409`/队列 `canceled` 且零派发；回退期旧应用新写入合规键正常执行、旧键零派发；再升级新增 2 条分类且带归属新格式行不被误封；旧 0057 应用拒收 0058 逻辑备份 `422` 且原库原代不动，恢复旧 0057 逻辑备份 `200` 且 0058 表保留、可用设备凭证 0；原生 0058/0057 归档恢复、`parseToc` 触发器白名单与 `RestoreSqlPolicy` 正反例全过（详见 `evidence/M3/S13/07-m3-api-samples.md`） |
 | **S5 / S12 / S14 等前期切片** | 既有候选 | 见 `03` §2.1 各片证据索引与 `../desktop-bundled-worker-review/evidence/M{1,2,3}/`；均已被后续更强证据覆盖或结转，仅作历史链留存 |
 
-- **结果解释与边界**：R4 只改了 5 个安装器/维护相关文件（NSIS 脚本、`worker_maintenance.rs` 及测试），未改 `apps/server` 与 `apps/web`；因此 S15 的 PG16 服务端与 Web 回归仍适用于最终生产代码，R4 在最终候选上重跑了 Rust、V1、NSIS 真实流程、GUI、包校验与静态核对。**但“29 AC / 9 DR / G1–G3 同一签名候选 + 两台物理 Windows PC”的最终组合证据尚未取得——正是 §4 的 V5 待核销项。**
-- **新鲜度风险**：全部审查报告基于 `d61f530`，当前 HEAD `c91d97f` 仅多一笔 `03` 记录提交，契约摘要未变；若后续再改 `01`/`02`/`03` 契约、验收场景、设计审查或业务源码，必须重新预检并追加审查，不得沿用本卡结论。
+- **结果解释与边界**：R4 只改了 5 个安装器/维护相关文件（NSIS 脚本、`worker_maintenance.rs` 及测试），未改 `apps/server` 与 `apps/web`；V5-WIN-01 修复只改 Windows 路径处理与 Worker 入口比较（4 文件），未改 `apps/server`、`apps/web` 业务逻辑与安装器脚本。**但“29 AC / 9 DR / G1–G3 同一签名候选 + 两台物理 Windows PC”的最终组合证据尚未取得——正是 §4 的 V5 待核销项。**
+- **新鲜度风险**：M1/M2/M3/整体第 5 轮审查报告基于 `d61f530`；V5-WIN-01 修复 `7cc43df` 后代码与打包产物已变化，必须按受影响范围重新独立复审并重新核对交付范围，不得沿用旧结论。若后续再改 `01`/`02`/`03` 契约、验收场景、设计审查或业务源码，必须重新预检并追加审查。
 
 ---
 
@@ -232,13 +234,15 @@
 
 **其余项均已在代码/自动化层面核销，不再挂在交付尾巴**：`ENG-01`（补登记）、M2 `M2-SPEC-01～04` / `M2-ENG-01～06`、M3 `M3-SPEC-01～05` / `M3-ENG-01～06` / `M3-ENG-02/06` 等（含 `E-M3-01～13` 事件链）。已核销记录的复盘与根因回填见 §6 与附录 B。
 
+> **V5-WIN-01 第 1 轮极窄修复（2026-12-24，`7cc43df`，新候选 `554a8d75…`）**：V5 实机首轮发现 Windows 发布版 `resource_dir()` 为 `\\?\C:\...` 逐字路径，随包 `worker.mjs` 入口比较不相等静默 exit 0；已修复并重编候选，先红后绿与全量回归见 `../desktop-bundled-worker-review/evidence/V5-WIN-01/README.md`。该修复待主管派独立定向复审，并由主人用新候选完成双机复测；`E-M1-02` 仍未核销，`release_ready=false` 不变。
+
 ### 4.2 主人可直接勾选的实操步骤
 
 > 说明：以下为 `E-M1-02` / `M2-SPEC-05` / `M2-ENG-07` 的 V5 拆解清单。**任何一项都不能用开发目录运行、模拟壳、关闭防护、仅查版本或单机结果顶替**。每项完成后保存脱敏证据（建议目录 `../desktop-bundled-worker-review/evidence/M3/S15/V5-<日期>/`）。
 
 #### A. 签名、分发与测试环境准备
 
-- [ ] **A1 受信代码签名与时间戳**：用受信代码签名证书对最终 `NBot_0.1.0_x64-setup.exe` 与 `nbot-desktop.exe` 签名（含时间戳服务）；用 `Get-AuthenticodeSignature` 核验两者 `Status=Valid`，记录发行者（Subject）、证书链（Issuer）、有效期与时间戳主体；**重新计算并记录签名后候选的字节数与 SHA-256**（原 `4161a8e4…` 只代表未签名版）。
+- [ ] **A1 受信代码签名与时间戳**：用受信代码签名证书对最终 `NBot_0.1.0_x64-setup.exe` 与 `nbot-desktop.exe` 签名（含时间戳服务）；用 `Get-AuthenticodeSignature` 核验两者 `Status=Valid`，记录发行者（Subject）、证书链（Issuer）、有效期与时间戳主体；**重新计算并记录签名后候选的字节数与 SHA-256**（原 `4161a8e4…` 与 V5-WIN-01 候选 `554a8d75…` 均只代表未签名版；当前待签的是 `554a8d75…`）。
 - [ ] **A2 下载来源标记**：按真实分发途径（浏览器下载/网盘/下载页）取回签名候选，确认文件带 Mark-of-the-Web（文件属性显示“来自其他计算机”/Zone.Identifier），记录下载来源、文件名、字节数与 SHA-256。
 - [ ] **A3 两台物理 Windows PC**：准备 **A（书房）与 B（客厅），设置成相同主机名**；至少 A 为干净样本：无系统 Node、无源码、无全局 npm 模块、无 Worker 环境变量、无外部编程助手、尽量未预装 WebView2；B 可预配一个已授权工作区与外部助手用于标记任务；准备隔离 Hub A/B、独立 CLI 及一个版本不匹配的 Worker 对照样本。
 - [ ] **A4 默认防护开启**：全程保持默认 Defender 与 SmartScreen 开启；记录首装、运行中升级、替换失败恢复、断网卸载时的实际拦截/提示（含“仍要运行/允许”操作与提示文字）；**关闭防护或加排除项得到的结果不算 V5 证据**。如遇拦截，记录提示并判断应走“可信候选”还是“修复安装包”。
@@ -247,6 +251,7 @@
 
 - [ ] **B1 签名首装**：普通用户双击安装器（`currentUser`，无需管理员）；观察 UAC/签名发行者显示；完成后打开桌面，未登录时应显示“需主人登录/主人登录”，本机无托管 Worker 进程，中枢无新设备登记（AC-002）。
 - [ ] **B2 主人登录自动配对上线**：主人登录当前中枢，展开原电脑状态浮层：先显示“正在连接”或离线待确认，**中枢确认本机后**才显示本机在线；记录中枢名称、本机安装编号、主机名、最后确认时间；检查中枢仅登记 1 条对应安装；无系统 Node 也能上线（AC-001）；无外部助手也能上线，记录安装前后软件/进程清单（AC-029）。
+- [ ] **B2b 覆盖升级兼容既有 `phase=pending` 绑定**：若中枢已有本机 `phase=pending` 绑定（此前挑战与签发 200/201 成功、本地保留原 `credential.dpapi`/`device-identity.json`），直接用新候选覆盖升级并登录；核对首次 `/ticket` 将该绑定激活为 `active`、`worker.hello` 绑定节点并上线，**无需清库或重新配对**。若绑定已撤销/数据代变化，应按既有提示由主人重新配对，不得绕过。
 - [ ] **B3 组件缺失/损坏与修复**：在隔离样本或临时拷贝中分别移除/篡改随包 Worker 或资源后启动，应提示“修复桌面安装包”且保持未上线；用完整签名包修复后再登录确认上线（AC-021）。不要破坏在用的唯一安装。
 - [ ] **B4 版本不兼容对照**：用不匹配握手版本的样本连接，确认提示更新、未上线；换回合规签名包后上线（AC-020），拒绝前后登记无副作用。
 - [ ] **B5 安全保存失败**（AC-022）：在隔离 Windows 用户/环境中让本机安全存储写入或回读失败，确认保持未上线、无明文回退、日志/配置/提示不含设备凭证；恢复存储后按当前身份重新核验并配对。若本环境难以构造，记录“未执行+原因”，不得记通过。
@@ -285,6 +290,8 @@
 ---
 
 ## 5. `handoff_audit.py` 真实运行输出摘要（原样执行，不隐瞒、不篡改）
+
+> **快照说明**：本节为阶段 6 交付时（HEAD `c91d97f`，V5-WIN-01 修复前）的原样输出摘要，保留不改写；V5-WIN-01 修复 `7cc43df` 后当前候选与范围见 §2.1/§2.3，`release_ready=false` 与外部 V5 待核销状态不变，正式复审与门禁须在新 HEAD 上重新运行。
 
 ### 5.1 运行命令与退出码
 
@@ -365,7 +372,7 @@ C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/
 
 - 01 / 02 / 验收场景 / 设计审查 四份文件的 SHA-256 与 `03` 文首锁定值逐字一致。
 - 逐份抽取 `审查快照` JSON 重算 `fingerprint`：M1（`fc0685ea…`）、M2 第 2 轮（`1513b488…`）、M3 第 5 轮（`80f815a9…`）、整体第 5 轮（`dc4c559a…`）全部 `fp_ok=true`。
-- 当前 `contract_digest` = `8921c0f209c406ca1d9813ff5832dd5c06f3478c4e15a106820bcf2cedf55ae6`，与 M3/整体第 5 轮快照一致；当前工作区摘要 = `6a70631b5de6605429c5ecb182081e3f80aa305999a3cd1130ce876e2ab7264e`，与第 5 轮快照 `dirty` 一致；`only_review_updates(d61f530..c91d97f)=true`（该提交只改 `03` 且 `plan_contract` 未变）。
+- 阶段 6 交付时（HEAD `c91d97f`）复核：`contract_digest` = `8921c0f209c406ca1d9813ff5832dd5c06f3478c4e15a106820bcf2cedf55ae6`，与 M3/整体第 5 轮快照一致；当时工作区摘要 = `6a70631b5de6605429c5ecb182081e3f80aa305999a3cd1130ce876e2ab7264e`，与第 5 轮快照 `dirty` 一致；`only_review_updates(d61f530..c91d97f)=true`。V5-WIN-01 修复（`7cc43df`）后 `contract_digest` 仍为 `8921c0f2…`（本轮只改 `03` §2.2 运行记录，不改契约段），工作区摘要与 `implementation` 已随新提交变化，旧审查快照不覆盖新提交，待定向复审（见 §0.2 与 §2.2）。
 - M1 快照 `scope` 为 `"range"`（非 `"M1"`），且缺 `auto_code_review`、`implementation`、`delivery_matched` 字段；即使修好合并格式，M1 报告仍需按新版快照补全才能通过 `verify_scope`。
 - 工具层另有一处会影响后续补核：`contract_digest` 的 glob 会把 `.docs/NBot/` 下**所有批次**的 `01-*.md`（11 份）与 `02-*.md`（23 份）纳入摘要，而非仅本批两份；本批当前一致只因这些文件自第 5 轮以来未变，任何老批次 `01`/`02` 改动都会令本批快照判 stale。同类问题已并入 §6 G-09。
 - **命名提醒**：本文件按派单命名为 `04-NBot-桌面端内置Worker与自动配对-交付与交接卡.md`；脚本 `review_scope.is_review_output` 只把 `04-…-交付说明.md` 识别为审查输出。若主管将其作为新提交落在本分支，未来 `preflight`/`handoff_audit` 会视该提交为“非审查记录更新”，可能令整体快照判 stale；建议在 V5 收口后提交，或一并在 G-09 工具完善中纳入该命名模式。**本角色未执行任何 `git add` / `git commit`，把提交留给主管按授权处理。**
@@ -476,7 +483,8 @@ C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/
 
 | 来源与原编号 | 状态 | 说明 / 跟进 |
 | --- | --- | --- |
-| `E-M1-02` / `M2-SPEC-05` / `M2-ENG-07` | **未核销（延期至 V5）** | 见 §4；负责人、时机、验证与撤回条件见 §4.1 |
+| `E-M1-02` / `M2-SPEC-05` / `M2-ENG-07` | **未核销（延期至 V5）** | 见 §4；负责人、时机、验证与撤回条件见 §4.1；V5 实机首轮发现 `V5-WIN-01` 已修复（`7cc43df`），仍需双机复测与签名 |
+| `V5-WIN-01`（V5 实机首轮发现） | 第 1 轮极窄修复完成，待定向复审与双机复测 | `7cc43df`（4 文件）；新候选 `554a8d75…`；先红后绿与全量证据 `evidence/V5-WIN-01/` |
 | `E-M3-12`（`M3-ENG-02`/`M3-SPEC-06`）熔断 | 已由主人特批解锁并核销 | 第 4 轮极窄收口 `89ba14cf`（5 文件），第 5 轮双轴核销 |
 | `M3-SPEC-06/07`、`M3-ENG-02/06` | 已核销 | R4-fe 用例 A/B/C/D/D2 + GUI 09c/09d + Rust 105/105；证据 `evidence/M3/R4-fe/` |
 | `M2-ENG-08`（`gen/schemas` 建议） | 保留建议 | 建议纳入 P-03 基线处理；不影响功能 |
