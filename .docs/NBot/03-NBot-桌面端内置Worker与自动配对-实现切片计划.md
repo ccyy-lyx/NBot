@@ -86,13 +86,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M3` 第 1 轮回修完成（后端 `5df7b3cf` + 安装器/Rust `7c2fcf3a`，新候选 NSIS `aecf8152…`），已对齐 `M3-SPEC-04`/`M3-ENG-04` 与既有 S21 防重放契约；待 M3 + 整体 第 2 轮独立双轴定向复审 |
-| 当前验收状态 | `进行中`（待 M3 + 整体 第 2 轮复审 + 阶段 6 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人验收） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3/整体第 2 轮待锁定 |
-| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 1 轮不通过分稿已保留，待第 2 轮定向复审 |
-| 本轮改动摘要与人工前置 | 含 R1 后端 3 文件、安装器/Rust 4 文件及新候选 NSIS `aecf8152…`（`NotSigned`）；V5 双实机与签名留主人验收 |
+| 最近停机模块与切片 | `M3` 第 2 轮极窄回修完成（`e62e9560`，4 安装器文件：卸载全程持锁至 `POSTUNINSTALL` + 定制非破坏性 GUI 升版模板；新候选 NSIS `823b3eea…`）；待 M3 + 整体 第 3 轮独立双轴定向复审 |
+| 当前验收状态 | `进行中`（待 M3 + 整体 第 3 轮复审 → 阶段 6 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人验收） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3/整体第 2 轮 `f287da57…`/`7d27c187…`、第 3 轮待锁定 |
+| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 2 轮仅余安装器 2 阻塞，现已回修待第 3 轮复审 |
+| 本轮改动摘要与人工前置 | 含 R2 安装器 4 文件（`e62e9560`）与新候选 NSIS `823b3eea…`（`NotSigned`）；V5 双实机与签名留主人验收 |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | M3 + 整体 第 2 轮双轴定向复审 → 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
+| 下一轮续跑入口 | M3 + 整体 第 3 轮双轴定向复审（核销 `M3-SPEC-03/ENG-02`、`M3-ENG-06`）→ 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
 | 更新日期 | 2026-12-23 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
@@ -116,6 +116,8 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | E-M3-05 | `M3-SPEC-03` / `M3-ENG-02` | `main.rs` / `installer-hooks.nsh` 维护锁、启动门禁与原子切换顺序 | 第 1 轮实质回修（`7c2fcf3a`） | 普通壳启动参与维护锁并拦截 `prepared`/`replacing`/损坏态；原子写状态、先验证预停再替换、卸载持锁至清理完；Rust `96/96`、新 NSIS `aecf8152…`（405 资源/8 负例） | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
 | E-M3-06 | `M3-ENG-05` | `worker_maintenance.rs:1514` EOF 多余空行 | 建议清理（计 0 次实质回修） | 已清理，`git diff --check 697eec8..HEAD` 退出 0 | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
 | E-M3-07 | `M3-SPEC-04` / `M3-ENG-04` | `backupService.ts` 逻辑恢复切换后失败推进 `dataEpoch` | 已拍板对齐既有 S21 防重放契约（计 0 次代码回修） | 区分「切换前预检 422 拒绝：保原库与原代」vs「排空进入替换阶段后失败 500：业务数据全回滚，保留既有 S21 推进新代防旧会话重放（代价是失败后须重登）」；见 `03 §5` | `codeAttentionCompatibility.integration.test.ts:3955` |
+| E-M3-08 | `M3-SPEC-03` / `M3-ENG-02` | `installer-hooks.nsh` + `installer-template.nsi` 卸载全流程持维护锁 | 第 2 轮实质回修（`e62e9560`） | `PREUNINSTALL` 持锁贯穿 `Section Uninstall` 删除主程序/405 资源/目录（失败即 Abort），`POSTUNINSTALL` 验净后清理专属资料并逐项检查返回值，最后删锁文件释放；6 项真实卸载探针 P1–P5 全阶段阻断普通壳重开 | `../desktop-bundled-worker-review/evidence/M3/R2-fe/README.md` |
+| E-M3-09 | `M3-ENG-06` | `tauri.conf.json` + `installer-template.nsi` + `nbot-reinstall.nsh` 非破坏性 GUI 升版 | 第 1 轮实质回修（`e62e9560`） | 替换默认 `pages/reinstall.nsh`，定制页零 `Exec`/破坏卸载，所有 GUI 升版统一经 `PREINSTALL` 备份→`POSTINSTALL` 校验或完整回滚（407 文件哈希还原）；新候选 NSIS `823b3eea…`（405 资源/8 负例） | `../desktop-bundled-worker-review/evidence/M3/R2-fe/README.md` |
 
 ### 2.3 模块基线与审查索引
 
@@ -125,7 +127,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | 干净 | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
 | M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T06:11-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（第 2 轮，代码终点 `73a818ed`） | 双轴 0 阻塞 / 0 必须修复（`M2-SPEC-01～04` 与 `M2-ENG-01～06` 全核销，`MECH-SEC-01` 误报）；仅余外部前提 `M2-SPEC-05`/`M2-ENG-07` 待主人拍板并入 M3/V5；指纹 `1513b488b432255432dff812c7521e7a47fb0bf8e048e9444cf08df9103120cb`（`delivery_matched=true`） |
-| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-23T17:35-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（第 1 轮均不通过；第 2 轮待复审，代码终点 `7c2fcf3a`） | 第 1 轮指纹 `6e4f0de9…`；R1 回修 `5df7b3cf`+`7c2fcf3a`（新 NSIS `aecf8152…`）待第 2 轮复审 |
+| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-23T19:17-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（第 2 轮仅余安装器 2 阻塞；第 3 轮待复审，代码终点 `e62e9560`） | 第 2 轮指纹 `f287da57…`（已核销 `M3-SPEC-01/02/04/05`、`M3-ENG-01/03/04/05`）；R2 `e62e9560`（新 NSIS `823b3eea…`）待第 3 轮复审 |
 
 ### 2.4 质量和耗时记录
 
