@@ -86,13 +86,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | 全部 15/15 切片（`M1`、`M2`、`M3`）开发与自测完成，最终候选 NSIS `351d6ac3…`（含 `installer-hooks.nsh`）已产出并通过自包含与全套回归；待 M3 与整体独立双轴 `standard` 终审 |
-| 当前验收状态 | `进行中`（待 M3 与整体双轴终审 + 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人实机验收） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`（`delivery_matched=true`）、M3/整体待锁定 |
-| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`，0 阻塞 / 0 必须修复）已归档；M3 与整体终审待派发 |
-| 本轮改动摘要与人工前置 | M3 代码区间 `6b7a92da..72ec634f`；最终候选 NSIS `NBot_0.1.0_x64-setup.exe`（333,476,681 字节，`351d6ac3…`，`NotSigned`）；V5 外部前提留主人实机验收 |
+| 最近停机模块与切片 | `M3` 第 1 轮回修完成（后端 `5df7b3cf` + 安装器/Rust `7c2fcf3a`，新候选 NSIS `aecf8152…`），已对齐 `M3-SPEC-04`/`M3-ENG-04` 与既有 S21 防重放契约；待 M3 + 整体 第 2 轮独立双轴定向复审 |
+| 当前验收状态 | `进行中`（待 M3 + 整体 第 2 轮复审 + 阶段 6 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人验收） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M1 `fc0685ea…`、M2 第 2 轮 `1513b488…`、M3/整体第 2 轮待锁定 |
+| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 1 轮不通过分稿已保留，待第 2 轮定向复审 |
+| 本轮改动摘要与人工前置 | 含 R1 后端 3 文件、安装器/Rust 4 文件及新候选 NSIS `aecf8152…`（`NotSigned`）；V5 双实机与签名留主人验收 |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | M3 与整体独立双轴 `standard` 终审（两个干净会话各一轴）→ 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
+| 下一轮续跑入口 | M3 + 整体 第 2 轮双轴定向复审 → 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
 | 更新日期 | 2026-12-23 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
@@ -109,6 +109,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | E-M2-06 | `M2-SPEC-04` / `M2-ENG-05` | `codeAttentionVisits.integration.test.ts:2228` S20 PG16 耗时 | 同环境对照证据（计 0 次代码回修，待第 2 轮复核） | 同机同 PG16.13 基线 `c1bdb4f1` 正式 run2 达 `3493ms`（FAIL）、诊断 `3424ms`（FAIL）；候选 `60ed1308` 正式 run3/4 为 `1190ms`/`644ms`（PASS）；`attention` 源码/测试零 diff，未放宽阈值 | `../desktop-bundled-worker-review/evidence/M2/R1-be/s20/` |
 | E-M2-07 | `M2-SPEC-03` / `M2-ENG-06` | 仓外 `审查/最新提测.md` M2 逐路径对账 | 主管补证（计 0 次实质回修） | 即将按最新 `preflight.py` 全路径清单刷新并验证 `delivery_matched=true` | `../desktop-bundled-worker-review/审查/最新提测.md` |
 | E-M2-08 | `M2-SPEC-05` / `M2-ENG-07` | M2 候选双真实 Windows 实机 G1–G3 与签名 | 沿用 `E-M1-02` 外部前提（保留原待核实，留 M3/S15/V5） | 本机无受信发布签名证书与两台物理 Windows PC；自动化矩阵、候选 `1a9d7a7e…` 自包含验证已存证，未标 `release_ready=true` | `../desktop-bundled-worker-review/evidence/M2/S12/README.md` |
+| E-M3-01 | `M3-ENG-03` | `backupRestoreArchive.ts` / `backupRestoreSql.ts` 触发器精确白名单 | 第 1 轮实质回修（`5df7b3cf`） | `parseToc` 精确绑定 `worker_device_bindings_node_detach`，`RestoreSqlPolicy` 锁定规范 `CREATE`/`DROP TRIGGER` 全句并拒绝偏离；PG16 `restore` 6/6、`migration` 1/1、`maintenance` 10/10 | `../desktop-bundled-worker-review/evidence/M3/R1-be/README.md` |
+| E-M3-02 | `M3-SPEC-05` | 退版前先撤销旧设备凭证完整往返实证 | 主管补证（计 0 次实质回修） | 隔离 PG16.13 单事务清未决票与全部摘要、`revision 1→2`、保 `bound_at` → 真旧 `0057` 零执行 → 再升 `0058` 旧凭证 `403`/旧票 `4001` 零新连接，CLI 正对照持续 | `../desktop-bundled-worker-review/evidence/M3/R1-be/s13-roundtrip-revoked-evidence.log` |
+| E-M3-03 | `M3-SPEC-01` / `M3-ENG-01` | `installer-hooks.nsh` Robocopy 返回码分支倒置与旧版备份完整性 | 第 1 轮实质回修（`7c2fcf3a`） | 修复 `IntCmp`：`0–7` 成功、`>=8`/非数值失败；legacy 4 文件 SHA-256 快照与独立 `verify-restore` 校验，仅 exe 负例拒绝 | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
+| E-M3-04 | `M3-SPEC-02` | `installer-hooks.nsh` 预停回执等待循环 | 第 1 轮实质回修（`7c2fcf3a`） | 修正循环真实 `Sleep 250` 至截止；700ms 延迟回执 `766ms` 通过、无回执 `30000ms` 超时并清残留请求与回执 | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
+| E-M3-05 | `M3-SPEC-03` / `M3-ENG-02` | `main.rs` / `installer-hooks.nsh` 维护锁、启动门禁与原子切换顺序 | 第 1 轮实质回修（`7c2fcf3a`） | 普通壳启动参与维护锁并拦截 `prepared`/`replacing`/损坏态；原子写状态、先验证预停再替换、卸载持锁至清理完；Rust `96/96`、新 NSIS `aecf8152…`（405 资源/8 负例） | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
+| E-M3-06 | `M3-ENG-05` | `worker_maintenance.rs:1514` EOF 多余空行 | 建议清理（计 0 次实质回修） | 已清理，`git diff --check 697eec8..HEAD` 退出 0 | `../desktop-bundled-worker-review/evidence/M3/R1-fe/README.md` |
+| E-M3-07 | `M3-SPEC-04` / `M3-ENG-04` | `backupService.ts` 逻辑恢复切换后失败推进 `dataEpoch` | 已拍板对齐既有 S21 防重放契约（计 0 次代码回修） | 区分「切换前预检 422 拒绝：保原库与原代」vs「排空进入替换阶段后失败 500：业务数据全回滚，保留既有 S21 推进新代防旧会话重放（代价是失败后须重登）」；见 `03 §5` | `codeAttentionCompatibility.integration.test.ts:3955` |
 
 ### 2.3 模块基线与审查索引
 
@@ -118,7 +125,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | 干净 | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
 | M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T06:11-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（第 2 轮，代码终点 `73a818ed`） | 双轴 0 阻塞 / 0 必须修复（`M2-SPEC-01～04` 与 `M2-ENG-01～06` 全核销，`MECH-SEC-01` 误报）；仅余外部前提 `M2-SPEC-05`/`M2-ENG-07` 待主人拍板并入 M3/V5；指纹 `1513b488b432255432dff812c7521e7a47fb0bf8e048e9444cf08df9103120cb`（`delivery_matched=true`） |
-| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-23T12:40-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（待第 1 轮审查，代码终点 `72ec634f`） | 待 M3 与整体独立双轴 `standard` 终审回填 |
+| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-23T17:35-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（第 1 轮均不通过；第 2 轮待复审，代码终点 `7c2fcf3a`） | 第 1 轮指纹 `6e4f0de9…`；R1 回修 `5df7b3cf`+`7c2fcf3a`（新 NSIS `aecf8152…`）待第 2 轮复审 |
 
 ### 2.4 质量和耗时记录
 
@@ -500,3 +507,4 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | 2026-12-23 | S12 | DR-06 双机重叠联调捕获 `apps/server/src/ws/workerHub.ts` `freezeDeviceNodeSessionsLocked` 丢弃 `withAttentionWriteBatch` 返回 `change`，导致撤销/退出/降级/许可失效冻结后漏发 `code.attention.changed` 及终止卡片广播。主管批准最小扩界 5→6 文件（新增 `workerHub.ts`），参照 `handleWorkerOffline` 事务提交后补发并守住原 DR-06 断言。 | 落实 `02` §213 及 DR-06；无需回写 `01`/`02`。 | 仅记录(不改契约) |
 | 2026-12-23 | S12、M2 门禁、S15 | 主人 `e1114` 回答 `e1112`：M2 双轴代码缺陷已清零，批准将同候选双真实 Windows PC G1–G3 与签名验收（`M2-SPEC-05`/`M2-ENG-07`，同源 `E-M1-02`）一并延期至 `M3/S15/V5` 集中验收，立即放行进入 M3；未完成前严禁标 `release_ready=true`。 | 调整 M2→M3 阶段门验证时机（不删减最终验收要求）；无需回写 `01`/`02`。 | 已拍板(覆盖契约) |
 | 2026-12-23 | S13 | PG16.13 实测 `0058` 触发器 `worker_device_bindings_node_detach` 进入 `pg_dump --format=custom` 后被两处既有解析拒绝。主管核准最小扩界 15→17 文件（实际改动 15 文件）：`backupRestoreArchive.ts` `parseToc` 仅放行 `public.worker_device_bindings` 合法 `TRIGGER`；`backupRestoreSql.ts` `RestoreSqlPolicy.classifyTokens` 仅放行同表且 `EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach()` 的 `DROP/CREATE TRIGGER`，均补拒绝负例。 | 兼容既有 `0058` 触发器原生备份恢复，不放宽安全白名单；无需回写 `01`/`02`。 | 仅记录(不改契约) |
+| 2026-12-23 | S13、M3 终审 | 已拍板（全自动接受推荐及对应代价）对齐 `M3-SPEC-04`/`M3-ENG-04` 与既有 S21 防重放契约：切换前校验拒绝（422）保留原库与原 `dataEpoch`；排空进入替换阶段后的回放失败（500）回滚全部业务数据，**沿用既有 S21 独立提交推进新 `dataEpoch`** 以杜绝旧会话/旧令牌重放，代价是切换后失败须重新登录。不削弱 `codeAttentionCompatibility:3955/4002` 防重放断言。 | 澄清 `02 §6.5` 与 `03 S13` 对两类恢复失败的区分表述（以 S21 既有安全实现为准）。 | 已拍板(覆盖契约) |
