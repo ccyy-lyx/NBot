@@ -86,13 +86,13 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M3` 第 4 轮极窄双轴复审触发 **3 轮上限熔断**（`M3-ENG-02`/`M3-SPEC-06` 累计 3 轮未清，另 `M3-ENG-06`/`M3-SPEC-07` 1 处首装崩溃换目录边缘）；22/22 常规流程与全部自动化测试已过，按硬门禁停机报主人裁决 |
-| 当前验收状态 | `受阻（熔断待拍板）`（15/15 切片已完成，候选 NSIS `50ebc169…` 与 107 路径 `14/14` `MECH-SEC-01` 误报均核验；待主人决定书面接受 2 处边缘进入阶段 6，或特批第 4 轮极窄收口；`release_ready=false`） |
-| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M3 第 4 轮指纹 `3808d01a…`、整体第 4 轮指纹 `2c69fcef…`（双双 `delivery_matched=true`） |
-| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 4 轮分稿已落盘（`M3-axis1-r4.md`、`M3-axis2-r4.md`、`整体-axis1-r4.md`、`整体-axis2-r4.md`） |
-| 本轮改动摘要与人工前置 | 代码终点 `2bcb29bb`；候选 NSIS `50ebc169…`（`NotSigned`）；熔断停机待主人裁决，且 V5 双实机与签名仍待主人验收 |
+| 最近停机模块与切片 | `M3` 主人 `e1135` 特批第 4 轮极窄收口完成（`89ba14cf`，5 文件：FINALIZE 暂存卸载器先删后注销并失败补偿 + `SwitchRecord.targetDir` 绑定与半写登记优先恢复；新候选 NSIS `4161a8e4…`，27/27 + GUI 4/4 + Rust 105/105）；待第 5 轮双轴复审 |
+| 当前验收状态 | `进行中`（待 M3 + 整体 第 5 轮极窄双轴复审 → 阶段 6 交付沉淀；`release_ready=false`，V5 外部签名与双真实 Windows PC 待主人验收） |
+| 批次审查选择与范围 | 文首 `desktop-bundled-worker-auto` v1，`standard`；M3 第 4 轮 `3808d01a…`、整体第 4 轮 `2c69fcef…`、第 5 轮待锁定 |
+| 当前关联审查报告状态 | M1（`M1.md`）、M2 第 2 轮（`M2.md`）已归档；M3 与整体第 4 轮分稿已保留，待第 5 轮复审核销 `M3-ENG-02/SPEC-06` 与 `M3-ENG-06/SPEC-07` |
+| 本轮改动摘要与人工前置 | 含主人 `e1135` 特批第 4 轮 5 文件（`89ba14cf`）与新候选 NSIS `4161a8e4…`（`NotSigned`）；V5 双实机与签名留主人验收 |
 | 已启用外部降级占位 | 无 |
-| 下一轮续跑入口 | 按主人裁决：若书面接受 2 处安装器边缘则合并报告并进入阶段 6 `NBot交付沉淀员`；若特批 1 轮则极窄修复后复审 |
+| 下一轮续跑入口 | M3 + 整体 第 5 轮极窄双轴复审 → 合并 `M3.md` / `最新审查.md` → 阶段 6 `NBot交付沉淀员` 收官交付与经验回流 |
 | 更新日期 | 2026-12-23 |
 
 从第一次实际失败起按原编号追加事件。双轴同根因共享原编号，补证与实质回修分开。两次实质回修未过先攻坚，写根因、尝试、调用方和定向验证；第三次未过立即停机。只有风险策略 §1.2 五条证据齐备且主管登记，才允许延期确证的轻微缺陷。后续模块与整体核对累积影响，条件失效按原编号撤回延期。阶段 2 的 DR 作为验证输入，不预填为代码问题。
@@ -121,6 +121,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | E-M3-10 | `M3-ENG-02` / `M3-SPEC-06` | `installer-template.nsi` + `installer-hooks.nsh` + `worker_maintenance.rs` 卸载重试闭环 | 强制升级 `NBot攻坚员`（前端模式只读 `msg_70b4d377122d`）→ 第 3 轮实质回修（`2bcb29bb`，上限终结轮） | `PRECOMMITUNINSTALL` 验净并清资料（失败完整保留 `uninstall.exe` 与 Windows 卸载登记可二次原途径重试），`FINALIZEUNINSTALL` 最后删快捷方式/登记/`uninstall.exe`/空目录/锁文件并释放；22 项真实生成 Section 流程全过 | `../desktop-bundled-worker-review/evidence/M3/R3-fe/README.md` |
 | E-M3-11 | `M3-ENG-06` / `M3-SPEC-07` | `installer-template.nsi` + `nbot-reinstall.nsh` + `worker_maintenance.rs` 升版提交边界与防改目录 | 同攻坚蓝图 → 第 2 轮实质回修（`2bcb29bb`） | `SetOutPath` 后移至 `PREINSTALL` 核验后；`VERIFYINSTALL`→`PREREGISTER` 快照→`WriteUninstaller`→`POSTINSTALL` 回读 `commit-install` 或完整回滚旧文件/旧卸载器/旧登记（fresh 失败保护用户预存文件且零登记）；统一探测跳过已有安装目录页并拒静默 `/D=` 改目录；Rust `102/102`、新候选 NSIS `50ebc169…` | `../desktop-bundled-worker-review/evidence/M3/R3-fe/README.md` |
 | E-M3-12 | `M3-ENG-02` / `M3-SPEC-06` | 第 4 轮复审触发 3 轮实质回修上限熔断 | 停机登记报主人（严禁擅自派第 4 轮） | 22/22 常规占用二次重试与回滚全过；仅源码审出两处双故障边缘：① `FINALIZE` 先注销注册表再删 `uninstall.exe`，若后者恰被占用会丢系统入口；② 首次安装写登记前崩溃、重试换另一目录时未绑定原目录可能对新目录执行 `/MIR`。已挂「需要你」卡片请主人拍板 | `M3-axis1-r4.md`、`M3-axis2-r4.md` |
+| E-M3-13 | `M3-ENG-02` / `M3-SPEC-06`、`M3-ENG-06` / `M3-SPEC-07` | 主人 `e1135` 书面特批第 4 轮极窄收口（5 文件 `89ba14cf`） | 第 4 轮特批实质回修（`M3-ENG-06/SPEC-07` 第 3 轮） | ① `FINALIZE` 暂存卸载器→先受检删卸载器/空目录→再注销登记（任一步失败补偿还原，用例 A/B 解锁沿 `UninstallString` 二次重试通过）；② `SwitchRecord` 绑定规范 `targetDir` 且 `PREINSTALL` 先恢复有效快照下的半写登记（用例 C 异目录 B 零触碰、用例 D/D2 双侧半写恢复、GUI 09c/09d 通过）；27/27 + GUI 4/4 + Rust `105/105` + 新 NSIS `4161a8e4…` | `../desktop-bundled-worker-review/evidence/M3/R4-fe/README.md` |
 
 ### 2.3 模块基线与审查索引
 
@@ -130,7 +131,7 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | `.` | `697eec828bcada5a8ee836d8da18325d844377ca` | 干净 | 2026-12-22T07:30-08:00 | 2026-12-22T14:46-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M1.md`（第 1 轮，HEAD `f0305992`） | 轴 1 `通过`（0/0/0）；轴 2 零代码缺陷（`ENG-01` 已补登记、`ENG-02` 外部前提延期至 M3/V5，保留原待核实记录）；指纹 `fc0685eaa3de655e09d8f8d30cfc74528bea3d88273571325be292398bd29100` |
 | M2 | `.` | `c1bdb4f1373f0e07036d5e2931fd38e2faa751bd` | 干净 | 2026-12-22T15:03-08:00 | 2026-12-23T06:11-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M2.md`（第 2 轮，代码终点 `73a818ed`） | 双轴 0 阻塞 / 0 必须修复（`M2-SPEC-01～04` 与 `M2-ENG-01～06` 全核销，`MECH-SEC-01` 误报）；仅余外部前提 `M2-SPEC-05`/`M2-ENG-07` 待主人拍板并入 M3/V5；指纹 `1513b488b432255432dff812c7521e7a47fb0bf8e048e9444cf08df9103120cb`（`delivery_matched=true`） |
-| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-23T21:44-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（第 3 轮已核销 `M3-SPEC-03`；经攻坚落实 R3 `2bcb29bb` 待第 4 轮复审） | 第 3 轮指纹 `98c0d13a…`；R3 攻坚落实 `2bcb29bb`（新 NSIS `50ebc169…`，Rust `102/102`，真实 Section 22/22）待第 4 轮复审 |
+| M3 | `.` | `6b7a92dab4808f6ac53f23a23cf3dd9d89314b19` | 干净 | 2026-12-23T06:14-08:00 | 2026-12-24T00:31-08:00 | `../desktop-bundled-worker-review/审查/模块审查/M3.md`（第 4 轮熔断获主人 `e1135` 特批；R4 `89ba14cf` 待第 5 轮复审） | 第 4 轮指纹 `3808d01a…`；特批 R4 `89ba14cf`（27/27 + GUI 4/4 + Rust `105/105` + 新 NSIS `4161a8e4…`）待第 5 轮复审 |
 
 ### 2.4 质量和耗时记录
 
@@ -513,3 +514,4 @@ auto_code_review: {"batch":"desktop-bundled-worker-auto","protocol":"auto-review
 | 2026-12-23 | S12、M2 门禁、S15 | 主人 `e1114` 回答 `e1112`：M2 双轴代码缺陷已清零，批准将同候选双真实 Windows PC G1–G3 与签名验收（`M2-SPEC-05`/`M2-ENG-07`，同源 `E-M1-02`）一并延期至 `M3/S15/V5` 集中验收，立即放行进入 M3；未完成前严禁标 `release_ready=true`。 | 调整 M2→M3 阶段门验证时机（不删减最终验收要求）；无需回写 `01`/`02`。 | 已拍板(覆盖契约) |
 | 2026-12-23 | S13 | PG16.13 实测 `0058` 触发器 `worker_device_bindings_node_detach` 进入 `pg_dump --format=custom` 后被两处既有解析拒绝。主管核准最小扩界 15→17 文件（实际改动 15 文件）：`backupRestoreArchive.ts` `parseToc` 仅放行 `public.worker_device_bindings` 合法 `TRIGGER`；`backupRestoreSql.ts` `RestoreSqlPolicy.classifyTokens` 仅放行同表且 `EXECUTE FUNCTION public.worker_device_bindings_revoke_on_node_detach()` 的 `DROP/CREATE TRIGGER`，均补拒绝负例。 | 兼容既有 `0058` 触发器原生备份恢复，不放宽安全白名单；无需回写 `01`/`02`。 | 仅记录(不改契约) |
 | 2026-12-23 | S13、M3 终审 | 已拍板（全自动接受推荐及对应代价）对齐 `M3-SPEC-04`/`M3-ENG-04` 与既有 S21 防重放契约：切换前校验拒绝（422）保留原库与原 `dataEpoch`；排空进入替换阶段后的回放失败（500）回滚全部业务数据，**沿用既有 S21 独立提交推进新 `dataEpoch`** 以杜绝旧会话/旧令牌重放，代价是切换后失败须重新登录。不削弱 `codeAttentionCompatibility:3955/4002` 防重放断言。 | 澄清 `02 §6.5` 与 `03 S13` 对两类恢复失败的区分表述（以 S21 既有安全实现为准）。 | 已拍板(覆盖契约) |
+| 2026-12-23 | M3 终审 | 主人 `e1135` 书面特批突破 3 轮上限做唯一 1 轮极窄收口（`89ba14cf`，仅修 `M3-ENG-02/SPEC-06` `FINALIZE` 删除与补偿顺序、`M3-ENG-06/SPEC-07` `targetDir` 绑定与半写登记优先恢复并补 4 项故障实测）。 | 仅授权本次极窄收口（不改既有业务契约，后续若仍未过再报主人）。 | 仅记录(不改契约) |
