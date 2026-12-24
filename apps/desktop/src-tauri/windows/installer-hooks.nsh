@@ -1,7 +1,7 @@
 ; NBot Windows NSIS 安装/更新/卸载维护钩子（事项 74 · M3/S14 / DR-07）
 ; 顺序：创建并校验产品根/维护目录私有 ACL 与非重解析点 → 取同用户维护锁 → 校验既有切换记录相对路径/快照 →
 ;       预停旧壳并确认托管 Job 归零与旧壳退出 → 才允许中断恢复、完整备份（逐文件 SHA-256）与替换 →
-;       校验新资源并提交或恢复完整旧版；卸载全程持锁清理。
+;       校验新资源并提交或恢复完整旧版；卸载全程持同用户维护锁至主程序、资源与专属资料全部删除后才释放。
 ; 红线：绝不按进程名结束所有 node.exe；仅核对/停止本产品当前用户安装；不触碰独立 CLI 目录与数据。
 
 !ifndef NBOT_MAINTENANCE_HOOKS
@@ -74,7 +74,7 @@ Var /GLOBAL NBotPathOk
 Var /GLOBAL NBotAtomicTarget
 Var /GLOBAL NBotAtomicText
 Var /GLOBAL NBotAtomicOk
-Var /GLOBAL NBotPurgeDir
+Var /GLOBAL NBotCleanupOk
 
 ; 同一套维护操作同时生成安装器函数与卸载器（un.）函数；两处运行时互不共享栈。
 !macro NBot_DefineOps P S
@@ -975,6 +975,121 @@ NBot_${S}_verify_done:
   Pop $0
 FunctionEnd
 
+; 卸载清理：删除单个文件并核对结果。路径不存在视为成功；占用、只读或其他失败置 $NBotCleanupOk=0。
+; 输入：$NBotCheckPath（目标文件路径）。
+Function ${P}NBotDeleteFileChecked
+  Push $0
+  Push $1
+  StrCmp $NBotCleanupOk "1" NBot_${S}_dfc_run NBot_${S}_dfc_done
+NBot_${S}_dfc_run:
+  ClearErrors
+  Delete "$NBotCheckPath"
+  IfErrors NBot_${S}_dfc_fail
+  System::Call 'kernel32::GetFileAttributesW(w "$NBotCheckPath") i .r0'
+  StrCmp $0 "-1" NBot_${S}_dfc_done
+  StrCmp $0 "4294967295" NBot_${S}_dfc_done
+NBot_${S}_dfc_fail:
+  StrCpy $NBotCleanupOk 0
+NBot_${S}_dfc_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 卸载清理：递归删除目录并核对结果。目录不存在视为成功；删除失败或仍存在置 $NBotCleanupOk=0。
+; 输入：$NBotCheckPath（目标目录路径）。
+Function ${P}NBotRemoveDirChecked
+  Push $0
+  Push $1
+  StrCmp $NBotCleanupOk "1" NBot_${S}_rmdc_run NBot_${S}_rmdc_done
+NBot_${S}_rmdc_run:
+  ClearErrors
+  RMDir /r "$NBotCheckPath"
+  IfErrors NBot_${S}_rmdc_fail
+  ; 核对目录确实已不存在（不依赖 GetLastError，避免 System 插件调用影响线程错误码）。
+  IfFileExists "$NBotCheckPath" NBot_${S}_rmdc_fail NBot_${S}_rmdc_done
+NBot_${S}_rmdc_fail:
+  StrCpy $NBotCleanupOk 0
+NBot_${S}_rmdc_done:
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 显式卸载：核对安装目录已删净（主程序与随包资源由模板 Section Uninstall 删除）。
+; 卸载后安装目录只应剩运行时写入的维护能力标记（不在随包清单中）；删除该标记并移除空目录，
+; 仍残留任何文件/子目录则置 $NBotCleanupOk=0，由调用方在清理本机资料之前中止并保留现场。
+Function ${P}NBotCleanInstallDir
+  StrCpy $NBotCleanupOk 1
+  StrCpy $NBotCheckPath "$INSTDIR\maintenance-capability"
+  Call ${P}NBotDeleteFileChecked
+  StrCmp $NBotCleanupOk "1" NBot_${S}_cid_dir NBot_${S}_cid_done
+NBot_${S}_cid_dir:
+  IfFileExists "$INSTDIR" NBot_${S}_cid_rm NBot_${S}_cid_done
+NBot_${S}_cid_rm:
+  ClearErrors
+  RMDir "$INSTDIR"
+  IfErrors NBot_${S}_cid_fail
+  IfFileExists "$INSTDIR" NBot_${S}_cid_fail NBot_${S}_cid_done
+NBot_${S}_cid_fail:
+  StrCpy $NBotCleanupOk 0
+NBot_${S}_cid_done:
+FunctionEnd
+
+; 显式卸载：在持有同用户维护锁期间清理本产品当前用户专属资料
+; （DPAPI 密文/安装号/身份分区、WebView2 资料、漫游目录、维护副本与切换记录）。
+; 不触碰独立 CLI 目录；不删除不改名 maintenance.lock（锁路径与句柄保持到全部删除结束）。
+; 输出：$NBotCleanupOk=1 表示全部清理成功；任一失败置 0，由调用方中停止并保留现场。
+Function ${P}NBotCleanProductData
+  StrCpy $NBotCleanupOk 1
+  ; WebView2 浏览器数据目录（Tauri app_local_data_dir 下的 EBWebView）：旧壳退出后其子进程可能稍后释放文件，
+  ; 最多等待约 2 秒重试；仍失败则按清理失败处理。
+  StrCpy $NBotWaitCount 0
+NBot_${S}_cpd_ebw_retry:
+  StrCpy $NBotCheckPath "$NBotProductRoot\EBWebView"
+  Call ${P}NBotRemoveDirChecked
+  StrCmp $NBotCleanupOk "1" NBot_${S}_cpd_ebw_done NBot_${S}_cpd_ebw_wait
+NBot_${S}_cpd_ebw_wait:
+  IntOp $NBotWaitCount $NBotWaitCount + 1
+  IntCmp $NBotWaitCount 10 NBot_${S}_cpd_ebw_giveup NBot_${S}_cpd_ebw_sleep NBot_${S}_cpd_ebw_giveup
+NBot_${S}_cpd_ebw_sleep:
+  Sleep 200
+  StrCpy $NBotCleanupOk 1
+  Goto NBot_${S}_cpd_ebw_retry
+NBot_${S}_cpd_ebw_giveup:
+  StrCpy $NBotCleanupOk 0
+  Goto NBot_${S}_cpd_done
+NBot_${S}_cpd_ebw_done:
+  StrCpy $NBotCheckPath "$NBotProductRoot\worker"
+  Call ${P}NBotRemoveDirChecked
+  StrCpy $NBotCheckPath "${NBOT_ROAMING_APP_DATA}\${BUNDLEID}"
+  Call ${P}NBotRemoveDirChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\rollback"
+  Call ${P}NBotRemoveDirChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\records"
+  Call ${P}NBotRemoveDirChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\switch"
+  Call ${P}NBotRemoveDirChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\prestop-request.ini"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\prestop-receipt.ini"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\switch-state.ini"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\switch-history.log"
+  Call ${P}NBotDeleteFileChecked
+  StrCpy $NBotCheckPath "$NBotMaintRoot\shell-runtime.pid"
+  Call ${P}NBotDeleteFileChecked
+  ; NSIS 与 Rust 维护工具原子写残留的临时文件（*.tmp，含前导点文件名）。
+  StrCmp $NBotCleanupOk "1" NBot_${S}_cpd_tmp NBot_${S}_cpd_done
+NBot_${S}_cpd_tmp:
+  ClearErrors
+  Delete "$NBotMaintRoot\*.tmp"
+  IfErrors NBot_${S}_cpd_tmp_fail
+  IfFileExists "$NBotMaintRoot\*.tmp" NBot_${S}_cpd_tmp_fail NBot_${S}_cpd_done
+NBot_${S}_cpd_tmp_fail:
+  StrCpy $NBotCleanupOk 0
+NBot_${S}_cpd_done:
+FunctionEnd
+
 !macroend
 
 !insertmacro NBot_DefineOps "" Inst
@@ -1137,6 +1252,7 @@ NBot_post_verified:
   StrCpy $NBotMaintWorkerExe "$INSTDIR\worker\node.exe"
   StrCpy $NBotNewVersion "${VERSION}"
   StrCpy $NBotMaintTool ""
+  StrCpy $NBotCleanupOk 0
   Call un.NBotInit
   StrCmp $NBotInitOk "1" NBot_un_init_ok NBot_un_init_fail
 NBot_un_init_fail:
@@ -1147,7 +1263,7 @@ NBot_un_init_ok:
 NBot_un_partial:
   Abort "另一个 NBot 安装或维护操作正在进行，请稍后重试。"
 NBot_un_locked:
-  ; 删除前校验产品根/维护目录/worker/Roaming 目录均非重解析点
+  ; 删除前校验产品根/维护目录/安装目录/worker/Roaming 目录均非重解析点
   StrCpy $NBotCheckPath "$NBotProductRoot"
   Call un.NBotCheckDirSafe
   StrCmp $NBotPathOk "1" NBot_un_paths1 NBot_un_paths_bad
@@ -1156,6 +1272,10 @@ NBot_un_paths1:
   Call un.NBotCheckDirSafe
   StrCmp $NBotPathOk "1" NBot_un_paths2 NBot_un_paths_bad
 NBot_un_paths2:
+  StrCpy $NBotCheckPath "$INSTDIR"
+  Call un.NBotCheckDirSafe
+  StrCmp $NBotPathOk "1" NBot_un_paths_inst NBot_un_paths_bad
+NBot_un_paths_inst:
   StrCpy $NBotCheckPath "$NBotProductRoot\worker"
   Call un.NBotCheckDirSafe
   StrCmp $NBotPathOk "1" NBot_un_paths3 NBot_un_paths_bad
@@ -1167,56 +1287,97 @@ NBot_un_paths_bad:
   Call un.NBotReleaseLock
   Abort "检测到 NBot 产品目录或维护目录为链接/重解析点，已停止卸载并保留现场。"
 NBot_un_paths_ok:
-  IfFileExists "$NBotMaintExe" NBot_un_has_old NBot_un_no_old
-NBot_un_has_old:
+  ; 区分更新模式与显式卸载；两者都全程持有同一维护锁，直到 POSTUNINSTALL 才释放。
   StrCpy $NBotMaintMode "uninstall"
-  StrCmp $UpdateMode 1 NBot_un_is_update NBot_un_mode_ok
-NBot_un_is_update:
+  StrCmp $UpdateMode "1" NBot_un_mode_update NBot_un_mode_ready
+NBot_un_mode_update:
   StrCpy $NBotMaintMode "update"
-NBot_un_mode_ok:
+NBot_un_mode_ready:
   Call un.NBotNewId
+  ; 显式卸载在停旧壳/删文件前确认资料将丢失；取消时释放锁并中止，不改动任何文件。
+  StrCmp $NBotMaintMode "uninstall" NBot_un_confirm NBot_un_prestop_check
+NBot_un_confirm:
+  IfSilent NBot_un_prestop_check
+  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${NBOT_UNINSTALL_PROMPT}" IDOK NBot_un_prestop_check IDCANCEL NBot_un_cancel
+NBot_un_cancel:
+  Call un.NBotReleaseLock
+  Abort "已取消卸载。"
+NBot_un_prestop_check:
+  IfFileExists "$NBotMaintExe" NBot_un_has_old NBot_un_preuninstall_done
+NBot_un_has_old:
   Call un.NBotPrestopOldTree
-  StrCmp $NBotPrestopVerified "1" NBot_un_prestop_ok NBot_un_prestop_fail
+  StrCmp $NBotPrestopVerified "1" NBot_un_preuninstall_done NBot_un_prestop_fail
 NBot_un_prestop_fail:
   Call un.NBotCleanupPrestopFiles
   Call un.NBotReleaseLock
   Abort "无法确认旧版 NBot 已彻底退出且托管进程树已归零，已中止卸载。"
-NBot_un_prestop_ok:
-  StrCmp $NBotMaintMode "uninstall" NBot_un_clean_data NBot_un_release_only
-NBot_un_clean_data:
-  IfSilent NBot_un_clean_now
-  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${NBOT_UNINSTALL_PROMPT}" IDOK NBot_un_clean_now IDCANCEL NBot_un_cancel
-NBot_un_cancel:
-  Call un.NBotReleaseLock
-  Abort "已取消卸载。"
-NBot_un_clean_now:
-  ; 全程持锁清理：仅清本产品专属当前用户资料；独立 CLI 目录与数据不在此路径下，绝不触碰。
-  RMDir /r "$NBotProductRoot\worker"
-  RMDir /r "${NBOT_ROAMING_APP_DATA}\${BUNDLEID}"
-  RMDir /r "$NBotMaintRoot\rollback"
-  RMDir /r "$NBotMaintRoot\records"
-  RMDir /r "$NBotMaintRoot\switch"
-  Delete "$NBotMaintRoot\prestop-request.ini"
-  Delete "$NBotMaintRoot\prestop-receipt.ini"
-  Delete "$NBotMaintRoot\switch-state.ini"
-  Delete "$NBotMaintRoot\switch-history.log"
-  Delete "$NBotMaintRoot\shell-runtime.pid"
-  Delete "$NBotMaintRoot\*.tmp"
-  ; 持锁将锁文件标记待删除并把维护目录移出原名；释放句柄后仅清掉该已移走的空目录
+NBot_un_preuninstall_done:
+  ; 锁句柄继续持有：正式卸载 Section 删除主程序/资源后由 NSIS_HOOK_POSTUNINSTALL 清理资料并释放。
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; 此时模板已删除主程序、随包资源、卸载器、快捷方式与注册表项；
+  ; 同一维护锁句柄自 PREUNINSTALL 起未换名、未释放，下面核对删除结果并在清理完成后才释放。
+  StrCmp $NBotMaintLockHandle "" NBot_post_nolock NBot_post_lock_ok
+NBot_post_nolock:
+  Abort "卸载收尾时未持有维护锁，已停止并保留现场。"
+NBot_post_lock_ok:
+  ; 主程序与随包关键资源必须确已删除；失败即停止，不清理本机资料。
+  IfFileExists "$NBotMaintExe" NBot_post_install_left
+  IfFileExists "$NBotMaintWorkerExe" NBot_post_install_left
+  IfFileExists "$INSTDIR\worker\worker.mjs" NBot_post_install_left
+  IfFileExists "$INSTDIR\worker\bundle-manifest.json" NBot_post_install_left
+  Goto NBot_post_install_gone
+NBot_post_install_left:
+  Abort "卸载未能删除 NBot 主程序或随包资源（可能被占用），已停止收尾并保留本机资料，请关闭占用程序后重试。"
+NBot_post_install_gone:
+  StrCmp $NBotMaintMode "uninstall" NBot_post_inst_check NBot_post_release
+NBot_post_inst_check:
+  ; 显式卸载：先确认安装目录除运行时能力标记外无任何残留，再删除能力标记与空目录；
+  ; 仍有残留（例如其他随包文件被占用）则先中止，保留本机身份与资料。
+  Call un.NBotCleanInstallDir
+  StrCmp $NBotCleanupOk "1" NBot_post_clean NBot_post_inst_left
+NBot_post_inst_left:
+  Abort "卸载未能删净 NBot 安装目录（可能被占用），已停止收尾并保留本机资料，请关闭占用程序后重试。"
+NBot_post_clean:
+  ; 显式卸载：主程序与资源删除后，仍在同一维护锁内清理产品专属资料并逐项核对结果。
+  Call un.NBotCleanProductData
+  StrCmp $NBotCleanupOk "1" NBot_post_clean_ok NBot_post_clean_fail
+NBot_post_clean_fail:
+  Abort "清理 NBot 本机资料失败（可能被占用），已停止并保留现场；请关闭占用程序后重试卸载。"
+NBot_post_clean_ok:
+  ; 产品专属资料已全部清完。锁文件在持锁时标记删除（句柄以 DELETE 访问 + FILE_SHARE_DELETE 打开），
+  ; 并核对删除结果；之后才释放同一维护锁句柄。
   System::Call 'kernel32::DeleteFileW(w "$NBotMaintRoot\maintenance.lock") i .r0'
-  StrCpy $NBotPurgeDir "$NBotProductRoot\maintenance.removed-$NBotMaintId"
-  Rename "$NBotMaintRoot" "$NBotPurgeDir"
+  IntCmp $0 0 NBot_post_lock_fail NBot_post_lock_deleted NBot_post_lock_deleted
+NBot_post_lock_fail:
+  ; 仅当锁文件或路径确已不存在（ERROR_FILE_NOT_FOUND=2 / ERROR_PATH_NOT_FOUND=3）时视为成功。
+  System::Call 'kernel32::GetLastError() i .r1'
+  StrCmp $1 "2" NBot_post_lock_deleted
+  StrCmp $1 "3" NBot_post_lock_deleted
   Call un.NBotReleaseLock
-  RMDir /r "$NBotPurgeDir"
-  RMDir /r "$NBotMaintRoot"
+  Goto NBot_post_final_fail
+NBot_post_lock_deleted:
+  IfFileExists "$NBotMaintRoot\maintenance.lock" NBot_post_lock_left NBot_post_lock_release
+NBot_post_lock_left:
+  Call un.NBotReleaseLock
+  Goto NBot_post_final_fail
+NBot_post_lock_release:
+  ; 锁文件已标记删除、产品资料已清完，此时才释放同一维护锁句柄；释放后仅移除空目录。
+  Call un.NBotReleaseLock
+  ClearErrors
+  RMDir "$NBotMaintRoot"
+  IfErrors NBot_post_final_fail
+  ClearErrors
   RMDir "$NBotProductRoot"
-  Goto NBot_un_done
-NBot_un_release_only:
+  IfErrors NBot_post_final_fail
+  Goto NBot_post_done
+NBot_post_final_fail:
+  Abort "卸载已清理本机资料并释放维护锁，但删除锁文件或空目录失败，请手动检查残留目录。"
+NBot_post_release:
+  ; 更新模式（/UPDATE）：只释放维护锁；绝不清理 DPAPI 密文、安装号、停工补证或维护记录。
   Call un.NBotReleaseLock
-  Goto NBot_un_done
-NBot_un_no_old:
-  Call un.NBotReleaseLock
-NBot_un_done:
+NBot_post_done:
 !macroend
 
 !endif
