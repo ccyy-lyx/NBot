@@ -116,6 +116,7 @@ export function CodeWorkbench({
     return (
       <CodeDraftSession
         status={threadProps.status}
+        dispatchReady={threadProps.dispatchReady}
         workerSurface={threadProps.workerSurface}
         api={threadProps.api}
         workflowSkills={threadProps.workflowSkills}

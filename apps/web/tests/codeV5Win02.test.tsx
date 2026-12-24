@@ -9,9 +9,9 @@
  * 3. 添加目录返回 409 LEGACY_PROJECT_CLAIMABLE（顶层 projectId）时弹出确认；
  *    确认后调用 POST /api/v1/code/projects/:id/claim（body { installId }）并刷新；取消不调用 /claim。
  */
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_WORKFLOW_SKILLS,
@@ -24,6 +24,7 @@ import {
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 import { setApiBaseUrl } from '../src/lib/api';
+import { LegacyProjectClaimDialog } from '../src/components/LegacyProjectClaimDialog';
 
 const BASE_A = 'https://hub-a.example.test';
 const SID_A = '11111111-1111-4111-8111-111111111111';
@@ -816,5 +817,692 @@ describe('V5-WIN-02 前端：在线状态与工作区数据源', () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+/* ============================== V5-WIN-02 第 8 轮复审回修（第 1 轮） ============================== */
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeRemoteSession(overrides: Partial<CodeSessionDto> = {}): CodeSessionDto {
+  return {
+    id: 'sess-remote-1',
+    projectId: PROJECT_A.id,
+    projectName: PROJECT_A.name,
+    projectAbsPath: PROJECT_A.absPath,
+    agentId: 'codex',
+    title: '远程会话',
+    activeWorkflowSkill: 'auto',
+    status: 'idle',
+    externalSessionRef: null,
+    permissionMode: 'full',
+    createdAt: CONFIRMED_AT,
+    updatedAt: CONFIRMED_AT,
+    ...overrides,
+  };
+}
+
+function remoteStatus(
+  installId: string | null,
+  extra: Partial<CodeWorkspaceStatusDto> = {}
+): CodeWorkspaceStatusDto {
+  if (!installId) {
+    return makeStatus({
+      online: false,
+      nodeId: 'legacy-node',
+      nodeKey: 'legacy-cli',
+      hostname: '旧命令行主机',
+      projects: [LEGACY_CLI_PROJECT],
+      ...extra,
+    });
+  }
+  const isA = installId === INSTALL_LOCAL;
+  return makeStatus({
+    online: true,
+    nodeId: isA ? NODE_LOCAL : NODE_B,
+    nodeKey: `device-${installId.slice(0, 8)}`,
+    hostname: isA ? '书房电脑' : '客厅电脑',
+    lastSeenAt: CONFIRMED_AT,
+    projects: isA ? [PROJECT_A] : [PROJECT_B],
+    ...extra,
+  });
+}
+
+function ClaimDialogHarness({
+  onConfirm,
+  onCancel,
+  busy = false,
+  closeOnConfirm = false,
+}: {
+  onConfirm: () => void;
+  onCancel: () => void;
+  busy?: boolean;
+  closeOnConfirm?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen(true)}>
+        打开接管确认
+      </button>
+      <LegacyProjectClaimDialog
+        open={open}
+        projectName="旧命令行仓库"
+        absPath="D:/repos/legacy-repo"
+        busy={busy}
+        error={null}
+        onConfirm={() => {
+          onConfirm();
+          if (closeOnConfirm) setOpen(false);
+        }}
+        onCancel={() => {
+          onCancel();
+          setOpen(false);
+        }}
+      />
+    </div>
+  );
+}
+
+describe('V5-WIN-02 第 8 轮复审回修：切机迟到响应、执行许可门禁与键盘焦点', () => {
+  it('M3-SPEC-08/M3-ENG-09：切到 B 后释放 A 的迟到刷新，选定目标、工作区、添加目录与首条发送仍保持 B', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const projectPosts: Array<Record<string, unknown>> = [];
+    const sessionPosts: Array<Record<string, unknown>> = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+      }),
+    ];
+    let deferNextAScoped = false;
+    let aGate: Deferred<Response> | null = null;
+    let createdProject: AuthorizedProjectDto | null = null;
+    const sessions: CodeSessionDto[] = [];
+
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        if (installId === INSTALL_LOCAL) {
+          if (deferNextAScoped) {
+            deferNextAScoped = false;
+            aGate = createDeferred<Response>();
+            return aGate.promise;
+          }
+          return jsonResponse(remoteStatus(INSTALL_LOCAL));
+        }
+        if (installId === INSTALL_B) {
+          return jsonResponse(
+            remoteStatus(INSTALL_B, {
+              projects: createdProject ? [PROJECT_B, createdProject] : [PROJECT_B],
+            })
+          );
+        }
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        projectPosts.push(body);
+        createdProject = {
+          id: 'proj-remote-b-created',
+          workerNodeId: NODE_B,
+          name: String(body.name ?? ''),
+          absPath: String(body.absPath ?? ''),
+          activeSessionCount: 0,
+          createdAt: '2026-12-24T03:06:00.000Z',
+        };
+        return jsonResponse(createdProject);
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sessionPosts.push(body);
+        const created = makeRemoteSession({
+          id: 'sess-remote-b-new',
+          projectId: String(body.projectId ?? ''),
+          projectName: '客厅新仓库',
+          projectAbsPath: 'D:/repos/remote-new',
+          title: String(body.title ?? '远程会话'),
+        });
+        sessions.push(created);
+        return jsonRaw({ ok: true, data: created }, 201);
+      }
+      if (url.pathname === '/api/v1/code/sessions') {
+        return jsonResponse({ items: sessions });
+      }
+      if (/^\/api\/v1\/code\/sessions\/[^/]+\/messages$/.test(url.pathname) && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw(
+          {
+            ok: true,
+            data: {
+              message: {
+                id: 'cmsg-remote-b-1',
+                codeSessionId: 'sess-remote-b-new',
+                senderType: 'owner',
+                workflowSkill: body.workflowSkill ?? 'auto',
+                workflowMode: 'nbot',
+                content: String(body.content ?? ''),
+                events: [],
+                attachments: [],
+                clientMsgId: String(body.clientMsgId ?? ''),
+                createdAt: '2026-12-24T03:06:01.000Z',
+              },
+              concurrentWarningCount: 0,
+            },
+          },
+          201
+        );
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+
+      // 先触发一次面向 A 的刷新并暂停其单设备状态响应。
+      await user.click(trigger);
+      await screen.findByRole('button', { name: '选择电脑 客厅电脑' });
+      deferNextAScoped = true;
+      await user.click(screen.getByRole('button', { name: '刷新已配对电脑' }));
+      await waitFor(() => expect(aGate).not.toBeNull());
+
+      // B 的刷新后发先至：界面与工作区切到 B。
+      await user.click(screen.getByRole('button', { name: '选择电脑 客厅电脑' }));
+      await waitFor(() => expect(screen.queryAllByText('客厅仓库').length).toBeGreaterThan(0));
+      expect(screen.queryByText('书房仓库')).not.toBeInTheDocument();
+
+      // 释放 A 的迟到响应：不得把目标、设备或工作区切回 A。
+      await act(async () => {
+        aGate!.resolve(jsonResponse(remoteStatus(INSTALL_LOCAL)));
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      });
+      expect(aGate).not.toBeNull();
+      expect(screen.queryAllByText('客厅仓库').length).toBeGreaterThan(0);
+      expect(screen.queryByText('书房仓库')).not.toBeInTheDocument();
+      const selectedB = screen.getByRole('button', { name: '选择电脑 客厅电脑' });
+      expect(selectedB).toHaveAttribute('aria-pressed', 'true');
+
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument()
+      );
+
+      // 添加目录必须继续携带 B 的 installId，而不是被迟到响应切回的 A。
+      await user.click(screen.getAllByRole('button', { name: '添加工作区' })[0]);
+      const addDialog = await screen.findByRole('dialog', { name: '添加工作区' });
+      await user.type(within(addDialog).getByLabelText('项目目录路径'), 'D:/repos/remote-new');
+      const nameField = within(addDialog).getByLabelText('工作区名称');
+      await user.clear(nameField);
+      await user.type(nameField, '客厅新仓库');
+      await user.click(within(addDialog).getByRole('button', { name: '添加工作区' }));
+      await waitFor(() => expect(projectPosts).toHaveLength(1));
+      expect(projectPosts[0]).toMatchObject({
+        name: '客厅新仓库',
+        absPath: 'D:/repos/remote-new',
+        installId: INSTALL_B,
+      });
+
+      // 首条发送落在刚为 B 创建的客厅工作区。
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+      await user.type(screen.getByLabelText('新会话任务输入框'), '在客厅电脑上执行测试任务');
+      await user.click(screen.getByRole('button', { name: '发送第一条任务' }));
+      await waitFor(() => expect(sessionPosts).toHaveLength(1));
+      expect(sessionPosts[0]).toMatchObject({ projectId: 'proj-remote-b-created' });
+      await waitFor(() => expect(messagePosts).toHaveLength(1));
+      expect(messagePosts[0]).toMatchObject({ content: '在客厅电脑上执行测试任务' });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-SPEC-09：手动选中 online=true/canDispatch=false 保持禁发与等待提示，许可翻 true 后解锁', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const devices = [
+      device({
+        installId: INSTALL_LOCAL,
+        workerNodeId: NODE_LOCAL,
+        hostname: '书房电脑',
+        online: true,
+        canDispatch: false,
+      }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+        online: true,
+        canDispatch: true,
+      }),
+    ];
+
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      // 自动选择优先可派发设备（B），而不是仅离线的在线 A。
+      await waitFor(() => expect(screen.queryAllByText('客厅仓库').length).toBeGreaterThan(0));
+      expect(screen.queryByText('书房仓库')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '新建会话' })).toBeEnabled();
+      expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled();
+
+      // 手动选中仅在线但尚未确认执行许可的书房电脑 A。
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      expect(within(panel).getByText('在线，正在确认执行许可')).toBeInTheDocument();
+      expect(within(panel).getByRole('button', { name: '选择电脑 客厅电脑' })).toHaveAttribute(
+        'aria-pressed',
+        'true'
+      );
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 书房电脑' }));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      expect(screen.queryByText('客厅仓库')).not.toBeInTheDocument();
+
+      // 在线显示保留，但新建/草稿提交/发消息全部禁用并给出大白话等待提示。
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument()
+      );
+      await waitFor(() =>
+        expect(screen.getAllByText(/电脑已连接，正在确认执行许可，请稍候/).length).toBeGreaterThan(0)
+      );
+      expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+      expect(screen.getByRole('button', { name: '发送第一条任务' })).toBeDisabled();
+      for (const button of screen.getAllByRole('button', { name: '添加工作区' })) {
+        expect(button).toBeDisabled();
+      }
+      expect(document.body.textContent ?? '').not.toContain('主力电脑');
+
+      // 设备许可确认后刷新：立刻解锁，等待提示消失。
+      devices[0]!.canDispatch = true;
+      await user.click(trigger);
+      await user.click(await screen.findByRole('button', { name: '刷新已配对电脑' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: '新建会话' })).toBeEnabled());
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+      expect(screen.queryByText(/正在确认执行许可/)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '发送第一条任务' })).toBeDisabled(); // 无输入时仍禁用
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-SPEC-09：无可派发设备时自动选择仍受门禁，历史会话只读可浏览但输入框与发送禁用', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const sessionA = makeRemoteSession({ id: 'sess-study-1', projectId: PROJECT_A.id });
+    const devices = [
+      device({
+        installId: INSTALL_LOCAL,
+        workerNodeId: NODE_LOCAL,
+        hostname: '书房电脑',
+        online: true,
+        canDispatch: false,
+      }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+        online: true,
+        canDispatch: false,
+      }),
+    ];
+
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices });
+      }
+      if (url.pathname === '/api/v1/code/sessions') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      // 自动选择仍落到 preferred 的书房电脑，但草稿与发送被执行许可门禁拦住。
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (call) =>
+              call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_LOCAL}`
+          )
+        ).toBe(true)
+      );
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      // 历史会话仍可浏览，输入框与发送按钮禁用并展示等待许可提示。
+      expect((await screen.findAllByText('远程会话')).length).toBeGreaterThan(0);
+      const composer = await screen.findByLabelText('消息输入框');
+      expect(composer).toBeDisabled();
+      expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+      await waitFor(() =>
+        expect(screen.getAllByText(/电脑已连接，正在确认执行许可，请稍候/).length).toBeGreaterThan(0)
+      );
+      expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+      for (const button of screen.getAllByRole('button', { name: '添加工作区' })) {
+        expect(button).toBeDisabled();
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-SPEC-09：worker-devices 读取失败导致 canDispatch 未知时保留在线显示与历史浏览但只读禁发', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse(
+          { error: { code: 'INTERNAL', message: 'device list unavailable' } },
+          500
+        );
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      // 仍保留在线显示与历史浏览。
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      await waitFor(() =>
+        expect(screen.getAllByText(/电脑已连接，正在确认执行许可，请稍候/).length).toBeGreaterThan(0)
+      );
+      expect(screen.getByRole('button', { name: '新建会话' })).toBeDisabled();
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+      expect(screen.getByRole('button', { name: '发送第一条任务' })).toBeDisabled();
+      for (const button of screen.getAllByRole('button', { name: '添加工作区' })) {
+        expect(button).toBeDisabled();
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-ENG-10：纯键盘打开状态浮层焦点入内、Tab 切机，Escape/点击外部/操作后焦点复位触发按钮', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const devices = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+      }),
+    ];
+
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices });
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+
+      trigger.focus();
+      expect(trigger).toHaveFocus();
+      await user.keyboard('{Enter}');
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+
+      // Tab 顺畅走到「客厅电脑」的切换按钮并回车切机。
+      const selectB = within(panel).getByRole('button', { name: '选择电脑 客厅电脑' });
+      for (let step = 0; step < 20 && document.activeElement !== selectB; step += 1) {
+        await user.tab();
+      }
+      expect(selectB).toHaveFocus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(screen.queryAllByText('客厅仓库').length).toBeGreaterThan(0));
+      // 切机后焦点仍留在浮层内，不逃逸到页面背景。
+      expect(panel.contains(document.activeElement)).toBe(true);
+      await waitFor(() => expect(selectB).toHaveAttribute('aria-pressed', 'true'));
+
+      // Escape 关闭后焦点准确回到触发按钮。
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument()
+      );
+      expect(trigger).toHaveFocus();
+
+      // 点击外部关闭同样恢复触发按钮焦点。
+      await user.keyboard('{Enter}');
+      await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      fireEvent.mouseDown(document.body);
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument()
+      );
+      expect(trigger).toHaveFocus();
+
+      // 操作后（在浮层内创建会话）关闭也恢复触发按钮焦点。
+      await user.keyboard('{Enter}');
+      const reopenPanel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(
+        within(reopenPanel).getByRole('button', { name: '在所选目录新建并行 Code 会话' })
+      );
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument()
+      );
+      expect(trigger).toHaveFocus();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-ENG-10：接管确认模态框初始焦点入内、Tab/Shift+Tab 循环不出框、Escape 取消与确认后复位焦点', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+    const view = render(
+      <ClaimDialogHarness onConfirm={onConfirm} onCancel={onCancel} closeOnConfirm />
+    );
+    const trigger = screen.getByRole('button', { name: '打开接管确认' });
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: '接管旧工作区' });
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    const buttons = within(dialog).getAllByRole('button');
+    expect(buttons.map((button) => button.getAttribute('aria-label') ?? button.textContent?.trim())).toEqual([
+      '关闭接管确认',
+      '取消',
+      '确认接管',
+    ]);
+
+    // 从弹窗容器开始 Tab：依次经过关闭、取消、确认，再回绕到关闭；Shift+Tab 反向回绕。
+    await user.tab();
+    expect(buttons[0]).toHaveFocus();
+    await user.tab();
+    expect(buttons[1]).toHaveFocus();
+    await user.tab();
+    expect(buttons[2]).toHaveFocus();
+    await user.tab();
+    expect(buttons[0]).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.tab({ shift: true });
+    expect(buttons[2]).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(buttons[1]).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape 取消：回调一次、关闭后焦点回到触发按钮。
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(onCancel).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument()
+    );
+    expect(trigger).toHaveFocus();
+    view.unmount();
+
+    // 确认流程：键盘激活确认按钮后关闭并恢复焦点。
+    onConfirm.mockClear();
+    onCancel.mockClear();
+    const confirmView = render(
+      <ClaimDialogHarness onConfirm={onConfirm} onCancel={onCancel} closeOnConfirm />
+    );
+    const trigger2 = screen.getByRole('button', { name: '打开接管确认' });
+    trigger2.focus();
+    await user.keyboard('{Enter}');
+    const dialog2 = await screen.findByRole('dialog', { name: '接管旧工作区' });
+    await waitFor(() => expect(dialog2.contains(document.activeElement)).toBe(true));
+    for (let step = 0; step < 6 && document.activeElement?.textContent?.trim() !== '确认接管'; step += 1) {
+      await user.tab();
+    }
+    expect(document.activeElement?.textContent?.trim()).toBe('确认接管');
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(onConfirm).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument()
+    );
+    expect(trigger2).toHaveFocus();
+    expect(onCancel).not.toHaveBeenCalled();
+    confirmView.unmount();
+  });
+
+  it('M3-ENG-10：接管确认 busy 时按钮禁用、Escape 不关闭且 Tab 仍留在弹窗内', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+    render(<ClaimDialogHarness onConfirm={onConfirm} onCancel={onCancel} busy />);
+    const trigger = screen.getByRole('button', { name: '打开接管确认' });
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: '接管旧工作区' });
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    for (const button of within(dialog).getAllByRole('button')) {
+      expect(button).toBeDisabled();
+    }
+    await user.keyboard('{Escape}');
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: '接管旧工作区' })).toBeInTheDocument();
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 });

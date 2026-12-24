@@ -36,6 +36,8 @@ import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import {
   workerAddWorkspaceOfflineHint,
   workerOfflineDraftBanner,
+  workerPermitPendingDraftBanner,
+  workerPermitPendingHint,
   type WorkerSurfaceMode,
 } from '../lib/codeWorkerCopy';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
@@ -69,6 +71,11 @@ export interface CodeDraftCreateParams {
 
 export interface CodeDraftSessionProps {
   status: CodeWorkspaceStatusDto | null;
+  /**
+   * V5-WIN-02 r9：目标电脑是否已确认可派发（同快照 online && canDispatch===true）。
+   * online 仍只用于展示；未传时兼容按 online 判定。
+   */
+  dispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   /** 语音转写需要；未传时保留麦克风但会提示不可用（测试/裸组件） */
@@ -134,6 +141,7 @@ const fieldStyle = {
 
 export function CodeDraftSession({
   status,
+  dispatchReady,
   workerSurface = 'remote',
   api,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
@@ -245,10 +253,19 @@ export function CodeDraftSession({
   const currentProject =
     projects.find((item) => item.id === projectId) ?? null;
   const online = Boolean(status?.online);
+  // V5-WIN-02 r9：在线展示与写入许可分离；online 但 canDispatch 非 true/未知时只读浏览、禁用提交。
+  const canDispatch = typeof dispatchReady === 'boolean' ? dispatchReady : online;
+  const writeAllowed = online && canDispatch;
+  const permitPending = online && !canDispatch;
+  const writeBlockedHint = !online
+    ? workerAddWorkspaceOfflineHint(workerSurface)
+    : permitPending
+      ? workerPermitPendingHint(workerSurface)
+      : undefined;
   const canSend =
     Boolean(currentProject) &&
     Boolean(currentAgent?.ready) &&
-    online &&
+    writeAllowed &&
     content.trim().length > 0 &&
     !submitting;
 
@@ -517,6 +534,20 @@ export function CodeDraftSession({
             </div>
           )}
 
+          {permitPending && (
+            <div
+              role="status"
+              className="rounded-2xl border px-3 py-2 text-[11px] text-center"
+              style={{
+                backgroundColor: 'var(--warn-bg)',
+                color: 'var(--warn-text)',
+                borderColor: 'var(--warn-border)',
+              }}
+            >
+              {workerPermitPendingDraftBanner(workerSurface)}
+            </div>
+          )}
+
           {projects.length === 0 ? (
             <div
               className="rounded-3xl border px-5 py-6 flex flex-col items-center gap-3 text-center"
@@ -539,8 +570,8 @@ export function CodeDraftSession({
               <button
                 type="button"
                 onClick={onAddWorkspace}
-                disabled={!online}
-                title={!online ? workerAddWorkspaceOfflineHint(workerSurface) : undefined}
+                disabled={!writeAllowed}
+                title={writeBlockedHint}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: 'var(--ink-btn)',
@@ -643,8 +674,8 @@ export function CodeDraftSession({
                     type="button"
                     onClick={onAddWorkspace}
                     aria-label="添加工作区"
-                    disabled={!online}
-                    title={!online ? workerAddWorkspaceOfflineHint(workerSurface) : undefined}
+                    disabled={!writeAllowed}
+                    title={writeBlockedHint}
                     className="inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{
                       borderColor: 'var(--border)',
@@ -658,7 +689,7 @@ export function CodeDraftSession({
                   <WorkflowSkillDropdown
                     value={workflowSkill}
                     options={workflowSkills}
-                    disabled={!online || submitting}
+                    disabled={!writeAllowed || submitting}
                     onChange={setWorkflowSkill}
                   />
                 </div>
@@ -666,7 +697,7 @@ export function CodeDraftSession({
                 <textarea
                   aria-label="新会话任务输入框"
                   value={content}
-                  disabled={!online || submitting}
+                  disabled={!writeAllowed || submitting}
                   onChange={(event) => {
                     setContent(event.target.value);
                     setError(null);
@@ -700,7 +731,7 @@ export function CodeDraftSession({
                       <select
                         aria-label="选择权限模式"
                         value={permissionMode}
-                        disabled={!online || submitting}
+                        disabled={!writeAllowed || submitting}
                         onChange={(event) =>
                           setPermissionMode(
                             event.target.value as CodePermissionMode
@@ -726,7 +757,7 @@ export function CodeDraftSession({
                       type="checkbox"
                       aria-label="隔离 worktree"
                       checked={worktree}
-                      disabled={!online || submitting}
+                      disabled={!writeAllowed || submitting}
                       onChange={(event) => setWorktree(event.target.checked)}
                     />
                     <span>隔离 worktree</span>
@@ -737,7 +768,7 @@ export function CodeDraftSession({
                     <select
                       aria-label="选择代码助手"
                       value={agentId}
-                      disabled={!online || submitting}
+                      disabled={!writeAllowed || submitting}
                       onChange={(event) =>
                         setAgentId(event.target.value as CodeAgentId)
                       }
@@ -765,7 +796,7 @@ export function CodeDraftSession({
                       selectedModelId={modelId}
                       selections={modelOptions}
                       legacyReasoningEfforts={currentAgent?.reasoningEfforts}
-                      disabled={!online || submitting}
+                      disabled={!writeAllowed || submitting}
                       onClick={() => setModelPanelOpen(true)}
                     />
                   </div>
@@ -781,7 +812,7 @@ export function CodeDraftSession({
                     selections={modelOptions}
                     legacyReasoningEfforts={currentAgent?.reasoningEfforts}
                     emptyHint={currentAgent?.modelListNote}
-                    disabled={!online || submitting}
+                    disabled={!writeAllowed || submitting}
                     loading={capLoading}
                     error={capError}
                     onSelect={(nextModelId, nextOptions) => {
@@ -841,9 +872,9 @@ export function CodeDraftSession({
                           ? '松开结束说话'
                           : '按住说话'
                     }
-                    disabled={!online || submitting || transcribing || !api}
+                    disabled={!writeAllowed || submitting || transcribing || !api}
                     onPointerDown={() => {
-                      if (!online || !api) return;
+                      if (!writeAllowed || !api) return;
                       void startRecording();
                     }}
                     onPointerUp={() => stopRecording()}
@@ -988,7 +1019,7 @@ export function CodeDraftSession({
                 setWorkspaceSheetOpen(false);
                 onAddWorkspace();
               }}
-              disabled={!online}
+              disabled={!writeAllowed}
               className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-2xl border border-dashed text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               style={{
                 borderColor: 'var(--border)',

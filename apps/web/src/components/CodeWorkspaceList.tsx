@@ -23,7 +23,11 @@ import {
   type CodeAgentQueueStateDto,
   type CodeSessionDto,
 } from '@nbot/shared';
-import { workerWorkspaceOfflineHint, type WorkerSurfaceMode } from '../lib/codeWorkerCopy';
+import {
+  workerPermitPendingWorkspaceHint,
+  workerWorkspaceOfflineHint,
+  type WorkerSurfaceMode,
+} from '../lib/codeWorkerCopy';
 import { CodeSessionMenu } from './CodeSessionMenu';
 
 const COLLAPSED_STORAGE_KEY = 'nbot.code.collapsedWorkspaces';
@@ -92,6 +96,8 @@ export interface CodeWorkspaceListProps {
   onOpenArchived?: () => void;
   /** 目标电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
   workerOnline?: boolean;
+  /** V5-WIN-02 r9：同快照写入许可（online && canDispatch===true）；仅在线未确认许可时也置灰写入入口。 */
+  workerDispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   /** B2-2：agy 等活动锁状态；用于会话行「运行中」徽标 */
@@ -114,12 +120,17 @@ export function CodeWorkspaceList({
   onDeleteSession,
   onCopySessionId,
   workerOnline = true,
+  workerDispatchReady,
   workerSurface = 'remote',
   agentActivity = null,
   agentQueueBySession = {},
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
+  const permitPending =
+    workerOnline && typeof workerDispatchReady === 'boolean' && !workerDispatchReady;
+  const writeBlocked = offline || permitPending;
   const offlineHint = workerWorkspaceOfflineHint(workerSurface);
+  const blockedHint = offline ? offlineHint : workerPermitPendingWorkspaceHint(workerSurface);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(readCollapsed);
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
   const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
@@ -219,10 +230,10 @@ export function CodeWorkspaceList({
         <button
           type="button"
           aria-label="添加工作区"
-          title={offline ? offlineHint : '添加工作区'}
+          title={writeBlocked ? blockedHint : '添加工作区'}
           data-nav-action="add-workspace"
           onClick={onAddWorkspace}
-          disabled={offline}
+          disabled={writeBlocked}
           className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           style={{ color: 'var(--text-2)' }}
         >
@@ -230,7 +241,7 @@ export function CodeWorkspaceList({
         </button>
       </div>
 
-      {offline && (
+      {writeBlocked && (
         <p
           role="status"
           className="mx-1 mb-1 px-2 py-1.5 rounded-xl text-[10.5px] leading-relaxed"
@@ -240,7 +251,7 @@ export function CodeWorkspaceList({
             border: '1px solid var(--warn-border)',
           }}
         >
-          {offlineHint}
+          {blockedHint}
         </p>
       )}
 
@@ -263,8 +274,8 @@ export function CodeWorkspaceList({
             type="button"
             data-nav-action="add-workspace"
             onClick={onAddWorkspace}
-            disabled={offline}
-            title={offline ? offlineHint : undefined}
+            disabled={writeBlocked}
+            title={writeBlocked ? blockedHint : undefined}
             className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--ink-btn)',
@@ -324,10 +335,10 @@ export function CodeWorkspaceList({
                 <button
                   type="button"
                   aria-label={`在 ${workspace.name} 新建会话`}
-                  title={offline ? offlineHint : '在此工作区新建会话'}
+                  title={writeBlocked ? blockedHint : '在此工作区新建会话'}
                   data-nav-action="new-session"
                   onClick={() => onNewSession(workspace.id)}
-                  disabled={offline}
+                  disabled={writeBlocked}
                   className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{ color: 'var(--text-2)' }}
                 >
@@ -365,8 +376,8 @@ export function CodeWorkspaceList({
                       type="button"
                       role="menuitem"
                       data-nav-action="new-session"
-                      disabled={offline}
-                      title={offline ? offlineHint : undefined}
+                      disabled={writeBlocked}
+                      title={writeBlocked ? blockedHint : undefined}
                       onClick={() => {
                         setMenuWorkspaceId(null);
                         onNewSession(workspace.id);
@@ -393,8 +404,8 @@ export function CodeWorkspaceList({
                         type="button"
                         role="menuitem"
                         data-nav-action="upgrade-workflow"
-                        disabled={offline}
-                        title={offline ? offlineHint : undefined}
+                        disabled={writeBlocked}
+                        title={writeBlocked ? blockedHint : undefined}
                         onClick={() => {
                           setMenuWorkspaceId(null);
                           onUpgradeWorkflow(workspace.id);
@@ -429,8 +440,8 @@ export function CodeWorkspaceList({
                     <button
                       type="button"
                       onClick={() => onNewSession(workspace.id)}
-                      disabled={offline}
-                      title={offline ? offlineHint : undefined}
+                      disabled={writeBlocked}
+                      title={writeBlocked ? blockedHint : undefined}
                       className="mx-2 ml-7 px-2 py-1.5 rounded-lg text-left text-[10.5px] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       style={{ color: 'var(--muted)' }}
                     >

@@ -29,6 +29,7 @@ import {
   workerNewSessionOfflineHint,
   workerOfflinePillLabel,
   workerOnlinePillLabel,
+  workerPermitPendingHint,
   type WorkerSurfaceMode,
 } from '../lib/codeWorkerCopy';
 import logoUrl from '../assets/nbot-logo.png';
@@ -81,6 +82,8 @@ export interface SidebarProps {
   onCloseMobileNav?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
+  /** V5-WIN-02 r9：同快照写入许可（online && canDispatch===true）；仅在线未确认时新建会话置灰并提示等待。 */
+  workerDispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   /** V5-WIN-02：Code 模式左下角头像旁的可点击电脑状态浮层（由 App 注入 WorkerStatusPopover）。 */
@@ -152,6 +155,7 @@ export function Sidebar({
   onCloseMobileNav,
   onLogout,
   workerOnline = false,
+  workerDispatchReady,
   workerSurface = 'remote',
   codeWorkerStatusSlot,
   onCopyConversationId,
@@ -163,6 +167,14 @@ export function Sidebar({
 }: SidebarProps) {
   const isOwner = user.role === 'owner';
   const isCodeMode = isOwner && activeNav === 'code';
+  const codePermitPending =
+    workerOnline && typeof workerDispatchReady === 'boolean' && !workerDispatchReady;
+  const codeWriteBlocked = !workerOnline || codePermitPending;
+  const newSessionBlockedHint = !workerOnline
+    ? workerNewSessionOfflineHint(workerSurface)
+    : codePermitPending
+      ? workerPermitPendingHint(workerSurface)
+      : undefined;
   const [filter, setFilter] = useState<ConversationFilter>(readStoredFilter);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuView, setMenuView] = useState<'menu' | 'profile'>('menu');
@@ -537,12 +549,12 @@ export function Sidebar({
               <button
                 type="button"
                 onClick={onNewCodeSession}
-                disabled={!workerOnline}
+                disabled={codeWriteBlocked}
                 aria-label="新建会话"
                 title={
-                  workerOnline
-                    ? undefined
-                    : workerNewSessionOfflineHint(workerSurface)
+                  codeWriteBlocked
+                    ? newSessionBlockedHint
+                    : undefined
                 }
                 className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
@@ -553,13 +565,13 @@ export function Sidebar({
                 <Plus size={14} strokeWidth={2.5} />
                 <span>新建会话</span>
               </button>
-              {!workerOnline && (
+              {codeWriteBlocked && (
                 <p
                   role="status"
                   className="px-1 pt-1 text-[10.5px] leading-relaxed"
                   style={{ color: 'var(--muted)' }}
                 >
-                  {workerNewSessionOfflineHint(workerSurface)}
+                  {newSessionBlockedHint}
                 </p>
               )}
             </>

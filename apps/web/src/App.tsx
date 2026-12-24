@@ -120,10 +120,12 @@ import {
 } from './lib/api';
 import {
   isTauriDesktop,
+  LocalDirectoryTargetBlockedError,
   pickAndAuthorizeProject,
   resolveLocalDirectoryTarget,
 } from './lib/desktopBridge';
 import {
+  CodeStatusRequestStaleError,
   normalizeCodeInstallId,
   resolveRemoteCodeStatus,
   type CodeStatusSource,
@@ -133,6 +135,8 @@ import {
   workerOfflineGateTitle,
   workerOfflinePillLabel,
   workerOnlinePillLabel,
+  workerPermitPendingGateDetail,
+  workerPermitPendingGateTitle,
   workerSurfaceFromLocal,
   type WorkerSurfaceMode,
 } from './lib/codeWorkerCopy';
@@ -216,6 +220,27 @@ function createSourceReadScope(generationKey: string): SourceReadScope {
     settledApprovals: new Set<string>(), settledQuestions: new Set<string>(),
   };
 }
+
+/**
+ * V5-WIN-02 r9：最近一次已确认的远程目标快照。
+ * 写操作（添加目录、新建会话、发消息、接管确认）只读取与提交校验此快照，
+ * 绝不复用可能被迟到响应改写的界面状态。
+ */
+type ConfirmedCodeTarget = {
+  mode: 'local' | 'remote';
+  installId: string | null;
+  dispatchReady: boolean;
+  selectionEpoch: number;
+  scope: SourceReadScope;
+};
+
+type LegacyClaimRequest = {
+  projectId: string;
+  name: string;
+  absPath: string;
+  installId: string;
+  origin: 'add-workspace' | 'popover-authorize';
+};
 
 type CodeMessageLoadState = Readonly<{
   sessionId: string;
@@ -514,14 +539,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const manualRemoteInstallIdRef = useRef<string | null>(null);
   const [selectedRemoteInstallId, setSelectedRemoteInstallId] = useState<string | null>(null);
   const [onlineDeviceCount, setOnlineDeviceCount] = useState(0);
+  /** V5-WIN-02 r9：远程写入许可门禁（同快照 online && canDispatch===true 且定向状态在线；旧 CLI 回退按 online）。 */
+  const [remoteDispatchReady, setRemoteDispatchReady] = useState(false);
   /** V5-WIN-02：旧命令行遗留同路径工作区接管确认。 */
-  const [legacyClaimRequest, setLegacyClaimRequest] = useState<{
-    projectId: string;
-    name: string;
-    absPath: string;
-    installId: string;
-    origin: 'add-workspace' | 'popover-authorize';
-  } | null>(null);
+  const [legacyClaimRequest, setLegacyClaimRequest] = useState<LegacyClaimRequest | null>(null);
+  const legacyClaimRequestRef = useRef<LegacyClaimRequest | null>(legacyClaimRequest);
+  legacyClaimRequestRef.current = legacyClaimRequest;
+  const legacyClaimTokenRef = useRef(0);
+  const legacyClaimInFlightRef = useRef(false);
   const [legacyClaimBusy, setLegacyClaimBusy] = useState(false);
   const [legacyClaimError, setLegacyClaimError] = useState<string | null>(null);
   /**
@@ -540,6 +565,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const effectiveOnline = desktopLocalMode
     ? desktopWorker.localOnline
     : Boolean(effectiveCodeStatus?.online);
+  /**
+   * V5-WIN-02 r9：写入许可与「在线展示」分离。
+   * - 本地：本机壳/中枢确认在线（localOnline）才可写；
+   * - 远程：仅选定设备同快照 online && canDispatch===true 且定向状态在线才解锁（旧 CLI 兼容回退按 online）；
+   * - 仅在线但 canDispatch 非 true 或未知时保留在线显示与只读浏览，但新建/草稿提交/发消息全部禁用。
+   */
+  const effectiveDispatchReady = desktopLocalMode
+    ? Boolean(desktopWorker.localOnline)
+    : Boolean(effectiveCodeStatus?.online) &&
+      (codeStatusSource === 'global' || remoteDispatchReady);
+  const desktopLocalModeRef = useRef(desktopLocalMode);
+  desktopLocalModeRef.current = desktopLocalMode;
+  const effectiveOnlineRef = useRef(effectiveOnline);
+  effectiveOnlineRef.current = effectiveOnline;
+  const effectiveCodeStatusRef = useRef(effectiveCodeStatus);
+  effectiveCodeStatusRef.current = effectiveCodeStatus;
+  const effectiveDispatchReadyRef = useRef(effectiveDispatchReady);
+  effectiveDispatchReadyRef.current = effectiveDispatchReady;
   /** B2-2：agy 等活动锁实时状态；null 表示当前空闲 */
   const [codeAgentActivity, setCodeAgentActivity] =
     useState<CodeAgentActivityDto | null>(null);
@@ -823,7 +866,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, []);
   const [, setAttentionContextVersion] = useState(0);
   const codeSourceReadRef = useRef<SourceReadScope>(createSourceReadScope(attentionGeneration));
+  /** V5-WIN-02 r9：切机/身份切换版本号；每次手动切机或身份变化立即推进，使所有在途旧刷新作废。 */
+  const selectionEpochRef = useRef(0);
+  /** V5-WIN-02 r9：最近一次通过三重要素校验后提交的目标快照；写操作只认它。 */
+  const confirmedCodeTargetRef = useRef<ConfirmedCodeTarget | null>(null);
   if (codeSourceReadRef.current.generationKey !== attentionGeneration) {
+    selectionEpochRef.current += 1;
+    confirmedCodeTargetRef.current = null;
+    legacyClaimTokenRef.current += 1;
+    legacyClaimInFlightRef.current = false;
+    legacyClaimRequestRef.current = null;
     codeSourceReadRef.current = createSourceReadScope(attentionGeneration);
   }
   const activeQueueIdentity = useMemo<QueueRequestIdentity | null>(() => {
@@ -893,6 +945,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setAttentionTarget(undefined);
     setAttentionSourceGate(null);
     notificationOpenToastRef.current = null;
+    // 身份/代际切换：使在途旧刷新、旧接管确认与目标快照全部失效。
+    selectionEpochRef.current += 1;
+    confirmedCodeTargetRef.current = null;
+    setRemoteDispatchReady(false);
+    legacyClaimTokenRef.current += 1;
+    legacyClaimInFlightRef.current = false;
+    legacyClaimRequestRef.current = null;
+    setLegacyClaimRequest(null);
+    setLegacyClaimBusy(false);
+    setLegacyClaimError(null);
     // 保留旧访问引用与壳状态仅用于阻止同一会话在续期/换代后自动重新发起访问；旧访问控制器已随换代中止。
     stagedAttentionVisit.current = null;
   }, []);
@@ -932,6 +994,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     attentionContextRef.current = { ...next, bindingKey: current.bindingKey };
     const nextKey = buildAttentionGenerationKey(next);
     if (codeSourceReadRef.current.generationKey !== nextKey) {
+      selectionEpochRef.current += 1;
+      confirmedCodeTargetRef.current = null;
       codeSourceReadRef.current = createSourceReadScope(nextKey);
     }
     clearAttentionGenerationState();
@@ -1581,6 +1645,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
     const originIdentity = captureCurrentQueueIdentity();
     const epoch = scope.epoch;
     const request = ++scope.globalRequest;
+    // V5-WIN-02 r9：身份作用域 + 请求序号 + 切机版本号三重要素；任一过期即丢弃整次刷新，所有状态提交绝不部分写入。
+    const selectionEpoch = selectionEpochRef.current;
+    const isCurrent = () =>
+      codeSourceReadRef.current === scope &&
+      scope.epoch === epoch &&
+      scope.globalRequest === request &&
+      selectionEpochRef.current === selectionEpoch &&
+      !explicitAttentionDeniedRef.current;
     const workerView = desktopWorkerRef.current;
     const localMode = Boolean(workerView.localMode);
     const localInstallId = localMode ? normalizeCodeInstallId(workerView.status?.installId) : null;
@@ -1594,6 +1666,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         devices?: WorkerDeviceStatus[] | null;
         devicesError?: string | null;
         selectedInstallId?: string | null;
+        dispatchReady?: boolean;
         onlineDeviceCount?: number;
       }> = localMode
         ? localInstallId
@@ -1601,18 +1674,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               source: 'local' as const,
               status: scoped,
               selectedInstallId: localInstallId,
+              dispatchReady: Boolean(desktopWorkerRef.current.localOnline),
               onlineDeviceCount: 0,
             }))
           : Promise.resolve({
               source: 'local' as const,
               status: null,
               selectedInstallId: null,
+              dispatchReady: false,
               onlineDeviceCount: 0,
             })
         : resolveRemoteCodeStatus({
             api,
             manualInstallId,
             describeDevicesError: describeWorkerDeviceListError,
+            isCurrent,
           });
       const [statusOutcome, sRes, apvRes, wfRes, bkRes, rulesRes, actRes] =
         await Promise.all([
@@ -1624,7 +1700,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
           api.listCodePermissionRules().catch(() => null),
           api.getCodeAgentActivity().catch(() => null),
         ]);
-      if (codeSourceReadRef.current !== scope || explicitAttentionDeniedRef.current) return;
+      // 提交前严格核对三重要素：A 的迟到响应绝不允许覆盖 B 的选定目标、设备列表、工作区、助手、审批计数。
+      if (!isCurrent()) return;
       setCodeStatusSource(statusOutcome.source);
       if (statusOutcome.status) setCodeStatus(statusOutcome.status);
       if (localMode) {
@@ -1632,11 +1709,30 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setRemoteDevicesError(null);
         setSelectedRemoteInstallId(null);
         setOnlineDeviceCount(0);
+        setRemoteDispatchReady(false);
+        confirmedCodeTargetRef.current = {
+          mode: 'local',
+          installId: localInstallId,
+          dispatchReady: Boolean(desktopWorkerRef.current.localOnline),
+          selectionEpoch,
+          scope,
+        };
       } else {
+        const nextSelectedInstallId = statusOutcome.selectedInstallId ?? null;
+        const nextDispatchReady = statusOutcome.dispatchReady === true;
         setRemoteDevices(statusOutcome.devices ?? null);
         setRemoteDevicesError(statusOutcome.devicesError ?? null);
-        setSelectedRemoteInstallId(statusOutcome.selectedInstallId ?? null);
+        setSelectedRemoteInstallId(nextSelectedInstallId);
         setOnlineDeviceCount(statusOutcome.onlineDeviceCount ?? 0);
+        setRemoteDispatchReady(nextDispatchReady);
+        // 写操作只认这份与界面同步提交的已确认快照；迟到响应已被 isCurrent 拦截。
+        confirmedCodeTargetRef.current = {
+          mode: 'remote',
+          installId: nextSelectedInstallId,
+          dispatchReady: nextDispatchReady,
+          selectionEpoch,
+          scope,
+        };
       }
       setCodeAgentActivity(
         actRes?.items?.find((item) => item.state !== 'idle') ?? null
@@ -1663,11 +1759,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ? cur
           : nextSessions[0]?.id ?? null;
       });
-      if (scope.epoch === epoch && scope.globalRequest === request) {
+      if (isCurrent()) {
         const items = (Array.isArray(apvRes?.items) ? apvRes.items : []).filter((item) =>
           !isLocallySettledActivePending(item, scope.settledApprovals));
         setCodeApprovals((previous) => {
-          if (codeSourceReadRef.current !== scope || scope.epoch !== epoch || scope.globalRequest !== request) return previous;
+          if (!isCurrent()) return previous;
           const active = codeViewRef.current.sessionId;
           // 当前会话由其精确快照维护，全局默认页不能挤掉直达的旧来源。
           return active ? [...previous.filter((item) => item.codeSessionId === active),
@@ -1688,22 +1784,72 @@ export function AppContent({ initialPath }: AppRouterProps) {
           detail: bkRes.lastFailedRun.errorDetail ?? undefined,
         });
       }
-    } catch {
-      // 忽略网络瞬断
+    } catch (error) {
+      // 过期请求静默丢弃；其余网络瞬断沿用原忽略语义。
+      if (error instanceof CodeStatusRequestStaleError) return;
     } finally {
-      if (codeSourceReadRef.current === scope && scope.globalRequest === request) {
+      if (isCurrent()) {
         setRemoteDevicesLoading(false);
       }
     }
   }, [api, userId, isOwnerRole, captureCurrentQueueIdentity, recordAcceptedQueueSessions]);
 
+  /**
+   * V5-WIN-02 r9：写操作统一门禁与目标绑定。
+   * 返回当前已确认快照中的目标 installId；快照过期、许可未确认或离线时返回不可写及等待原因。
+   */
+  const resolveCodeWriteGate = useCallback((): {
+    ok: boolean;
+    waitingPermit: boolean;
+    targetInstallId: string | null;
+  } => {
+    if (desktopLocalModeRef.current) {
+      if (!desktopWorkerRef.current.localOnline) {
+        return { ok: false, waitingPermit: false, targetInstallId: null };
+      }
+      const directoryTarget = resolveLocalDirectoryTarget(
+        desktopWorkerRef.current,
+        isTauriDesktop()
+      );
+      return {
+        ok: true,
+        waitingPermit: false,
+        targetInstallId: directoryTarget.kind === 'ready' ? directoryTarget.installId : null,
+      };
+    }
+    const snapshot = confirmedCodeTargetRef.current;
+    const snapshotCurrent =
+      snapshot !== null &&
+      snapshot.mode === 'remote' &&
+      snapshot.scope === codeSourceReadRef.current &&
+      snapshot.selectionEpoch === selectionEpochRef.current;
+    if (snapshotCurrent && snapshot.dispatchReady) {
+      return { ok: true, waitingPermit: false, targetInstallId: snapshot.installId };
+    }
+    const displayOnline =
+      Boolean(effectiveCodeStatusRef.current?.online) || effectiveOnlineRef.current;
+    return {
+      ok: false,
+      // 在线但 canDispatch 非 true/未知，或刚切机等待新目标确认：按等待执行许可处理；离线按离线处理。
+      waitingPermit: displayOnline,
+      targetInstallId: null,
+    };
+  }, []);
+
   /** S5：进入新会话草稿页；没有工作区时先引导添加 */
   const handleNewCodeSession = useCallback(
     (projectId?: string, agentId?: CodeAgentId) => {
       if (!isOwnerRole) return;
-      // V5-WIN-02：7 大助手都跑在目标电脑上，离线时新建会话无法执行，必须按当前模式明确拦下。
-      if (!effectiveOnline) {
-        showToast(workerOfflineGateTitle(workerSurface), workerOfflineGateDetail(workerSurface));
+      // V5-WIN-02 r9：远程仅在线但执行许可未确认/未知时不得解锁新建会话，明确提示等待。
+      if (!effectiveDispatchReady) {
+        if (effectiveOnline && !desktopLocalMode) {
+          showToast(
+            workerPermitPendingGateTitle(workerSurface),
+            workerPermitPendingGateDetail(workerSurface)
+          );
+        } else {
+          showToast(workerOfflineGateTitle(workerSurface), workerOfflineGateDetail(workerSurface));
+        }
         return;
       }
       const projects = effectiveCodeStatus?.projects ?? [];
@@ -1731,7 +1877,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     },
     [
       effectiveCodeStatus,
+      effectiveDispatchReady,
       effectiveOnline,
+      desktopLocalMode,
       isOwnerRole,
       navigate,
       showToast,
@@ -1912,7 +2060,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [handleCopyConversationId]
   );
 
-  /** V5-WIN-02：添加工作区同样依赖目标电脑在线，离线时按当前模式统一拦截并说明原因 */
+  /** V5-WIN-02：添加工作区同样依赖目标电脑在线，离线/等待执行许可时按当前模式统一拦截并说明原因 */
   const handleOpenAddWorkspace = useCallback(() => {
     // S11 回修：桌面本机目录入口在未确认/离线/身份不明时禁止打开，并明确提示本机待确认/离线。
     const directoryTarget = resolveCurrentDirectoryTarget();
@@ -1920,34 +2068,69 @@ export function AppContent({ initialPath }: AppRouterProps) {
       showToast('本机待确认或离线', directoryTarget.message);
       return;
     }
-    if (!effectiveOnline) {
-      showToast(workerOfflineGateTitle(workerSurface), workerOfflineGateDetail(workerSurface));
+    if (!effectiveDispatchReady) {
+      if (effectiveOnline && !desktopLocalMode) {
+        showToast(
+          workerPermitPendingGateTitle(workerSurface),
+          workerPermitPendingGateDetail(workerSurface)
+        );
+      } else {
+        showToast(workerOfflineGateTitle(workerSurface), workerOfflineGateDetail(workerSurface));
+      }
       return;
     }
     setAddWorkspaceOpen(true);
-  }, [effectiveOnline, resolveCurrentDirectoryTarget, showToast, workerSurface]);
+  }, [effectiveDispatchReady, effectiveOnline, desktopLocalMode, resolveCurrentDirectoryTarget, showToast, workerSurface]);
+
+  const openLegacyClaimRequest = useCallback((request: LegacyClaimRequest) => {
+    // 新的确认实例：旧实例的在途回调全部作废，避免重入或旧请求污染新弹窗。
+    legacyClaimTokenRef.current += 1;
+    legacyClaimInFlightRef.current = false;
+    legacyClaimRequestRef.current = request;
+    setLegacyClaimBusy(false);
+    setLegacyClaimError(null);
+    setLegacyClaimRequest(request);
+  }, []);
 
   const handleAddWorkspace = useCallback(
     async (body: AuthorizedProjectCreateReq) => {
       // S11 回修：实际提交瞬间再次核验当前本机身份；未确认/离线时抛错中止，绝不退回无选择器请求。
-      // V5-WIN-02：远程模式显式携带当前选中桌面设备的 installId，多候选时由服务端精确落到该电脑。
+      // V5-WIN-02 r9：提交绑定当前已确认目标快照；快照过期或执行许可未确认时禁止提交。
       const directoryTarget = resolveCurrentDirectoryTarget();
       if (directoryTarget.kind === 'blocked') {
         throw new Error(directoryTarget.message);
       }
+      const scope = codeSourceReadRef.current;
+      const selectionEpoch = selectionEpochRef.current;
+      const originIdentity = captureCurrentQueueIdentity();
+      const gate = resolveCodeWriteGate();
+      if (!gate.ok) {
+        throw new Error(
+          gate.waitingPermit
+            ? workerPermitPendingGateDetail(workerSurface)
+            : workerOfflineGateDetail(workerSurface)
+        );
+      }
       const targetInstallId =
         directoryTarget.kind === 'ready'
           ? directoryTarget.installId
-          : desktopLocalMode
+          : desktopLocalModeRef.current
             ? null
-            : selectedRemoteInstallId;
+            : gate.targetInstallId;
+      const isOriginCurrent = () =>
+        codeSourceReadRef.current === scope &&
+        selectionEpochRef.current === selectionEpoch &&
+        (originIdentity === null || api.isQueueRequestIdentityCurrent(originIdentity));
       try {
         const created = await api.createAuthorizedProject({
           ...body,
           ...(targetInstallId ? { installId: targetInstallId } : {}),
         });
+        // 身份或切机版本已变化：旧请求不得改界面或替新目标打开草稿。
+        if (!isOriginCurrent()) return;
         setAddWorkspaceOpen(false);
         await refreshCodeWorkspace();
+        if (!isOriginCurrent()) return;
         setCodeDraftProjectId(created.id);
         setCodeDraftAgentId(null);
         setCodeDraftRuntimeKind(null);
@@ -1960,9 +2143,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         // 旧命令行遗留同路径工作区：先请主人确认；确认前零接管、零改动，取消不做任何改动。
         const claimProjectId = legacyClaimableProjectId(err);
         if (claimProjectId && targetInstallId) {
+          // 身份/切机已变化时不再弹出旧目标的接管确认。
+          if (!isOriginCurrent()) return;
           setAddWorkspaceOpen(false);
-          setLegacyClaimError(null);
-          setLegacyClaimRequest({
+          openLegacyClaimRequest({
             projectId: claimProjectId,
             name: body.name,
             absPath: body.absPath,
@@ -1976,13 +2160,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
     },
     [
       api,
-      desktopLocalMode,
-      resolveCurrentDirectoryTarget,
+      captureCurrentQueueIdentity,
       navigate,
+      openLegacyClaimRequest,
       refreshCodeWorkspace,
-      selectedRemoteInstallId,
+      resolveCodeWriteGate,
+      resolveCurrentDirectoryTarget,
       showToast,
       leaveAttentionVisit,
+      workerSurface,
     ]
   );
 
@@ -1992,40 +2178,71 @@ export function AppContent({ initialPath }: AppRouterProps) {
    */
   const handleAuthorizeLocalDirFromOverlay = useCallback(
     async (target?: { installId?: string }) => {
+      const gate = resolveCodeWriteGate();
+      if (!gate.ok) {
+        throw new LocalDirectoryTargetBlockedError(
+          gate.waitingPermit
+            ? workerPermitPendingGateDetail(workerSurface)
+            : workerOfflineGateDetail(workerSurface)
+        );
+      }
+      const scope = codeSourceReadRef.current;
+      const selectionEpoch = selectionEpochRef.current;
+      const isOriginCurrent = () =>
+        codeSourceReadRef.current === scope &&
+        selectionEpochRef.current === selectionEpoch;
       const created = await pickAndAuthorizeProject(api, {
         installId: target?.installId,
         verifyLocalTarget: () =>
           resolveLocalDirectoryTarget(desktopWorkerRef.current, isTauriDesktop()),
         onLegacyClaimable: (info) => {
-          setLegacyClaimError(null);
-          setLegacyClaimRequest({ ...info, origin: 'popover-authorize' });
+          if (!isOriginCurrent()) return;
+          openLegacyClaimRequest({ ...info, origin: 'popover-authorize' });
         },
       });
-      if (created) {
-        await refreshCodeWorkspace();
-        showToast('已添加工作区', `${created.name} · ${created.absPath}`);
-      }
+      if (!created || !isOriginCurrent()) return;
+      await refreshCodeWorkspace();
+      if (!isOriginCurrent()) return;
+      showToast('已添加工作区', `${created.name} · ${created.absPath}`);
     },
-    [api, refreshCodeWorkspace, showToast]
+    [api, openLegacyClaimRequest, refreshCodeWorkspace, resolveCodeWriteGate, showToast, workerSurface]
   );
 
   const handleCancelLegacyClaim = useCallback(() => {
-    if (legacyClaimBusy) return;
+    if (legacyClaimBusy || legacyClaimInFlightRef.current) return;
+    legacyClaimTokenRef.current += 1;
+    legacyClaimRequestRef.current = null;
     setLegacyClaimRequest(null);
     setLegacyClaimError(null);
   }, [legacyClaimBusy]);
 
   const handleConfirmLegacyClaim = useCallback(async () => {
-    const request = legacyClaimRequest;
-    if (!request || legacyClaimBusy) return;
+    const request = legacyClaimRequestRef.current;
+    if (!request || legacyClaimBusy || legacyClaimInFlightRef.current) return;
     const originIdentity = captureCurrentQueueIdentity();
+    const scope = codeSourceReadRef.current;
+    const selectionEpoch = selectionEpochRef.current;
+    const token = ++legacyClaimTokenRef.current;
+    legacyClaimInFlightRef.current = true;
+    /** 身份作用域 + 确认实例令牌同时仍有效（登出/切服/换号/重入均失效）。 */
+    const isOriginCurrent = () =>
+      legacyClaimTokenRef.current === token &&
+      codeSourceReadRef.current === scope &&
+      (originIdentity === null || api.isQueueRequestIdentityCurrent(originIdentity));
+    const isSameClaimInstance = () => legacyClaimRequestRef.current === request;
     setLegacyClaimBusy(true);
     setLegacyClaimError(null);
     try {
       const claimed = await api.claimCodeProject(request.projectId, request.installId);
-      if (originIdentity && !api.isQueueRequestIdentityCurrent(originIdentity)) return;
+      // 第一个 await 之后：身份、作用域或确认实例已变则零写入。
+      if (!isOriginCurrent() || !isSameClaimInstance()) return;
+      legacyClaimRequestRef.current = null;
       setLegacyClaimRequest(null);
       await refreshCodeWorkspace();
+      // 第二个 await 之后：登出/切服/重入同样不得打开草稿、导航或提示。
+      if (!isOriginCurrent()) return;
+      // 切机版本变化：接管本身已完成，但不得把旧目标工作区挂到新目标的草稿页。
+      if (selectionEpochRef.current !== selectionEpoch) return;
       if (request.origin === 'add-workspace') {
         setCodeDraftProjectId(claimed.id);
         setCodeDraftAgentId(null);
@@ -2037,26 +2254,34 @@ export function AppContent({ initialPath }: AppRouterProps) {
       }
       showToast('已接管旧工作区', `${claimed.name} · 原有历史记录已保留`);
     } catch (err) {
+      // catch 也只在原身份与同一确认实例下展示错误，避免旧请求污染已切走的新界面。
+      if (!isOriginCurrent() || !isSameClaimInstance()) return;
       setLegacyClaimError(
         err instanceof ApiClientError ? err.userMessage : '接管工作区失败，请稍后重试'
       );
     } finally {
-      setLegacyClaimBusy(false);
+      // finally 仅在仍属同一确认实例令牌时复位 busy；身份切换由统一重置逻辑清理。
+      if (legacyClaimTokenRef.current === token) {
+        legacyClaimInFlightRef.current = false;
+        setLegacyClaimBusy(false);
+      }
     }
   }, [
     api,
     captureCurrentQueueIdentity,
     legacyClaimBusy,
-    legacyClaimRequest,
     leaveAttentionVisit,
     navigate,
     refreshCodeWorkspace,
     showToast,
   ]);
 
-  /** V5-WIN-02 远程浮层：切换当前操作的电脑（null 恢复自动选择）；立即刷新工作区与会话。 */
+  /** V5-WIN-02 远程浮层：切换当前操作的电脑（null 恢复自动选择）；立即推进切机版本并使在途旧刷新作废。 */
   const handleSelectRemoteDevice = useCallback((installId: string | null) => {
     const normalized = installId ? normalizeCodeInstallId(installId) : null;
+    selectionEpochRef.current += 1;
+    confirmedCodeTargetRef.current = null;
+    setRemoteDispatchReady(false);
     manualRemoteInstallIdRef.current = normalized;
     setManualRemoteInstallId(normalized);
     void refreshCodeWorkspaceRef.current();
@@ -2984,7 +3209,32 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
     async (params: CodeDraftCreateParams) => {
+      // V5-WIN-02 r9：首条发送绑定当前已确认目标快照与已确认工作区；许可未确认/切机中/离线一律拒绝。
+      const surface: WorkerSurfaceMode = desktopLocalModeRef.current ? 'local' : 'remote';
+      const gate = resolveCodeWriteGate();
+      if (!gate.ok) {
+        const message = gate.waitingPermit
+          ? workerPermitPendingGateDetail(surface)
+          : workerOfflineGateDetail(surface);
+        showToast(
+          gate.waitingPermit
+            ? workerPermitPendingGateTitle(surface)
+            : workerOfflineGateTitle(surface),
+          message
+        );
+        throw new Error(message);
+      }
+      const confirmedProjects = effectiveCodeStatusRef.current?.projects ?? [];
+      if (!confirmedProjects.some((project) => project.id === params.projectId)) {
+        throw new Error('当前工作区已变化，请重新选择后再发送');
+      }
+      const scope = codeSourceReadRef.current;
+      const selectionEpoch = selectionEpochRef.current;
       const originIdentity = captureCurrentQueueIdentity();
+      const isOriginCurrent = () =>
+        codeSourceReadRef.current === scope &&
+        selectionEpochRef.current === selectionEpoch &&
+        (originIdentity === null || api.isQueueRequestIdentityCurrent(originIdentity));
       const created = await api.createCodeSession({
         projectId: params.projectId,
         agentId: params.agentId,
@@ -2997,7 +3247,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         modelOptions: params.modelOptions,
         runtimeKind: params.runtimeKind,
       });
-      if (originIdentity && !api.isQueueRequestIdentityCurrent(originIdentity)) return;
+      // 身份或切机版本已变：旧响应不得切页、挂会话或继续发消息。
+      if (!isOriginCurrent()) return;
       recordAcceptedQueueSessions([created.id], originIdentity);
       setCodeSessions((prev) => [
         created,
@@ -3022,9 +3273,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
           workflowSkill: params.workflowSkill,
           clientMsgId: params.clientMsgId,
         });
+        if (!isOriginCurrent()) {
+          rollbackSend();
+          return;
+        }
         if ('queued' in res && res.queued === true) {
           rollbackSend();
-          if (originIdentity && api.isQueueRequestIdentityCurrent(originIdentity)) {
+          if (originIdentity && isOriginCurrent()) {
             retainServerQueuedCodeSend(
               created.id,
               {
@@ -3043,6 +3298,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         await refreshCodeWorkspace();
       } catch (err) {
         rollbackSend();
+        if (!isOriginCurrent()) return;
         setCodeErrorBySession((prev) => ({
           ...prev,
           [created.id]:
@@ -3063,6 +3319,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
       enterAttentionVisit,
       captureCurrentQueueIdentity,
       recordAcceptedQueueSessions,
+      resolveCodeWriteGate,
+      showToast,
     ]
   );
 
@@ -3102,6 +3360,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
     manualRemoteInstallIdRef.current = null;
     setSelectedRemoteInstallId(null);
     setOnlineDeviceCount(0);
+    setRemoteDispatchReady(false);
+    // V5-WIN-02 r9：身份切换立即推进切机版本号并撤销旧目标快照与旧接管确认，令在途刷新与确认全部失效。
+    selectionEpochRef.current += 1;
+    confirmedCodeTargetRef.current = null;
+    legacyClaimTokenRef.current += 1;
+    legacyClaimInFlightRef.current = false;
+    legacyClaimRequestRef.current = null;
     setLegacyClaimRequest(null);
     setLegacyClaimBusy(false);
     setLegacyClaimError(null);
@@ -3505,6 +3770,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
       const nextScope = createSourceReadScope(nextKey);
       nextScope.epoch = codeSourceReadRef.current.epoch + 1;
       codeSourceReadRef.current = nextScope;
+      selectionEpochRef.current += 1;
+      confirmedCodeTargetRef.current = null;
+      setRemoteDispatchReady(false);
+      legacyClaimTokenRef.current += 1;
+      legacyClaimInFlightRef.current = false;
+      legacyClaimRequestRef.current = null;
+      setLegacyClaimRequest(null);
+      setLegacyClaimBusy(false);
+      setLegacyClaimError(null);
       attentionContextRef.current = null;
       stagedAttentionVisit.current = null;
       attentionVisitRef.current = null;
@@ -5413,6 +5687,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onCopySessionId={handleCopyCodeSessionId}
               workerOnline={effectiveOnline}
+              workerDispatchReady={effectiveDispatchReady}
               workerSurface={workerSurface}
               agentActivity={codeAgentActivity}
               agentQueueBySession={codeAgentQueueBySession}
@@ -5451,11 +5726,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onNewGroup={() => setCreateGroupOpen(true)}
         workerOnline={isOwner ? effectiveOnline : false}
+        workerDispatchReady={isOwner ? effectiveDispatchReady : false}
         workerSurface={workerSurface}
         codeWorkerStatusSlot={
           isOwner ? (
             <WorkerStatusPopover
               status={effectiveCodeStatus}
+              dispatchReady={effectiveDispatchReady}
               onCreateSession={async (params) => {
                 handleNewCodeSession(params.projectId, params.agentId);
               }}
@@ -5643,6 +5920,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onManageModelVisibility={() => navigate('/settings')}
               api={api}
               status={effectiveCodeStatus}
+              dispatchReady={effectiveDispatchReady}
               workerSurface={workerSurface}
               agentActivity={codeAgentActivity}
               agentQueueInfo={
@@ -5699,6 +5977,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onSend={async (content, clientMsgId, attachments) => {
                 if (!sid) return;
+                // V5-WIN-02 r9：发消息绑定当前已确认目标快照与许可门禁；等待许可/离线/切机中一律拒绝。
+                const gate = resolveCodeWriteGate();
+                if (!gate.ok) {
+                  const message = gate.waitingPermit
+                    ? workerPermitPendingGateDetail(workerSurface)
+                    : workerOfflineGateDetail(workerSurface);
+                  showToast(
+                    gate.waitingPermit
+                      ? workerPermitPendingGateTitle(workerSurface)
+                      : workerOfflineGateTitle(workerSurface),
+                    message
+                  );
+                  throw new Error(message);
+                }
                 if (wsConnectionState !== 'online') {
                   showToast(
                     '连接正在恢复',
@@ -5706,10 +5998,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   );
                   throw new Error('WS_NOT_ONLINE');
                 }
+                const sendScope = codeSourceReadRef.current;
+                const sendEpoch = selectionEpochRef.current;
+                const actionIdentity = captureCurrentQueueIdentity();
+                const isOriginCurrent = () =>
+                  codeSourceReadRef.current === sendScope &&
+                  selectionEpochRef.current === sendEpoch &&
+                  (actionIdentity === null || api.isQueueRequestIdentityCurrent(actionIdentity));
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
                 let submission: ReturnType<typeof activeSessionContext.prepareSubmission> | undefined;
-                const actionIdentity = captureCurrentQueueIdentity();
                 try {
                   submission = activeSessionContext.prepareSubmission(sid, {
                     workflowSkill: activeSkill, workflowMode: activeCodeSession?.workflowMode,
@@ -5721,6 +6019,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     attachments,
                     contextExclusion: submission.contextExclusion,
                   });
+                  if (!isOriginCurrent()) {
+                    rollbackSend();
+                    return;
+                  }
                   const contextDelivery = res.contextDelivery ?? res.message?.contextDelivery;
                   const queued = 'queued' in res && res.queued === true;
                   if (!submission.accepted(contextDelivery, queued)) {
@@ -5728,7 +6030,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                   if (queued) {
                     rollbackSend();
-                    if (actionIdentity && api.isQueueRequestIdentityCurrent(actionIdentity)) {
+                    if (actionIdentity && isOriginCurrent()) {
                       retainServerQueuedCodeSend(
                         sid,
                         {
@@ -5750,6 +6052,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 } catch (err) {
                   rollbackSend();
                   submission?.rejected(err);
+                  if (!isOriginCurrent()) throw err;
                   setTaskError(contextErrorMessage(err, '发送 Code 任务失败，请稍后重试'));
                   if (err instanceof ApiClientError && err.status === 409) {
                     // 直接发送被服务端拒绝时，以最新活动资格重取，禁止前端自行放行。
@@ -5762,6 +6065,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onRetryLast={async () => {
                 if (!sid) return;
+                // V5-WIN-02 r9：重试发消息同样受当前已确认目标快照与许可门禁约束。
+                const gate = resolveCodeWriteGate();
+                if (!gate.ok) {
+                  const message = gate.waitingPermit
+                    ? workerPermitPendingGateDetail(workerSurface)
+                    : workerOfflineGateDetail(workerSurface);
+                  showToast(
+                    gate.waitingPermit
+                      ? workerPermitPendingGateTitle(workerSurface)
+                      : workerOfflineGateTitle(workerSurface),
+                    message
+                  );
+                  return;
+                }
                 if (wsConnectionState !== 'online') {
                   showToast('连接正在恢复', '请稍候再重试；已执行的操作不会自动撤销');
                   return;
@@ -5794,6 +6111,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 }
                 const retrySkill =
                   lastUserMessage.workflowSkill ?? activeSkill;
+                const retryScope = codeSourceReadRef.current;
+                const retryEpoch = selectionEpochRef.current;
+                const retryIdentity = captureCurrentQueueIdentity();
+                const isRetryOriginCurrent = () =>
+                  codeSourceReadRef.current === retryScope &&
+                  selectionEpochRef.current === retryEpoch &&
+                  (retryIdentity === null || api.isQueueRequestIdentityCurrent(retryIdentity));
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 const clientMsgId = makeRetryMsgId();
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
@@ -5810,6 +6134,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     attachments: lastUserMessage.attachments,
                     contextExclusion: submission.contextExclusion,
                   });
+                  if (!isRetryOriginCurrent()) {
+                    rollbackSend();
+                    return;
+                  }
                   const contextDelivery = res.contextDelivery ?? res.message?.contextDelivery;
                   const queued = 'queued' in res && res.queued === true;
                   if (!submission.accepted(contextDelivery, queued)) {
@@ -5817,7 +6145,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                   if (queued) {
                     rollbackSend();
-                    if (actionIdentity && api.isQueueRequestIdentityCurrent(actionIdentity)) {
+                    if (actionIdentity && isRetryOriginCurrent()) {
                       retainServerQueuedCodeSend(
                         sid,
                         {
@@ -5844,6 +6172,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 } catch (err) {
                   rollbackSend();
                   submission?.rejected(err);
+                  if (!isRetryOriginCurrent()) return;
                   const message = contextErrorMessage(err, '重试失败，请稍后重试');
                   setCodeErrorBySession((prev) => ({
                     ...prev,
@@ -5855,6 +6184,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
               queuedSends={queuedSends}
               onQueueSend={(content, clientMsgId, attachments) => {
                 if (!sid) return;
+                const gate = resolveCodeWriteGate();
+                if (!gate.ok) {
+                  const message = gate.waitingPermit
+                    ? workerPermitPendingGateDetail(workerSurface)
+                    : workerOfflineGateDetail(workerSurface);
+                  showToast(
+                    gate.waitingPermit
+                      ? workerPermitPendingGateTitle(workerSurface)
+                      : workerOfflineGateTitle(workerSurface),
+                    message
+                  );
+                  throw new Error(message);
+                }
                 try {
                   enqueueContextTask(sid, { content, clientMsgId, attachments, workflowSkill: activeSkill });
                   setTaskError(null);
@@ -5882,6 +6224,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onFlushQueued={queuedSends[0]?.contextExclusion ? undefined : () => {
                 if (!sid) return;
+                const gate = resolveCodeWriteGate();
+                if (!gate.ok) {
+                  const message = gate.waitingPermit
+                    ? workerPermitPendingGateDetail(workerSurface)
+                    : workerOfflineGateDetail(workerSurface);
+                  showToast(
+                    gate.waitingPermit
+                      ? workerPermitPendingGateTitle(workerSurface)
+                      : workerOfflineGateTitle(workerSurface),
+                    message
+                  );
+                  return;
+                }
                 const actionIdentity = captureCurrentQueueIdentity();
                 if (!actionIdentity) return;
                 void codeSendQueue.retry(sid, actionIdentity);
@@ -6749,6 +7104,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       {chatToCodeSource && (
         <ChatToCodeModal
           online={effectiveOnline}
+          dispatchReady={effectiveDispatchReady}
           workerSurface={workerSurface}
           projects={effectiveCodeStatus?.projects ?? []}
           sourceTitle={chatToCodeSource.title}

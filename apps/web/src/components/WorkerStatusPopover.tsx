@@ -38,6 +38,7 @@ import {
   UNCONNECTED_HOSTNAME_PLACEHOLDER,
   workerOfflinePillLabel,
   workerOnlinePillLabel,
+  WORKER_PERMIT_PENDING_HINT,
 } from '../lib/codeWorkerCopy';
 import {
   getWorkerRuntimeStatus,
@@ -54,6 +55,8 @@ import {
 
 export interface WorkerStatusPopoverProps {
   status: CodeWorkspaceStatusDto | null;
+  /** V5-WIN-02 r9：当前目标是否已确认可派发（同快照 online && canDispatch===true）；未传时兼容按 online 判定。 */
+  dispatchReady?: boolean;
   onCreateSession: (params: {
     projectId: string;
     agentId: CodeAgentId;
@@ -79,6 +82,10 @@ const badgeToneStyles: Record<BadgeTone, CSSProperties> = {
   danger: { backgroundColor: 'var(--red-soft)', color: 'var(--red)' },
   neutral: { backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' },
 };
+
+/** V5-WIN-02 r9（M3-ENG-10）：浮层打开时可见且可聚焦的控件选择器。 */
+const POPOVER_FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function formatHubAddress(base: string): string {
   const trimmed = base.trim();
@@ -278,6 +285,7 @@ function localWorkerSummary(worker: DesktopWorkerView): {
 
 export function WorkerStatusPopover({
   status,
+  dispatchReady,
   onCreateSession,
   onAuthorizeLocalDir,
   remoteDevices = null,
@@ -493,6 +501,9 @@ export function WorkerStatusPopover({
   const online = localMode
     ? Boolean(worker?.localOnline && effectiveStatus?.online)
     : Boolean(status?.online);
+  // V5-WIN-02 r9：写入许可门禁与在线展示分离；未传 dispatchReady 时保持既有按 online 行为（兼容旧测试/入口）。
+  const canStartWork = typeof dispatchReady === 'boolean' ? online && dispatchReady : online;
+  const showPermitPending = online && !canStartWork;
   const projects = effectiveStatus?.projects ?? [];
   // 选中项目若因切换电脑/撤销授权已不存在，回到当前列表首个有效项目，避免提交陈旧 projectId。
   const effectiveProjectId = projects.some((p) => p.id === selectedProjectId)
@@ -507,7 +518,7 @@ export function WorkerStatusPopover({
     : readyAgentIds[0] ?? 'codex';
 
   const handleCreate = async () => {
-    if (!online || !effectiveProjectId || creatingRef.current) return;
+    if (!canStartWork || !effectiveProjectId || creatingRef.current) return;
     creatingRef.current = true;
     setCreating(true);
     setErrorMsg(null);
@@ -708,7 +719,7 @@ export function WorkerStatusPopover({
 
         <button
           type="button"
-          disabled={!online || readyAgentIds.length === 0 || creating}
+          disabled={!canStartWork || readyAgentIds.length === 0 || creating}
           onClick={() => void handleCreate()}
           className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-40"
           style={{
@@ -809,7 +820,7 @@ export function WorkerStatusPopover({
   const remoteDisplayHostname =
     selectedRemoteDevice?.hostname || remoteStatusHostname || null;
   const remoteOnlineDevices = activeRemoteDevices.filter(
-    (device) => device.online && device.canDispatch !== false
+    (device) => device.online === true
   ).length;
   const effectiveRemoteOnlineCount =
     typeof remoteOnlineCount === 'number'
@@ -1064,6 +1075,16 @@ export function WorkerStatusPopover({
           </p>
         )}
 
+        {showPermitPending && (
+          <p
+            role="status"
+            className="rounded-xl px-2.5 py-1.5 text-[11px] leading-relaxed"
+            style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-text)' }}
+          >
+            {WORKER_PERMIT_PENDING_HINT}
+          </p>
+        )}
+
         {showRemoteSwitcher && (
           <div
             className="pt-2 border-t flex flex-col gap-1.5"
@@ -1114,8 +1135,8 @@ export function WorkerStatusPopover({
                     Boolean(normalizedSelectedRemoteId) &&
                     normalizedId === normalizedSelectedRemoteId;
                   const hostname = device.hostname || '未命名电脑';
-                  const deviceOnline =
-                    device.online && device.canDispatch !== false;
+                  const deviceOnline = device.online === true;
+                  const deviceDispatchable = deviceOnline && device.canDispatch === true;
                   return (
                     <div
                       key={device.installId}
@@ -1134,24 +1155,35 @@ export function WorkerStatusPopover({
                         <span
                           className="text-[10px]"
                           style={{
-                            color: deviceOnline
+                            color: deviceDispatchable
                               ? 'var(--green)'
-                              : 'var(--muted)',
+                              : deviceOnline
+                                ? 'var(--warn-text)'
+                                : 'var(--muted)',
                           }}
                         >
-                          {deviceOnline ? '在线，可派活' : '离线或暂不可派活'}
+                          {deviceDispatchable
+                            ? '在线，可派活'
+                            : deviceOnline
+                              ? '在线，正在确认执行许可'
+                              : '离线'}
                         </span>
                       </div>
                       {onSelectRemoteDevice && (
                         <button
                           type="button"
-                          disabled={selected}
                           aria-label={`选择电脑 ${hostname}`}
-                          onClick={() => onSelectRemoteDevice(device.installId)}
-                          className="shrink-0 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                          aria-pressed={selected}
+                          aria-current={selected ? 'true' : undefined}
+                          onClick={() => {
+                            if (selected) return;
+                            onSelectRemoteDevice(device.installId);
+                          }}
+                          className="shrink-0 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer"
                           style={{
                             backgroundColor: 'var(--card-bg)',
-                            borderColor: 'var(--border)',
+                            borderColor: selected ? 'var(--ink-btn)' : 'var(--border)',
+                            opacity: selected ? 0.75 : 1,
                           }}
                         >
                           {selected ? '当前操作' : '切换'}
@@ -1339,6 +1371,25 @@ export function WorkerStatusPopover({
     };
   }, [open]);
 
+  // V5-WIN-02 r9（M3-ENG-10）：打开时焦点移入浮层（首个可聚焦控件，否则面板容器）；
+  // 关闭（Escape / 点击外部 / 操作后）焦点准确还原到触发按钮。
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const focusable = panel.querySelector<HTMLElement>(POPOVER_FOCUSABLE_SELECTOR);
+      if (focusable) focusable.focus();
+      else panel.focus();
+      return;
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      triggerRef.current?.focus();
+    }
+  }, [open]);
+
   return (
     <div className="relative min-w-0 max-w-full" ref={rootRef}>
       <button
@@ -1372,12 +1423,14 @@ export function WorkerStatusPopover({
             ref={panelRef}
             role="dialog"
             aria-label="电脑与 7 大外部助手状态详情"
-            className="rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+            tabIndex={-1}
+            className="rounded-3xl border p-4 flex flex-col gap-3 text-xs focus-visible:outline-2 focus-visible:outline-offset-2"
             style={{
               ...panelStyle,
               backgroundColor: 'var(--card-bg)',
               borderColor: 'var(--border)',
               boxShadow: 'var(--shadow-pill)',
+              outlineColor: 'var(--ink-btn)',
               overflowY: 'auto',
               overscrollBehavior: 'contain',
             }}

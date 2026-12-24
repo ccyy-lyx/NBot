@@ -6,10 +6,12 @@ import { Code2, X } from 'lucide-react';
 import { useState } from 'react';
 import type { AuthorizedProjectDto } from '@nbot/shared';
 import { ApiClientError } from '../lib/api';
-import { workerOfflineGateTitle, type WorkerSurfaceMode } from '../lib/codeWorkerCopy';
+import { workerOfflineGateTitle, workerPermitPendingHint, type WorkerSurfaceMode } from '../lib/codeWorkerCopy';
 
 export interface ChatToCodeModalProps {
   online: boolean;
+  /** V5-WIN-02 r9：同快照写入许可；online 但未确认执行许可时禁用创建并提示等待。 */
+  dispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   projects: AuthorizedProjectDto[];
@@ -21,6 +23,7 @@ export interface ChatToCodeModalProps {
 
 export function ChatToCodeModal({
   online,
+  dispatchReady,
   workerSurface = 'remote',
   projects,
   sourceTitle,
@@ -28,6 +31,8 @@ export function ChatToCodeModal({
   onClose,
   onSubmit,
 }: ChatToCodeModalProps) {
+  const permitPending = online && typeof dispatchReady === 'boolean' && !dispatchReady;
+  const canCreate = online && !permitPending;
   const [projectId, setProjectId] = useState(projects[0]?.id ?? '');
   const [content, setContent] = useState(
     `以下是从 Chat 会话「${sourceTitle}」确认并转交的方案，请在当前工作区执行：\n\n${initialContent}`
@@ -94,6 +99,10 @@ export function ChatToCodeModal({
               {workerSurface === 'local'
                 ? '本机离线，连接后才能新建 Code 会话。'
                 : `${workerOfflineGateTitle(workerSurface)}，连接后才能创建 Code 会话。`}
+            </p>
+          ) : permitPending ? (
+            <p className="text-xs" style={{ color: 'var(--warn-text)' }}>
+              {workerPermitPendingHint(workerSurface)}
             </p>
           ) : projects.length === 0 ? (
             <p className="text-xs" style={{ color: 'var(--muted)' }}>
@@ -176,7 +185,7 @@ export function ChatToCodeModal({
             type="button"
             disabled={
               submitting ||
-              !online ||
+              !canCreate ||
               !projectId ||
               !content.trim() ||
               projects.length === 0

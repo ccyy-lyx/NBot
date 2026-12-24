@@ -81,3 +81,33 @@ export function workerOfflineGateDetail(mode: WorkerSurfaceMode): string {
 /** 远程模式浮层/空态的离线说明。 */
 export const REMOTE_NO_ONLINE_COMPUTER_HINT =
   '当前暂无在线电脑，请先在电脑端打开并登录 NBot';
+
+/**
+ * V5-WIN-02 r9：电脑已连接（online=true）但执行许可尚未确认（canDispatch 非 true 或未知）时的等待提示。
+ * 在线展示与历史只读浏览保留，新建会话 / 添加工作区 / 草稿提交 / 发消息统一禁用并给出大白话原因。
+ */
+export const WORKER_PERMIT_PENDING_HINT = '电脑已连接，正在确认执行许可，请稍候';
+
+export function workerPermitPendingHint(mode: WorkerSurfaceMode): string {
+  return mode === 'local' ? '本机正在确认执行许可，请稍候' : WORKER_PERMIT_PENDING_HINT;
+}
+
+export function workerPermitPendingDraftBanner(mode: WorkerSurfaceMode): string {
+  return `${workerPermitPendingHint(mode)}；当前可以查看工作区与历史，确认完成前暂时不能添加工作区或发送任务。`;
+}
+
+export function workerPermitPendingComposerHint(mode: WorkerSurfaceMode): string {
+  return `${workerPermitPendingHint(mode)}（当前仅可浏览历史记录）`;
+}
+
+export function workerPermitPendingGateTitle(mode: WorkerSurfaceMode): string {
+  return mode === 'local' ? '正在确认本机执行许可' : '正在确认执行许可';
+}
+
+export function workerPermitPendingGateDetail(mode: WorkerSurfaceMode): string {
+  return workerPermitPendingHint(mode);
+}
+
+export function workerPermitPendingWorkspaceHint(mode: WorkerSurfaceMode): string {
+  return workerPermitPendingHint(mode);
+}

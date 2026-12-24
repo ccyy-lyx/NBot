@@ -7,7 +7,9 @@
  *    并支持用户在状态浮层手动切换当前操作的电脑；
  * 3. 选中桌面设备后统一以 `?installId=<选定设备>` 拉取其 projects 与 agents；
  *    无已配对在线设备时回退旧 CLI/全局状态，保持既有远程入口兼容；
- * 4. 纯函数选择逻辑与异步解析分离，便于定向测试与复用。
+ * 4. 展示在线（online）与写入许可（同快照 canDispatch）分开：只有选定设备同快照 online && canDispatch
+ *    且定向状态在线时才允许新建会话/草稿提交/发消息；设备列表读取失败（canDispatch 未知）时只读禁用；
+ * 5. 纯函数选择逻辑与异步解析分离，便于定向测试与复用。
  */
 import type { CodeWorkspaceStatusDto, WorkerDeviceStatus } from '@nbot/shared';
 import type { NBotApiClient } from './api';
@@ -28,6 +30,29 @@ export interface RemoteDeviceSelection {
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** V5-WIN-02 r9：远程刷新在切换电脑/身份后已过期（由调用方按瞬断忽略，不得提交旧结果）。 */
+export class CodeStatusRequestStaleError extends Error {
+  constructor() {
+    super('Code status request is stale');
+    this.name = 'CodeStatusRequestStaleError';
+  }
+}
+
+/**
+ * V5-WIN-02 r9：同快照可派发门禁——仅 active、在线且 canDispatch 明确为 true 的远程设备可解锁写入。
+ * online=true 但 canDispatch=false / 未知只保留在线展示与历史浏览，不得据此放行提交。
+ */
+export function isRemoteDeviceDispatchReady(
+  device: WorkerDeviceStatus | null | undefined
+): boolean {
+  return Boolean(
+    device &&
+      device.phase === 'active' &&
+      device.online === true &&
+      device.canDispatch === true
+  );
+}
 
 /** 归一化安装号为小写完整 UUID；非法/空值返回 null。 */
 export function normalizeCodeInstallId(value: string | null | undefined): string | null {
@@ -121,6 +146,8 @@ export interface RemoteCodeStatusResult {
   devicesError: string | null;
   selectedInstallId: string | null;
   selectedDevice: WorkerDeviceStatus | null;
+  /** 写入许可门禁：仅同快照选定设备 online && canDispatch===true 且定向状态在线，或兼容回退旧 CLI 在线时为 true。 */
+  dispatchReady: boolean;
   onlineDeviceCount: number;
   manualSelectionInvalid: boolean;
 }
@@ -136,12 +163,18 @@ export async function resolveRemoteCodeStatus(params: {
   api: Pick<NBotApiClient, 'getCodeStatus' | 'listWorkerDevices'>;
   manualInstallId: string | null;
   describeDevicesError: (error: unknown) => string;
+  /** 切换电脑、身份或发起新一轮刷新后返回 false；在每次 await 后检查，过期立即中止。 */
+  isCurrent?: () => boolean;
 }): Promise<RemoteCodeStatusResult> {
-  const { api, manualInstallId, describeDevicesError } = params;
+  const { api, manualInstallId, describeDevicesError, isCurrent } = params;
+  const assertCurrent = () => {
+    if (isCurrent && !isCurrent()) throw new CodeStatusRequestStaleError();
+  };
   const [summaryResult, devicesResult] = await Promise.allSettled([
     api.getCodeStatus(),
     api.listWorkerDevices(),
   ]);
+  assertCurrent();
   if (summaryResult.status === 'rejected') throw summaryResult.reason;
   const summary = summaryResult.value;
   const devices =
@@ -158,6 +191,7 @@ export async function resolveRemoteCodeStatus(params: {
   let selectedDevice = selection.selectedDevice;
   if (!selectedInstallId && devices === null) {
     // 设备列表暂不可用但汇总已给出确定性首选：仍按该 installId 查询，不省略目标。
+    // 注意此时 selectedDevice=null，canDispatch 未知，dispatchReady 保持 false（只读禁发）。
     selectedInstallId =
       normalizeCodeInstallId(summary.preferredInstallId) ??
       normalizeCodeInstallId(summary.onlineDeviceInstallIds?.[0]) ??
@@ -174,7 +208,13 @@ export async function resolveRemoteCodeStatus(params: {
       : selection.onlineDeviceCount;
 
   if (selectedInstallId) {
+    assertCurrent();
     const scoped = await api.getCodeStatus(selectedInstallId);
+    assertCurrent();
+    // 写入许可必须同时满足：同快照选定设备 online && canDispatch===true（不是列表里的其它设备），
+    // 且定向状态在线；设备列表失败（selectedDevice=null）导致 canDispatch 未知时同样不解锁。
+    const dispatchReady =
+      isRemoteDeviceDispatchReady(selectedDevice) && scoped.online === true;
     return {
       source: 'desktop',
       status: scoped,
@@ -183,10 +223,12 @@ export async function resolveRemoteCodeStatus(params: {
       devicesError,
       selectedInstallId,
       selectedDevice,
+      dispatchReady,
       onlineDeviceCount,
       manualSelectionInvalid: selection.manualSelectionInvalid,
     };
   }
+  assertCurrent();
   return {
     source: 'global',
     status: summary,
@@ -195,6 +237,8 @@ export async function resolveRemoteCodeStatus(params: {
     devicesError,
     selectedInstallId: null,
     selectedDevice: null,
+    // 兼容回退：无已选桌面设备时沿用旧 CLI 在线通道的既有写入语义。
+    dispatchReady: summary.online === true,
     onlineDeviceCount,
     manualSelectionInvalid: selection.manualSelectionInvalid,
   };

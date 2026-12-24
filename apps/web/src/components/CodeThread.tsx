@@ -58,6 +58,7 @@ import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { deriveCodeTimelineItems } from '../lib/codeTimeline';
 import {
   workerOfflineComposerHint,
+  workerPermitPendingComposerHint,
   type WorkerSurfaceMode,
 } from '../lib/codeWorkerCopy';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
@@ -215,6 +216,8 @@ function CodeQuestionHistoryCard({ question }: { question: CodeQuestionDto }) {
 export interface CodeThreadProps {
   api: NBotApiClient;
   status: CodeWorkspaceStatusDto | null;
+  /** V5-WIN-02 r9：目标电脑是否已确认可派发（同快照 online && canDispatch===true）；未传时兼容按 online。 */
+  dispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   /** B2-2：agy 等活动锁状态；其他会话运行中时显示提示条 */
@@ -337,6 +340,7 @@ export interface CodeThreadProps {
 export function CodeThread({
   api,
   status,
+  dispatchReady,
   agentActivity = null,
   agentQueueInfo = null,
   sessions,
@@ -448,6 +452,9 @@ export function CodeThread({
     };
   }, [headerMenuOpen]);
   const workerOnline = Boolean(status?.online);
+  // V5-WIN-02 r9：在线展示与写入许可分离；online 但 canDispatch 非 true/未知时仅保留浏览，发消息/排队禁用。
+  const workerWriteAllowed =
+    typeof dispatchReady === 'boolean' ? workerOnline && dispatchReady : workerOnline;
   const isRunning =
     activeSession?.status === 'running' ||
     activeSession?.status === 'waiting_approval';
@@ -1713,12 +1720,16 @@ export function CodeThread({
               setAttachError(null);
             }}
           disabled={
-            !workerOnline || uploading || Boolean(activeSession?.archivedAt)
+            !workerWriteAllowed || uploading || Boolean(activeSession?.archivedAt)
           }
           disabledHint={
             activeSession?.archivedAt
               ? '该会话已归档，请先在「已归档」中恢复后再发送（历史仍可查看）'
-              : workerOfflineComposerHint(workerSurface)
+              : !workerOnline
+                ? workerOfflineComposerHint(workerSurface)
+                : !workerWriteAllowed
+                  ? workerPermitPendingComposerHint(workerSurface)
+                  : undefined
           }
           placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           metaSlot={
@@ -1742,7 +1753,7 @@ export function CodeThread({
               <WorkflowSkillDropdown
                 value={selectedWorkflowSkill}
                 options={workflowSkills}
-                disabled={!workerOnline}
+                disabled={!workerWriteAllowed}
                 onChange={onWorkflowSkillChange}
               />
             </div>
@@ -1787,7 +1798,7 @@ export function CodeThread({
               <button
                 type="button"
                 aria-label="添加附件"
-                disabled={!workerOnline || uploading}
+                disabled={!workerWriteAllowed || uploading}
                 onClick={() => fileInputRef.current?.click()}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold disabled:opacity-50"
                 style={{
@@ -1834,7 +1845,7 @@ export function CodeThread({
               status={status}
               session={activeSession}
               rules={rules}
-              disabled={!workerOnline}
+              disabled={!workerWriteAllowed}
               onApply={onUpdateSettings}
               onApplyModel={onUpdateModelSettings}
               onSaveModelPreferences={onSaveModelPreferences}

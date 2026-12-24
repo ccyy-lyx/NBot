@@ -44,6 +44,8 @@ export interface AppShellProps {
   /** 新建草稿后自动收起手机抽屉 */
   codeDraftOpen?: boolean;
   workerOnline?: boolean;
+  /** V5-WIN-02 r9：同快照写入许可（online && canDispatch===true），用于置灰新建会话等写入入口。 */
+  workerDispatchReady?: boolean;
   /** V5-WIN-02：桌面本地模式用「本机」口径，远程模式用「电脑」口径。 */
   workerSurface?: WorkerSurfaceMode;
   /** V5-WIN-02：左下角头像旁的可点击电脑状态浮层。 */
@@ -83,6 +85,7 @@ export function AppShell({
   codeMobileHeader,
   codeDraftOpen = false,
   workerOnline = false,
+  workerDispatchReady,
   workerSurface = 'remote',
   codeWorkerStatusSlot,
   codeAttentionCount = 0,
@@ -246,6 +249,7 @@ export function AppShell({
       onCloseMobileNav={() => setMobileDrawerOpen(false)}
       onLogout={() => logout(null)}
       workerOnline={workerOnline}
+      workerDispatchReady={workerDispatchReady}
       workerSurface={workerSurface}
       codeWorkerStatusSlot={codeWorkerStatusSlot}
       archivedCount={archivedCount}
