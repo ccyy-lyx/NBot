@@ -3951,3 +3951,466 @@ describe('V5-WIN-02 r11 第 3 轮：Q3 邻近 await 写路径收口', () => {
     }
   });
 });
+
+/* ============================== V5-WIN-02 r12（e1190 特批极窄收口） ============================== */
+
+describe('V5-WIN-02 r12（e1190 特批极窄收口）：M3-SPEC-10 迟到已接受回执与 M3-ENG-09 设备先到失权', () => {
+  /**
+   * M3-SPEC-10：首条消息 POST 在途时切到电脑 B，随后成功/queued 回执迟到。
+   * 修复后回执按原 clientMsgId 合并为已提交事实，A 会话草稿必须保持为空，切回 A 不能用新键重提。
+   */
+  async function runLateFirstMessageReceiptCase(mode: 'success' | 'queued') {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const sessionPosts: Array<Record<string, unknown>> = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+      device({
+        installId: INSTALL_B, workerNodeId: NODE_B, hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2, canDispatch: true,
+      }),
+    ];
+    const content = mode === 'success'
+      ? 'R12 切机后迟到的成功首条任务\n正文第二行仅用于核对已提交事实'
+      : 'R12 切机后迟到的排队首条任务\n正文第二行仅用于核对已提交事实';
+    const contentMarker = /正文第二行仅用于核对已提交事实/;
+    const sessionId = 'sess-r12-first';
+    let createdSession: CodeSessionDto | null = null;
+    let acceptedMessage: CodeMessageDto | null = null;
+    let sendGate: Deferred<Response> | null = null;
+    let queuedItem: Record<string, unknown> | null = null;
+
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        return jsonResponse(installId
+          ? remoteStatus(installId)
+          : remoteStatus(null, {
+              online: true,
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: createdSession ? [createdSession] : [] });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sessionPosts.push(body);
+        createdSession = makeRemoteSession({
+          id: sessionId,
+          projectId: String(body.projectId ?? PROJECT_A.id),
+          projectName: PROJECT_A.name,
+          projectAbsPath: PROJECT_A.absPath,
+          title: String(body.title ?? 'R12 首条任务'),
+          status: 'idle',
+        });
+        return jsonRaw({ ok: true, data: createdSession }, 201);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/messages`) {
+        if (method === 'GET') {
+          return jsonResponse({ items: acceptedMessage ? [acceptedMessage] : [] });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        sendGate = createDeferred<Response>();
+        return sendGate.promise;
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/send-queue` && method === 'GET') {
+        return jsonResponse({
+          items: queuedItem ? [queuedItem] : [],
+          ...(queuedItem ? { statuses: { [String(queuedItem.clientMsgId)]: { status: 'queued' } } } : {}),
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/state`) {
+        return jsonResponse({
+          session: { id: sessionId, status: 'idle', activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/context`) {
+        return jsonResponse({
+          sessionId, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [],
+          prefs: { revision: '1', sessionExcludedIds: [] }, failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/recovery`) {
+        return jsonResponse({ sessionId, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/worktree`) {
+        return jsonResponse({
+          sessionId, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionId}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+
+    try {
+      vi.stubGlobal('WebSocket', TestFakeWebSocket);
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs={false}>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() => expect(screen.getAllByText('书房仓库').length).toBeGreaterThan(0));
+      const draftInput = await screen.findByLabelText('新会话任务输入框');
+      await waitFor(() => expect(draftInput).toBeEnabled());
+      await user.type(draftInput, content);
+      await user.click(screen.getByRole('button', { name: '发送第一条任务' }));
+      await waitFor(() => expect(sendGate).not.toBeNull());
+      expect(sessionPosts).toHaveLength(1);
+      expect(sessionPosts[0]).toMatchObject({ projectId: PROJECT_A.id });
+      expect(messagePosts).toHaveLength(1);
+      const firstClientMsgId = String(messagePosts[0]!.clientMsgId ?? '');
+      expect(firstClientMsgId).not.toBe('');
+      // 已进入新会话页面，首条消息 POST 仍在途。
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeInTheDocument());
+
+      // 首条消息 POST 在途时切到电脑 B。
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 客厅电脑' }));
+      await waitFor(() =>
+        expect(calls.some((call) =>
+          call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_B}`)).toBe(true));
+      await waitFor(() => expect(screen.getAllByText('客厅仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeDisabled());
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument());
+
+      const localStatusCalls = () =>
+        calls.filter((call) =>
+          call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_LOCAL}`).length;
+      const localStatusBeforeRelease = localStatusCalls();
+      const msg: CodeMessageDto = {
+        id: mode === 'success' ? 'cmsg-r12-success' : 'cmsg-r12-queued',
+        codeSessionId: sessionId,
+        senderType: 'owner',
+        workflowSkill: 'auto',
+        workflowMode: 'nbot',
+        content,
+        events: [],
+        attachments: [],
+        clientMsgId: firstClientMsgId,
+        createdAt: CONFIRMED_AT,
+      };
+      acceptedMessage = msg;
+      if (mode === 'queued') {
+        queuedItem = {
+          id: 'queue-r12-1',
+          sessionId,
+          clientMsgId: firstClientMsgId,
+          content,
+          workflowSkill: 'auto',
+          attachments: [],
+          status: 'queued',
+          position: 1,
+          createdAt: CONFIRMED_AT,
+        };
+      }
+      await act(async () => {
+        sendGate!.resolve(mode === 'queued'
+          ? jsonRaw({
+              ok: true,
+              data: {
+                queued: true,
+                clientMsgId: firstClientMsgId,
+                queueStatus: 'queued',
+                concurrentWarningCount: 0,
+                message: msg,
+              },
+            }, 202)
+          : jsonRaw({
+              ok: true,
+              data: { message: msg, concurrentWarningCount: 0 },
+            }, 201));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      // 迟到回执仍按原 clientMsgId 合并为已提交事实，且不抢切用户当前已选的电脑 B。
+      expect(messagePosts).toHaveLength(1);
+      expect(localStatusCalls()).toBe(localStatusBeforeRelease);
+      await user.click(trigger);
+      const panelAfter = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      expect(within(panelAfter).getByRole('button', { name: '选择电脑 客厅电脑' }))
+        .toHaveAttribute('aria-pressed', 'true');
+      expect(within(panelAfter).getByRole('button', { name: '选择电脑 书房电脑' }))
+        .toHaveAttribute('aria-pressed', 'false');
+
+      // 切回电脑 A：该会话草稿必须为空，不能用新 clientMsgId 重新提交同一首条工作。
+      await user.click(within(panelAfter).getByRole('button', { name: '选择电脑 书房电脑' }));
+      await waitFor(() => expect(localStatusCalls()).toBeGreaterThan(localStatusBeforeRelease));
+      await waitFor(() => expect(screen.getAllByText('书房仓库').length).toBeGreaterThan(0));
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })).not.toBeInTheDocument());
+      const composer = await screen.findByLabelText('消息输入框');
+      await waitFor(() => expect(composer).toBeEnabled());
+      expect(composer).toHaveValue('');
+      expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+      expect(messagePosts).toHaveLength(1);
+      expect(String(messagePosts[0]!.clientMsgId)).toBe(firstClientMsgId);
+      await waitFor(() => expect(screen.getAllByText(contentMarker).length).toBeGreaterThan(0));
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }
+
+  it('M3-SPEC-10：首条消息成功回执在切到 B 后迟到，A 草稿保持为空且不能用新 clientMsgId 重提', async () => {
+    await runLateFirstMessageReceiptCase('success');
+  });
+
+  it('M3-SPEC-10：首条消息 queued 回执在切到 B 后迟到，A 草稿保持为空且不能用新 clientMsgId 重提', async () => {
+    await runLateFirstMessageReceiptCase('queued');
+  });
+
+  it('M3-ENG-09 引擎：设备列表先于汇总返回且旧目标 A 失权/缺失/离线/非 active/格式异常时，无需等待 summary 立即撤销许可；A 仍可派发时不误撤', async () => {
+    const lostVariants: Array<{ label: string; items: WorkerDeviceStatus[] }> = [
+      { label: 'canDispatch=false', items: [device({ installId: INSTALL_LOCAL, online: true, canDispatch: false })] },
+      { label: '离线', items: [device({ installId: INSTALL_LOCAL, online: false, canDispatch: true })] },
+      { label: '缺失', items: [] },
+      { label: '非 active', items: [device({ installId: INSTALL_LOCAL, phase: 'pending' })] },
+    ];
+    for (const variant of lostVariants) {
+      const summaryGate = createDeferred<CodeWorkspaceStatusDto>();
+      let permitLost = 0;
+      const pending = resolveRemoteCodeStatus({
+        api: {
+          getCodeStatus: vi.fn((installId?: string) =>
+            installId ? Promise.resolve(remoteStatus(installId, { online: false })) : summaryGate.promise),
+          listWorkerDevices: vi.fn().mockResolvedValue({ items: variant.items }),
+        } as never,
+        manualInstallId: null,
+        describeDevicesError: () => `设备列表读取失败（${variant.label}）`,
+        previousTargetInstallId: INSTALL_LOCAL,
+        onPermitUnavailable: () => { permitLost += 1; },
+      });
+      // 汇总仍挂起：设备列表一到齐且证明旧目标 A 失权时，必须立刻撤销旧许可。
+      await waitFor(() => expect(permitLost).toBeGreaterThan(0));
+      summaryGate.resolve(makeStatus({ online: false, projects: [] }));
+      const result = await pending;
+      expect(result.dispatchReady).toBe(false);
+    }
+
+    // 设备列表格式无效同样在设备列表返回时立即撤销，无需等待汇总。
+    const malformedGate = createDeferred<CodeWorkspaceStatusDto>();
+    let malformedLost = 0;
+    const malformedPending = resolveRemoteCodeStatus({
+      api: {
+        getCodeStatus: vi.fn((installId?: string) =>
+          installId ? Promise.resolve(remoteStatus(installId, { online: false })) : malformedGate.promise),
+        listWorkerDevices: vi.fn().mockResolvedValue({ items: 'not-an-array' } as never),
+      } as never,
+      manualInstallId: null,
+      describeDevicesError: () => '设备列表格式异常',
+      previousTargetInstallId: INSTALL_LOCAL,
+      onPermitUnavailable: () => { malformedLost += 1; },
+    });
+    await waitFor(() => expect(malformedLost).toBeGreaterThan(0));
+    malformedGate.resolve(makeStatus({ online: false, projects: [] }));
+    expect((await malformedPending).dispatchReady).toBe(false);
+
+    // 正对照：设备列表先返回且旧目标 A 仍可派发时不误撤；汇总到齐后完整确认可写。
+    const readyGate = createDeferred<CodeWorkspaceStatusDto>();
+    let readyLost = 0;
+    const readyPending = resolveRemoteCodeStatus({
+      api: {
+        getCodeStatus: vi.fn((installId?: string) =>
+          installId ? Promise.resolve(remoteStatus(installId)) : readyGate.promise),
+        listWorkerDevices: vi.fn().mockResolvedValue({
+          items: [device({ installId: INSTALL_LOCAL, online: true, canDispatch: true })],
+        }),
+      } as never,
+      manualInstallId: null,
+      describeDevicesError: () => '不应出现',
+      previousTargetInstallId: INSTALL_LOCAL,
+      onPermitUnavailable: () => { readyLost += 1; },
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(readyLost).toBe(0);
+    readyGate.resolve(makeStatus({
+      online: true,
+      projects: [PROJECT_A],
+      onlineDeviceInstallIds: [INSTALL_LOCAL],
+      preferredInstallId: INSTALL_LOCAL,
+    }));
+    const readyResult = await readyPending;
+    expect(readyResult.dispatchReady).toBe(true);
+    expect(readyLost).toBe(0);
+  });
+
+  it('M3-ENG-09 App：设备列表先于汇总返回并证明 A 失权（canDispatch=false/离线/缺失）时旧确认立即禁用、0 /claim，A 历史可读；恢复后完整刷新可确认一次', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    let holdSummary = false;
+    let summaryDeferred: Deferred<Response> | null = null;
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', online: true, canDispatch: true }),
+    ];
+    const sessionA = makeRemoteSession({
+      id: 'sess-r12-claim', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: 'R12 接管历史', status: 'aborted',
+    });
+    const ownerMsg: CodeMessageDto = {
+      id: 'msg-r12-owner', codeSessionId: sessionA.id, senderType: 'owner', workflowSkill: 'auto',
+      content: 'R12 历史内容仍可读', events: [], clientMsgId: null, createdAt: CONFIRMED_AT,
+    };
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          if (holdSummary) {
+            summaryDeferred = createDeferred<Response>();
+            return summaryDeferred.promise;
+          }
+          return jsonResponse(remoteStatus(null, {
+            online: true,
+            onlineDeviceInstallIds: [INSTALL_LOCAL],
+            preferredInstallId: INSTALL_LOCAL,
+          }));
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') return legacyClaimable409();
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') return jsonResponse({ items: [sessionA] });
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [ownerMsg] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: sessionA.status, activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(screen.getAllByText('R12 历史内容仍可读').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      const assertImmediateRevokeWhileSummaryPending = async () => {
+        holdSummary = true;
+        summaryDeferred = null;
+        await triggerBackgroundWorkspaceRefresh(statusCalls);
+        await waitFor(() => expect(summaryDeferred).not.toBeNull());
+        // 设备列表已先行返回并证明旧目标 A 失权：汇总仍挂起时旧确认就立即失效，0 次 /claim。
+        await waitFor(() =>
+          expect(within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')).toBeInTheDocument());
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+        fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+        expect(claimPosts).toHaveLength(0);
+        expect(screen.getAllByText('R12 历史内容仍可读').length).toBeGreaterThan(0);
+        expect(within(claimDialog).getByRole('button', { name: '取消' })).toBeEnabled();
+        // 释放汇总后完整状态返回，旧确认仍不可提交。
+        await act(async () => {
+          summaryDeferred!.resolve(jsonResponse(remoteStatus(null, {
+            online: true,
+            onlineDeviceInstallIds: [INSTALL_LOCAL],
+            preferredInstallId: INSTALL_LOCAL,
+          })));
+        });
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+        fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+        expect(claimPosts).toHaveLength(0);
+        holdSummary = false;
+      };
+      const restoreAndWaitEnabled = async () => {
+        holdSummary = false;
+        await triggerBackgroundWorkspaceRefresh(statusCalls);
+        await waitFor(() =>
+          expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+      };
+
+      // 变体 1：A 在线但 canDispatch=false。
+      devices[0]!.online = true;
+      devices[0]!.canDispatch = false;
+      await assertImmediateRevokeWhileSummaryPending();
+      devices[0]!.canDispatch = true;
+      await restoreAndWaitEnabled();
+
+      // 变体 2：A 离线。
+      devices[0]!.online = false;
+      devices[0]!.canDispatch = true;
+      await assertImmediateRevokeWhileSummaryPending();
+      devices[0]!.online = true;
+      await restoreAndWaitEnabled();
+
+      // 变体 3：设备列表缺失 A（真实空数组）。
+      devices.length = 0;
+      await assertImmediateRevokeWhileSummaryPending();
+      devices.push(device({
+        installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', online: true, canDispatch: true,
+      }));
+      await restoreAndWaitEnabled();
+
+      await user.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});

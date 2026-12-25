@@ -331,6 +331,19 @@ function codeMessageFailureText(error: unknown): string {
   return '暂时无法读取目标会话消息，未标记为已读。请检查网络后重新进入会话。';
 }
 
+/**
+ * V5-WIN-02 r12（M3-SPEC-10）：首条消息发送失败是否「确定未被 Hub 接受」。
+ * 仅 401 重放阻断与 Hub 明确的 4xx 拒绝（不含超时 408、限流 429 与响应截断 outcomeUnknown）
+ * 可确认首次请求未生效；网络中断/超时/5xx 结果未知，必须保留原 clientMsgId 对账，
+ * 绝不能把可能已提交的正文恢复成可新键重提的草稿。
+ */
+function isCodeSendDefiniteRejection(error: unknown): boolean {
+  if (isAuthReplayBlockedError(error)) return true;
+  if (!(error instanceof ApiClientError)) return false;
+  if (error.outcomeUnknown) return false;
+  return error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
+}
+
 
 interface AppRouterProps {
   initialPath?: string;
@@ -4089,20 +4102,50 @@ export function AppContent({ initialPath }: AppRouterProps) {
           },
           { beforeAuthReplay: firstSendReplayGuard }
         );
-        const responseCurrent = () =>
-          isIdentityCurrent() &&
-          selectionEpochRef.current === selectionEpoch;
-        if (!responseCurrent()) {
+        // V5-WIN-02 r12（M3-SPEC-10）：先核对身份作用域；旧身份回包绝不登记已提交事实或转移正文。
+        if (!isIdentityCurrent()) {
           rollbackSend();
-          if (isIdentityCurrent()) {
-            // 目标在首条发送期间变化：发送已提交但不再切页或写新目标状态，正文留作草稿可找回。
-            setCodeDraftBySession((prev) => ({ ...prev, [created.id]: params.content }));
-          }
           return;
         }
-        if ('queued' in res && res.queued === true) {
+        const queued = 'queued' in res && res.queued === true;
+        const responseCurrent = selectionEpochRef.current === selectionEpoch;
+        /** 已接受的首条正文绝不再作为可发送草稿：仅当该会话草稿恰好等于已接受正文时清空，保留用户另行输入的新草稿。 */
+        const clearAcceptedFirstMessageDraft = () => {
+          setCodeDraftBySession((prev) => {
+            if (prev[created.id] !== params.content) return prev;
+            const next = { ...prev };
+            delete next[created.id];
+            return next;
+          });
+        };
+        if (!responseCurrent) {
+          // 切机后才到的成功/queued 回执：Hub 已接受该工作，绝不再把正文写回可新键重提的草稿。
+          // 同身份作用域下按原 clientMsgId 合并已提交事实/待刷终态，且不抢切用户当前已选的电脑 B 页面。
+          if (queued) {
+            rollbackSend();
+            if (originIdentity) {
+              retainServerQueuedCodeSend(
+                created.id,
+                {
+                  content: params.content,
+                  clientMsgId: params.clientMsgId,
+                  workflowSkill: params.workflowSkill,
+                },
+                res.queueStatus,
+                originIdentity
+              );
+            }
+            applyCodeQueuedMessage(created.id, res);
+          } else {
+            // 成功回执保留 beginDirectCodeSend 的原 clientMsgId 运行跟踪，供终态事件与状态对账使用。
+            applyCodeSendSuccess(created.id, res, params.workflowSkill);
+          }
+          clearAcceptedFirstMessageDraft();
+          return;
+        }
+        if (queued) {
           rollbackSend();
-          if (originIdentity && responseCurrent()) {
+          if (originIdentity) {
             retainServerQueuedCodeSend(
               created.id,
               {
@@ -4118,20 +4161,30 @@ export function AppContent({ initialPath }: AppRouterProps) {
         } else {
           applyCodeSendSuccess(created.id, res, params.workflowSkill);
         }
+        clearAcceptedFirstMessageDraft();
         await refreshCodeWorkspace();
       } catch (err) {
-        rollbackSend();
-        if (!isIdentityCurrent()) return;
-        if (isAuthReplayBlockedError(err) || selectionEpochRef.current !== selectionEpoch) {
-          // 401 重放被目标/许可守卫阻断：首次请求未生效，正文保存为该会话草稿，避免丢失。
-          setCodeDraftBySession((prev) => ({ ...prev, [created.id]: params.content }));
+        if (!isIdentityCurrent()) {
+          rollbackSend();
+          return;
         }
+        if (isCodeSendDefiniteRejection(err)) {
+          rollbackSend();
+          // 401 重放被目标/许可守卫阻断或 Hub 明确 4xx 拒绝：首次请求确定未生效，正文保存为该会话草稿供后续发送。
+          setCodeDraftBySession((prev) => ({ ...prev, [created.id]: params.content }));
+          setCodeErrorBySession((prev) => ({
+            ...prev,
+            [created.id]:
+              err instanceof ApiClientError
+                ? err.userMessage
+                : '发送 Code 任务失败，请稍后重试',
+          }));
+          return;
+        }
+        // 网络中断/超时/5xx/响应截断等结果未知：保留原 clientMsgId 的发送跟踪供对账，绝不写成可新键重提的草稿。
         setCodeErrorBySession((prev) => ({
           ...prev,
-          [created.id]:
-            err instanceof ApiClientError
-              ? err.userMessage
-              : '发送 Code 任务失败，请稍后重试',
+          [created.id]: '发送结果尚未确认，请先核对会话记录，确认未收到后再重新发送',
         }));
       }
     },

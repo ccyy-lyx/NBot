@@ -213,7 +213,38 @@ export async function resolveRemoteCodeStatus(params: {
   const summaryPromise = (async () => api.getCodeStatus())();
   const devicesPromise = (async () => api.listWorkerDevices())();
   summaryPromise.catch(() => notifyPermitUnavailable());
-  devicesPromise.catch(() => notifyPermitUnavailable());
+  // V5-WIN-02 r12（M3-ENG-09）：设备列表一旦先行返回就立即核对已确认目标/手动目标是否仍可派发，
+  // 绝不等待仍在挂起的汇总；旧目标缺失、非 active、离线、canDispatch 非 true 或列表格式无效时当场撤销旧许可，
+  // 使已打开的接管确认在汇总返回前即禁用并保持零 /claim。真实空数组 [] + 旧 CLI 在线（无已确认桌面目标/手动目标）
+  // 不触发撤销，保持全局回退正例。
+  const confirmedTargetId = normalizeCodeInstallId(previousTargetInstallId);
+  const manualTargetId = normalizeCodeInstallId(manualInstallId);
+  void devicesPromise.then(
+    (value) => {
+      try {
+        const items = value && Array.isArray(value.items) ? value.items : null;
+        if (items === null) {
+          notifyPermitUnavailable();
+          return;
+        }
+        const findDevice = (installId: string) =>
+          items.find(
+            (device) => Boolean(device) && normalizeCodeInstallId(device.installId) === installId
+          ) ?? null;
+        if (confirmedTargetId && !isRemoteDeviceDispatchReady(findDevice(confirmedTargetId))) {
+          notifyPermitUnavailable();
+          return;
+        }
+        if (manualTargetId && !isRemoteDeviceDispatchReady(findDevice(manualTargetId))) {
+          notifyPermitUnavailable();
+        }
+      } catch {
+        // 列表条目畸形导致无法核对许可：按未知处理并立即撤销旧许可。
+        notifyPermitUnavailable();
+      }
+    },
+    () => notifyPermitUnavailable()
+  );
   const [summaryResult, devicesResult] = await Promise.allSettled([
     summaryPromise,
     devicesPromise,
