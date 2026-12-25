@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import path from 'node:path';
 import type { CodeAgentCapabilitiesDto } from '@nbot/shared';
 import {
   SessionManager,
@@ -17,6 +18,7 @@ import {
 
 /** 模拟持久运行时：保留 externalRef 与上下文，记录审批/提问/取消 */
 function makeMockRuntime() {
+  const workflowDirectories: Array<string | undefined> = [];
   const sessions: Array<{
     externalRef: string;
     history: string[];
@@ -138,11 +140,13 @@ function makeMockRuntime() {
       return { ready: true, version: 'mock-1' };
     },
     async openSession(options: SessionOptions) {
+      workflowDirectories.push(options.workflowBundleDir);
       const ref = `thread-${sessions.length + 1}`;
       await options.onExternalRef?.(ref);
       return new MockSession(ref);
     },
-    async resumeSession(ref: string) {
+    async resumeSession(ref: string, options: SessionOptions) {
+      workflowDirectories.push(options.workflowBundleDir);
       const existing = sessions.find((s) => s.externalRef === ref);
       if (!existing) throw new Error('THREAD_NOT_FOUND');
       return new MockSession(ref, existing);
@@ -152,7 +156,7 @@ function makeMockRuntime() {
     },
   };
 
-  return { runtime, sessions, capabilities };
+  return { runtime, sessions, capabilities, workflowDirectories };
 }
 
 const optionsFor = (id: string, extra: Partial<SessionOptions> = {}): SessionOptions => ({
@@ -294,6 +298,24 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     );
     expect(rebuilt.rebuilt).toBe(true);
     expect(rebuilt.session.externalRef).toBe('ref-2');
+    await manager.closeAll('test');
+  });
+
+  it('workflowBundleDir 变化时关闭旧会话并建立新会话', async () => {
+    const { runtime, sessions, workflowDirectories } = makeMockRuntime();
+    const manager = new SessionManager();
+    const firstOptions = optionsFor('workflow-change', {
+      workflowMode: 'nbot', workflowBundleDir: path.resolve('workflow-v1'),
+    });
+    const first = await manager.ensure(runtime, firstOptions);
+    const second = await manager.ensure(runtime, {
+      ...firstOptions, workflowMode: 'off', workflowBundleDir: undefined,
+    });
+    expect(second.session).not.toBe(first.session);
+    expect(sessions).toHaveLength(1);
+    expect(workflowDirectories).toEqual([firstOptions.workflowBundleDir, undefined]);
+    expect(sessions[0].closed).toBe(false);
+    expect(manager.get('workflow-change')).toBe(second.session);
     await manager.closeAll('test');
   });
 

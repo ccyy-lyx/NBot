@@ -1362,8 +1362,9 @@ export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
 /** 注入只读预览请求 */
 export const CodeInjectionPreviewReqSchema = z.object({
   skill: WorkflowSkillIdSchema.optional(),
+  workflowMode: CodeWorkflowModeSchema.optional(),
   projectId: z.string().uuid().optional(),
-  userPrompt: z.string().trim().max(2000).optional(),
+  userPrompt: z.string().max(2000).optional(),
 });
 export type CodeInjectionPreviewReq = z.infer<
   typeof CodeInjectionPreviewReqSchema

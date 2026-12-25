@@ -116,6 +116,31 @@ afterEach(() => {
 });
 
 describe('S4 Worker 工作流启动/回滚/检查', () => {
+  it('上游漏传技能引用的资源时内存、重启和缓存保持上一个可用版本，补齐资源后切换', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFiles(source);
+    vi.stubGlobal('fetch', fakeGithubFetch(files));
+    const client = createClient();
+    const { state } = await client.checkGithubWorkflow();
+    const resource = '.agents/skills/wf-execute/resources/后端开发执行规范.md';
+    files.set('.agents/skills/wf-execute/SKILL.md', '[后端](resources/后端开发执行规范.md)');
+    await expect(client.checkGithubWorkflow()).rejects.toThrow(resource);
+    expect(client.getBundle().bundleVersion).toBe(state.bundleVersion);
+    expect(client.getWorkflowState().lastError).toContain(resource);
+    expect(JSON.parse(fs.readFileSync(activeStatePath(), 'utf8'))).toMatchObject({
+      sourcePath: state.sourcePath, bundleVersion: state.bundleVersion, sourceKind: 'github',
+    });
+    const restarted = createClient();
+    expect(restarted.getBundle().bundleVersion).toBe(state.bundleVersion);
+    expect(restarted.getWorkflowState().sourceKind).toBe('cache');
+    files.set(resource, '# 后端开发执行规范\n');
+    const updated = await restarted.checkGithubWorkflow();
+    expect(updated.state.bundleVersion).not.toBe(state.bundleVersion);
+    expect(updated.state.lastError).toBeNull();
+    expect(fs.readFileSync(path.join(updated.state.sourcePath, resource), 'utf8')).toBe(files.get(resource));
+  });
+
   it('无状态时启动加载随仓内置并写 active.json', () => {
     const client = createClient();
     expect(client.getWorkflowState().sourceKind).toBe('builtin');
@@ -216,8 +241,6 @@ describe('S4 Worker 工作流启动/回滚/检查', () => {
   });
 
   it('状态文件不可写时检查失败且不切换 bundle', async () => {
-    const statePath = activeStatePath();
-    fs.mkdirSync(statePath, { recursive: true });
     const source = makeDir('source');
     createWorkflowFixture(source);
     const files = readFiles(source);
@@ -225,11 +248,41 @@ describe('S4 Worker 工作流启动/回滚/检查', () => {
 
     const client = createClient();
     const before = client.getBundle().bundleVersion;
-    await expect(client.checkGithubWorkflow()).rejects.toThrow(
-      '状态写入失败'
-    );
+    const statePath = activeStatePath();
+    const stateBefore = fs.readFileSync(statePath, 'utf8');
+    const originalRename = fs.renameSync;
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === statePath && !path.basename(String(from)).startsWith('.active-backup-')) {
+        throw new Error('模拟活动状态文件写入失败');
+      }
+      originalRename(from, to);
+    });
+    try {
+      await expect(client.checkGithubWorkflow()).rejects.toThrow('状态写入失败');
+    } finally {
+      rename.mockRestore();
+    }
     expect(client.getWorkflowState().sourceKind).toBe('builtin');
     expect(client.getBundle().bundleVersion).toBe(before);
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(stateBefore);
+  });
+
+
+  it('rejects an active-state directory and retains the current bundle', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFiles(source);
+    vi.stubGlobal('fetch', fakeGithubFetch(files));
+
+    const statePath = activeStatePath();
+    fs.mkdirSync(statePath, { recursive: true });
+    const client = createClient();
+    expect(client.getWorkflowState().sourceKind).toBe('builtin');
+    const before = client.getBundle().bundleVersion;
+    await expect(client.checkGithubWorkflow()).rejects.toThrow();
+    expect(client.getWorkflowState().sourceKind).toBe('builtin');
+    expect(client.getBundle().bundleVersion).toBe(before);
+    expect(fs.lstatSync(statePath).isDirectory()).toBe(true);
   });
 
   it('检查进行中回滚会被拒绝', async () => {

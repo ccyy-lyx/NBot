@@ -178,14 +178,41 @@ export function writeActiveWorkflowState(
       .slice(2)}.tmp`
   );
   const payload = `${JSON.stringify(state, null, 2)}\n`;
-  fs.writeFileSync(temp, payload, 'utf8');
   try {
-    fs.renameSync(temp, target);
-  } catch {
-    // Windows 下目标已存在时 rename 可能失败；先移除旧文件再原子替换。
-    // 若移除后替换仍失败，保留临时文件并抛错，由调用方明确提示，不写半截 JSON。
-    fs.rmSync(target, { force: true });
-    fs.renameSync(temp, target);
+    fs.writeFileSync(temp, payload, 'utf8');
+    try {
+      fs.renameSync(temp, target);
+    } catch (replaceError) {
+      let targetStats: fs.Stats;
+      try {
+        targetStats = fs.lstatSync(target);
+      } catch {
+        throw replaceError;
+      }
+      if (!targetStats.isFile()) {
+        throw new Error('active.json 路径已存在且不是普通文件，拒绝替换');
+      }
+      const backup = path.join(
+        dir,
+        `.active-backup-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`
+      );
+      fs.renameSync(target, backup);
+      try {
+        fs.renameSync(temp, target);
+      } catch (replaceAfterBackupError) {
+        fs.renameSync(backup, target);
+        throw replaceAfterBackupError;
+      }
+      try {
+        fs.rmSync(backup, { force: true });
+      } catch {
+        // 新状态已经完整落盘，备份清理失败不改变写入结果。
+      }
+    }
+  } catch (err) {
+    // 替换失败时保留上一次成功写入的 active.json。
+    fs.rmSync(temp, { force: true });
+    throw err;
   }
 }
 
@@ -263,15 +290,19 @@ export function loadStartupWorkflow(options: {
   const now = options.now ?? (() => new Date());
   const read = readActiveWorkflowState(nbotHome);
 
+  const persist = (state: ActiveWorkflowState) => {
+    try {
+      writeActiveWorkflowState(state, nbotHome);
+    } catch {
+      // 启动时的状态回写失败不影响已验证的内存副本。
+    }
+  };
+
   const fallback = (warning: string | null): StartupWorkflowResult => {
     const bundle = loadBuiltinBundle();
     const state = makeBuiltinWorkflowState(bundle, now().toISOString());
     if (warning) state.lastError = warning;
-    try {
-      writeActiveWorkflowState(state, nbotHome);
-    } catch {
-      // 启动加载不因状态落盘失败阻塞；下次启动仍会回退内置
-    }
+    persist(state);
     return { bundle, state, warning };
   };
 
@@ -285,6 +316,9 @@ export function loadStartupWorkflow(options: {
       bundleVersion: bundle.bundleVersion,
       sourcePath: bundle.sourcePath,
     };
+    if (state.bundleVersion !== effective.bundleVersion || state.sourcePath !== effective.sourcePath) {
+      persist(effective);
+    }
     return { bundle, state: effective, warning: null };
   }
 
@@ -301,23 +335,30 @@ export function loadStartupWorkflow(options: {
         `上次 GitHub 缓存不可用（${loaded.reason}），已回退随仓内置`
       );
     }
+    if (loaded.bundle.bundleVersion !== state.bundleVersion) {
+      return fallback('上次 GitHub 缓存内容与记录的版本不一致，已回退随仓内置');
+    }
     const effective: ActiveWorkflowState = {
       ...state,
       sourceKind: 'cache',
       bundleVersion: loaded.bundle.bundleVersion,
       sourcePath: loaded.bundle.sourcePath,
     };
-    try {
-      writeActiveWorkflowState(effective, nbotHome);
-    } catch {
-      // 状态落盘失败不阻塞启动
-    }
+    persist(effective);
     return { bundle: loaded.bundle, state: effective, warning: null };
   }
 
-  // local：用户显式选择的本地源目录；失败同样回退内置
+  // local：本地源可能正处于部分更新状态，优先沿用上次成功刷新时固定的副本。
   const loaded = validateAndLoadWorkflowBundle(state.sourcePath);
   if (!loaded.ok) {
+    const dir = resolveCachedWorkflowDir(nbotHome, state.bundleVersion);
+    const previous = dir && validateAndLoadWorkflowBundle(dir);
+    if (previous && previous.ok && previous.bundle.bundleVersion === state.bundleVersion) {
+      const warning = `本地工作流源目录不可用（${loaded.reason}），已使用上次成功的只读副本`;
+      const retained = { ...state, lastError: warning };
+      persist(retained);
+      return { bundle: previous.bundle, state: retained, warning };
+    }
     return fallback(
       `本地工作流源目录不可用（${loaded.reason}），已回退随仓内置`
     );
@@ -326,11 +367,8 @@ export function loadStartupWorkflow(options: {
     ...state,
     bundleVersion: loaded.bundle.bundleVersion,
     sourcePath: loaded.bundle.sourcePath,
+    lastError: null,
   };
-  try {
-    writeActiveWorkflowState(effective, nbotHome);
-  } catch {
-    // 状态落盘失败不阻塞启动
-  }
+  persist(effective);
   return { bundle: loaded.bundle, state: effective, warning: null };
 }

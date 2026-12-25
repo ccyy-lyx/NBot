@@ -12,16 +12,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  CODING_FLOW_PROJECT_BASELINE,
   type WorkflowItemId,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { resolveCanonicalPath } from '../pathGuard.js';
 import {
+  buildWorkflowWrappedPrompt,
   isUtf16WorkflowBuffer,
   isWorkflowTextFile,
   normalizeWorkflowText,
   validateAndLoadWorkflowBundle,
+  verifyWorkflowWrappedExclusions,
 } from '../workflowEngine.js';
 import { resolveNbotHome } from './attachments.js';
 
@@ -29,7 +32,6 @@ import { resolveNbotHome } from './attachments.js';
 const PROJECT_RULE_ENTRY = 'AGENTS.md';
 const PROJECT_RULE_DIR = '.agents';
 const AGENTS_FILE = 'AGENTS.md';
-const GENERAL_RULES_FILE = '.agents/rules/通用工程与表达底线.md';
 
 /** 复制工作流时忽略的无关目录/缓存 */
 const IGNORED_SEGMENTS = new Set([
@@ -401,7 +403,7 @@ export class WorkflowBundleMount {
 
   /**
    * 准备只读工作流目录：
-   * - 调用既有 validateAndLoadWorkflowBundle 校验 10 项必备文件；
+   * - 调用既有 validateAndLoadWorkflowBundle 校验核心文件及其引用；
    * - 复制到 `%NBOT_HOME%/workflows/coding_flow/<version>/`（仅 AGENTS.md 与 .agents/）；
    * - 同版本同内容复用，内容变化或目录损坏时刷新；
    * - 拒绝符号链接/非法路径片段，源目录保持只读不修改。
@@ -457,7 +459,7 @@ export class WorkflowBundleMount {
       return reused;
     }
 
-    this.refresh(target, sourceRoot);
+    this.refresh(target, sourceRoot, sourceHash);
 
     const loaded = validateAndLoadWorkflowBundle(target);
     if (!loaded.ok) {
@@ -590,145 +592,42 @@ export class WorkflowBundleMount {
       : [];
   }
 
-  /**
-   * 为不支持额外目录的 provider 构造完整文本注入：
-   * - 技能清单、入口路径、resources/scripts 绝对路径全部列出；
-   * - 选中技能的 SKILL.md 与通用底线完整注入，绝不截断；
-   * - 明确要求不得向目标项目写入 AGENTS.md / .agents/ 或复制工作流内容。
-   */
+  /** 独立挂载调用沿用 auto 附通用底线的约定，正文、资源清单、排除核验和发送预算与 Worker 共用。 */
   public buildPromptInjection(
     bundle: PreparedWorkflowBundle,
     options: WorkflowPromptInjectionOptions = {}
   ): WorkflowPromptInjection {
-    const requestedSkill = options.workflowSkill ?? 'auto';
-    const skillMeta = BUILTIN_WORKFLOW_SKILLS.find(
-      (item) => item.id === requestedSkill
-    );
-    if (!skillMeta) {
-      throw new WorkflowBundleError(
-        'WORKFLOW_BUNDLE_INVALID_SKILL',
-        `未知工作流技能：${String(requestedSkill)}`
-      );
+    const skill = options.workflowSkill ?? 'auto';
+    if (!BUILTIN_WORKFLOW_SKILLS.some((item) => item.id === skill)) {
+      throw new WorkflowBundleError('WORKFLOW_BUNDLE_INVALID_SKILL', `未知工作流技能：${String(skill)}`);
     }
-    const skill: WorkflowSkillId = skillMeta.id;
     const entryPath = path.join(bundle.dir, AGENTS_FILE);
-    const resourcePaths = collectResourcePaths(bundle.dir);
-    const excluded = new Set<WorkflowItemId>(options.excludedIds ?? []);
-    const skillItemId: WorkflowItemId = skill === 'auto' ? 'builtin.entry' : `builtin.skill:${skill}`;
-    const skillExcluded = excluded.has(skillItemId);
-    const generalExcluded = excluded.has('builtin.general');
-    const filteredDetectedRules = (options.detectedProjectRules ?? []).filter((rule) =>
-      !(rule === 'AGENTS.md' && excluded.has('project.hint:agents')) &&
-      !(rule === '.agents/rules/项目基线.md' && excluded.has('project.hint:baseline')));
-
+    const userPrompt = options.userPrompt ?? '';
     if (skill === 'none') {
-      return {
-        finalPrompt: options.userPrompt ?? '',
-        appliedSkill: 'none',
-        workflowDir: bundle.dir,
-        entryPath,
-        resourcePaths: [],
-      };
+      return { finalPrompt: userPrompt, appliedSkill: skill, workflowDir: bundle.dir, entryPath, resourcePaths: [] };
     }
-
-    const agentsMd = skillExcluded ? '' : readTextFile(entryPath, '工作流入口 AGENTS.md');
-    const generalRulesMd = generalExcluded
-      ? ''
-      : readTextFile(path.join(bundle.dir, ...GENERAL_RULES_FILE.split('/')), '通用工程与表达底线');
-
-    let skillText = '';
-    if (!skillExcluded) {
-      if (skill === 'auto') {
-        skillText = agentsMd;
-      } else {
-        const skillPath = path.join(
-          bundle.dir,
-          '.agents',
-          'skills',
-          skill,
-          'SKILL.md'
-        );
-        skillText = readTextFile(skillPath, `技能 ${skill} 的 SKILL.md`);
-      }
+    const loaded = validateAndLoadWorkflowBundle(bundle.dir);
+    if (!loaded.ok) {
+      throw new WorkflowBundleError('WORKFLOW_BUNDLE_INVALID_BUNDLE', loaded.reason);
     }
-
-    const lines: string[] = [
-      '【NBot 内置编程工作流（完整文本注入 · 不截断）】',
-      `- 工作流版本：${bundle.version}`,
-    ];
-    if (excluded.size === 0) {
-      lines.push(
-        `- 工作流只读目录：${bundle.dir}`,
-        `- 入口规则文件：${entryPath}`,
-        '- 技能清单（当前支持的全部 10 项）：',
-        ...bundle.skills.map(
-          (item) => `  - ${item.id}：${item.shortName}（${item.description}）`
-        )
-      );
-      if (resourcePaths.length > 0) {
-        lines.push(
-          '- 资源与脚本路径（只读，可按绝对路径读取，不得复制进目标项目）：',
-          ...resourcePaths.map((resourcePath) => `  - ${resourcePath}`)
-        );
-      }
-    } else {
-      // 有排除项时不列出整个只读目录/资源清单，避免助手绕道读取被排除项。
-      const visibleSkills = bundle.skills.filter((item) =>
-        item.id === 'none' ? true :
-          excluded.has(item.id === 'auto' ? 'builtin.entry' : `builtin.skill:${item.id}`) ? false : true);
-      lines.push(
-        '- 技能清单（仅保留本次未排除项）：',
-        ...visibleSkills.map((item) => `  - ${item.id}：${item.shortName}（${item.description}）`)
-      );
+    const wrapped = buildWorkflowWrappedPrompt({
+      cwd: options.cwd ?? '',
+      workflowSkill: skill,
+      userPrompt,
+      bundle: { ...loaded.bundle, bundleVersion: bundle.version },
+      verifiedProjectRules: options.detectedProjectRules ?? [],
+      excludedIds: options.excludedIds,
+      includeAutoRules: true,
+    });
+    if (verifyWorkflowWrappedExclusions(wrapped, options.excludedIds ?? [], { workflowSkill: skill, workflowMode: 'nbot' })) {
+      throw new WorkflowBundleError('CONTEXT_EXCLUSION_UNSUPPORTED', '工作流无法安全排除选定内容，已停止发送');
     }
-
-    lines.push(
-      '',
-      '【零污染与只读铁律】',
-      excluded.has('project.hint:agents') || excluded.has('project.hint:baseline')
-        ? '- 严禁向目标项目创建、修改或覆盖项目自有规则文件或工作流规则目录下的任何工作流文件；也不得把工作流目录内容复制进目标项目。'
-        : '- 严禁向目标项目创建、修改或覆盖 `AGENTS.md`、`.agents/` 或任何工作流文件；也不得把工作流目录内容复制进目标项目。',
-      '- 工作流目录位于 NBot 数据目录，是只读挂载；只能读取，不得写入、删除或改名。',
-      excluded.has('project.hint:agents') || excluded.has('project.hint:baseline')
-        ? '- 目标项目已有的自有规则优先级最高，必须遵守且不得覆盖。'
-        : '- 目标项目已有的自有规则（AGENTS.md / .agents/rules/项目基线.md）优先级最高，必须遵守且不得覆盖。',
-      '- 只有主人任务确实需要时才改动目标项目的业务文件。'
-    );
-
-    if (options.cwd?.trim()) {
-      lines.push(`- 当前目标项目：${options.cwd.trim()}`);
-    }
-    if (filteredDetectedRules.length > 0) {
-      lines.push(
-        `- 已检测到目标项目自有规则：${filteredDetectedRules.join('、')}；请优先遵守，严禁覆盖。`
-      );
-    }
-
-    if (!skillExcluded) {
-      lines.push(
-        '',
-        `【当前工作流技能规范：${skill}（完整原文）】`,
-        skillText
-      );
-    }
-    if (!generalExcluded) {
-      lines.push(
-        '',
-        '【通用工程与表达底线（完整原文）】',
-        generalRulesMd
-      );
-    }
-
-    if (options.userPrompt?.trim()) {
-      lines.push('', '【主人原始任务指令】', options.userPrompt);
-    }
-
     return {
-      finalPrompt: lines.join('\n'),
+      finalPrompt: wrapped.finalPrompt,
       appliedSkill: skill,
       workflowDir: bundle.dir,
       entryPath,
-      resourcePaths: excluded.size === 0 ? resourcePaths : [],
+      resourcePaths: wrapped.resourcePaths,
     };
   }
 
@@ -819,8 +718,8 @@ export class WorkflowBundleMount {
     };
   }
 
-  /** 刷新版本目录：先复制到临时目录，校验通过后再原子替换 */
-  private refresh(target: string, sourceRoot: string): void {
+  /** 先校验临时副本，再切换同名目录。切换失败时恢复旧副本。 */
+  private refresh(target: string, sourceRoot: string, expectedHash: string): void {
     if (!isInsideRoot(this.workflowsRoot, resolveCanonicalPath(target))) {
       throw new WorkflowBundleError(
         'WORKFLOW_BUNDLE_PATH_TRAVERSAL',
@@ -842,9 +741,9 @@ export class WorkflowBundleMount {
           '工作流版本路径已被非目录文件占用，已拒绝刷新'
         );
       }
-      makeWritableRecursive(target);
-      fs.rmSync(target, { recursive: true, force: true });
     }
+
+    const hadPreviousTarget = fs.existsSync(target);
 
     const tempDir = path.join(
       this.workflowsRoot,
@@ -864,8 +763,31 @@ export class WorkflowBundleMount {
         );
       }
 
-      fs.renameSync(tempDir, target);
+      if (tempValidation.bundle.bundleVersion !== expectedHash) {
+        throw new WorkflowBundleError(
+          'WORKFLOW_BUNDLE_INVALID_BUNDLE',
+          '工作流复制期间源文件已变化，请刷新后重试'
+        );
+      }
+      const previous = hadPreviousTarget
+        ? path.join(this.workflowsRoot, `.previous-${crypto.randomUUID()}`)
+        : null;
+      if (previous) fs.renameSync(target, previous);
+      try {
+        fs.renameSync(tempDir, target);
+      } catch (err) {
+        if (previous) fs.renameSync(previous, target);
+        throw err;
+      }
       applyReadOnlyRecursive(target);
+      if (previous) {
+        makeWritableRecursive(previous);
+        try {
+          fs.rmSync(previous, { recursive: true, force: true });
+        } catch {
+          // 旧副本可能仍被占用，清理失败不改变已成功切换的版本。
+        }
+      }
     } catch (err) {
       makeWritableRecursive(tempDir);
       try {
@@ -924,7 +846,8 @@ export class WorkflowBundleMount {
         assertSafeRelativeEntry(child.name);
         if (
           IGNORED_SEGMENTS.has(child.name) ||
-          child.name.endsWith('.pyc')
+          child.name.endsWith('.pyc') ||
+          `${relativePath}/${child.name}` === CODING_FLOW_PROJECT_BASELINE
         ) {
           continue;
         }
@@ -1011,7 +934,8 @@ export class WorkflowBundleMount {
           assertSafeRelativeEntry(child.name);
           if (
             IGNORED_SEGMENTS.has(child.name) ||
-            child.name.endsWith('.pyc')
+            child.name.endsWith('.pyc') ||
+            `${relativePath}/${child.name}` === CODING_FLOW_PROJECT_BASELINE
           ) {
             continue;
           }
@@ -1051,53 +975,4 @@ export class WorkflowBundleMount {
 
     return hash.digest('hex');
   }
-}
-
-/** 读取 UTF-8 文本；缺失时给出明确人话错误 */
-function readTextFile(filePath: string, label: string): string {
-  try {
-    return fs.readFileSync(filePath, 'utf8');
-  } catch {
-    throw new WorkflowBundleError(
-      'WORKFLOW_BUNDLE_INVALID_BUNDLE',
-      `工作流只读目录缺少${label}：${filePath}`
-    );
-  }
-}
-
-/** 收集 resources / scripts 绝对路径；只读遍历，跳过符号链接 */
-function collectResourcePaths(bundleDir: string): string[] {
-  const paths: string[] = [];
-
-  const walk = (currentDir: string, relativeDir: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(currentDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const nextRelative = relativeDir
-        ? `${relativeDir}/${entry.name}`
-        : entry.name;
-      const nextFull = path.join(currentDir, entry.name);
-      if (entry.isDirectory()) {
-        walk(nextFull, nextRelative);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const normalized = nextRelative.replace(/\\/g, '/');
-      if (
-        normalized.includes('/resources/') ||
-        normalized.includes('/scripts/')
-      ) {
-        paths.push(nextFull);
-      }
-    }
-  };
-
-  walk(bundleDir, '');
-  return paths.sort();
 }

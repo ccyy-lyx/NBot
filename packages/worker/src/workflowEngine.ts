@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  CODING_FLOW_PROJECT_BASELINE,
   CODING_FLOW_REQUIRED_FILES,
   type InjectWorkflowResp,
   type CodeWorkflowMode,
@@ -23,6 +24,7 @@ import {
   type WorkflowUpgradeReport,
 } from '@nbot/shared';
 import { resolveCanonicalPath, type PathGuard } from './pathGuard.js';
+import { inspectWorkflowReferences } from './workflowReferences.js';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -99,6 +101,8 @@ export interface LoadedWorkflowBundle {
   generalRulesMd: string;
   /** 8 个 wf-* 技能的 SKILL.md 原文映射 */
   skillDocs: Record<string, string>;
+  /** 经校验的包内相对路径，供运行时在独立只读副本中按需查阅。 */
+  resourceFiles?: string[];
 }
 
 /** 从 SKILL.md YAML frontmatter 提取完整单行或多行（>- / |）description 并提炼简短中文摘要 */
@@ -162,36 +166,33 @@ export function validateAndLoadWorkflowBundle(
     };
   }
 
-  const missingFiles: string[] = [];
-  for (const rel of CODING_FLOW_REQUIRED_FILES) {
-    const full = path.join(absDir, rel);
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
-      missingFiles.push(rel);
+  const managed = new Set(listAllowedWorkflowFiles(absDir));
+  const { documents, missingFiles } = inspectWorkflowReferences((file) => {
+    if (!managed.has(file)) return undefined;
+    try {
+      return normalizeWorkflowText(fs.readFileSync(path.join(absDir, file), 'utf8'));
+    } catch {
+      return undefined;
     }
-  }
+  });
 
   if (missingFiles.length > 0) {
     return {
       ok: false,
       missingFiles,
-      reason: `工作流源目录缺少 ${missingFiles.length} 个必备核心文件（${missingFiles.slice(0, 3).join('、')}${missingFiles.length > 3 ? ' 等' : ''}），已保留原有内置副本不变`,
+      reason: `工作流缺少或无法读取必备文件（${missingFiles.join('、')}），已保留原有版本`,
     };
   }
 
-  const agentsMd = normalizeWorkflowText(
-    fs.readFileSync(path.join(absDir, 'AGENTS.md'), 'utf8')
-  );
-  const generalRulesMd = normalizeWorkflowText(
-    fs.readFileSync(path.join(absDir, '.agents/rules/通用工程与表达底线.md'), 'utf8')
-  );
+  const agentsMd = documents.get('AGENTS.md')!;
+  const generalRulesMd = documents.get('.agents/rules/通用工程与表达底线.md')!;
 
   const skillDocs: Record<string, string> = {};
   const skills: WorkflowSkillMeta[] = BUILTIN_WORKFLOW_SKILLS.map((base) => {
     if (base.id === 'auto' || base.id === 'none') {
       return { ...base };
     }
-    const skillPath = path.join(absDir, `.agents/skills/${base.id}/SKILL.md`);
-    const content = normalizeWorkflowText(fs.readFileSync(skillPath, 'utf8'));
+    const content = documents.get(`.agents/skills/${base.id}/SKILL.md`)!;
     skillDocs[base.id] = content;
     return {
       ...base,
@@ -209,6 +210,8 @@ export function validateAndLoadWorkflowBundle(
       agentsMd,
       generalRulesMd,
       skillDocs,
+      resourceFiles: [...managed].filter((file) => file !== 'AGENTS.md' &&
+        (documents.has(file) || /\/(?:resources|scripts)\//.test(file))).sort(),
     },
   };
 }
@@ -228,6 +231,10 @@ export interface WorkflowInjectionReadEvidence {
 
 export interface WorkflowWrappedPromptResult {
   finalPrompt: string;
+  /** 超限直接拒发；成功返回的正文始终完整。 */
+  truncated: false;
+  workflowDir?: string;
+  resourcePaths: string[];
   detectedProjectRules: string[];
   appliedSkill: WorkflowSkillId;
   /** 实际渲染的 NBot 附加项（已排除项永远不在其中） */
@@ -241,7 +248,7 @@ export interface WorkflowWrappedPromptResult {
 
 const PROJECT_HINT_RULES = [
   { id: 'project.hint:agents' as const, relativePath: 'AGENTS.md' },
-  { id: 'project.hint:baseline' as const, relativePath: '.agents/rules/项目基线.md' },
+  { id: 'project.hint:baseline' as const, relativePath: CODING_FLOW_PROJECT_BASELINE },
 ] as const;
 
 /** 内置文档中指向项目规则文件的路径模式；只对 NBot 控制的摘录使用，绝不改用户原话。 */
@@ -348,6 +355,9 @@ function filterWorkflowExcerpt(text: string, excluded: Set<FilterableHintId>):
   return { ok: true, text: kept.join('\n') };
 }
 
+/** 与单个工作流文件相同的 1 MiB 预算，按最终下发文本的 UTF-8 字节核算。 */
+const MAX_WORKFLOW_PROMPT_BYTES = 1024 * 1024;
+
 /** 构造内存中与外部工具无关的统一工作流指令前导（红线 4：严禁向目标目录写入任何工作流文件） */
 export function buildWorkflowWrappedPrompt(params: {
   cwd: string;
@@ -356,6 +366,10 @@ export function buildWorkflowWrappedPrompt(params: {
   /** O9：native/off 不注入内置规范；缺省 nbot 保持旧行为 */
   workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
+  /** Worker 已准备好的只读目录。直接预览本地副本时使用其源目录。 */
+  workflowDir?: string;
+  /** 独立挂载 API 的旧约定。会话 auto 仍按“本次加载”契约只注入入口正文。 */
+  includeAutoRules?: boolean;
   /** 本次任务冻结的排除项；在渲染前从候选片段删除 */
   excludedIds?: readonly WorkflowItemId[];
   /** 已通过无链接同范围探测确认存在的项目提示路径；缺省沿用旧探测 */
@@ -370,6 +384,8 @@ export function buildWorkflowWrappedPrompt(params: {
   if (workflowMode === 'native' || workflowMode === 'off' || workflowSkill === 'none') {
     return {
       finalPrompt: userPrompt,
+      truncated: false,
+      resourcePaths: [],
       detectedProjectRules: [],
       appliedSkill: workflowSkill,
       includedIds: [],
@@ -403,12 +419,10 @@ export function buildWorkflowWrappedPrompt(params: {
     [...excluded].filter((id): id is FilterableHintId =>
       id === 'project.hint:agents' || id === 'project.hint:baseline' || id === 'project.hint:claude')
   );
-  const filterExcerpt = (document: string): string | null => {
-    const result = filterWorkflowExcerpt(document, filterableHints);
-    return result.ok ? result.text : null;
-  };
   const unsupportedResult = (): WorkflowWrappedPromptResult => ({
     finalPrompt: ['', '【主人原始任务指令】', userPrompt].join('\n'),
+    truncated: false,
+    resourcePaths: [],
     detectedProjectRules,
     appliedSkill: workflowSkill,
     includedIds: [],
@@ -429,6 +443,20 @@ export function buildWorkflowWrappedPrompt(params: {
       ? '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖项目自有规则文件或工作流规则目录下的任何工作流文件。'
       : '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖 `AGENTS.md` 或 `.agents/` 下的任何工作流文件。'
   );
+  // 目录可绕过片段排除；有任何排除时一律只发过滤后的正文。
+  const workflowDir = excluded.size ? undefined : params.workflowDir ?? bundle.sourcePath;
+  const resourcePaths = workflowDir
+    ? (bundle.resourceFiles ?? []).map((file) => path.join(workflowDir, file))
+    : [];
+  if (workflowDir) {
+    fixedLines.push(
+      `- 工作流版本：${bundle.bundleVersion}，工作流只读目录：${workflowDir}`,
+      `- 入口规则文件：${path.join(workflowDir, 'AGENTS.md')}`,
+      '- 目标项目已有的自有规则优先。工作流内的相对引用从对应文档所在目录解析，严禁将工作流复制到目标项目。',
+      '- 以下技能、规则、资源和脚本按需只读查阅：',
+      ...resourcePaths.map((file) => `  - ${file}`)
+    );
+  }
   if (detectedProjectRules.length > 0) {
     fixedLines.push(
       `- 【项目自有规则优先】检测到当前项目已存在自有规则文件（${detectedProjectRules.join('、')}）：请优先遵守目标项目已有基线与约定，严禁覆盖或忽略项目自有约束。`
@@ -437,45 +465,23 @@ export function buildWorkflowWrappedPrompt(params: {
   fragments.push({ ids: [], role: 'fixed', text: fixedLines.join('\n') });
   if (activeHintIds.length > 0) includedIds.push(...activeHintIds);
 
-  if (workflowSkill === 'auto') {
-    if (!excluded.has(autoEntryId) && bundle.agentsMd) {
-      const filtered = filterExcerpt(bundle.agentsMd);
-      if (filtered === null) return unsupportedResult();
-      fragments.push({
-        ids: [autoEntryId],
-        role: 'builtin',
-        text: ['', '【内置入口：门禁与双通道分流规范】', filtered.slice(0, 2600)].join('\n'),
-      });
-      includedIds.push(autoEntryId);
-      readEvidence.push({ itemId: autoEntryId, at: now, purpose: 'injection' });
-    }
-  } else {
-    const skillText = bundle.skillDocs[workflowSkill] ?? '';
-    if (!excluded.has(skillItemId) && skillText) {
-      const filtered = filterExcerpt(skillText);
-      if (filtered === null) return unsupportedResult();
-      fragments.push({
-        ids: [skillItemId],
-        role: 'builtin',
-        text: [
-          '', `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
-          filtered.slice(0, 3600),
-        ].join('\n'),
-      });
-      includedIds.push(skillItemId);
-      readEvidence.push({ itemId: skillItemId, at: now, purpose: 'injection' });
-    }
-    if (!excluded.has('builtin.general') && bundle.generalRulesMd) {
-      const filtered = filterExcerpt(bundle.generalRulesMd);
-      if (filtered === null) return unsupportedResult();
-      fragments.push({
-        ids: ['builtin.general'],
-        role: 'builtin',
-        text: ['', '【通用工程与表达底线】', filtered.slice(0, 4800)].join('\n'),
-      });
-      includedIds.push('builtin.general');
-      readEvidence.push({ itemId: 'builtin.general', at: now, purpose: 'injection' });
-    }
+  const documents: Array<{ id: WorkflowItemId; title: string; text: string }> = [
+    workflowSkill === 'auto'
+      ? { id: autoEntryId, title: '【内置入口：门禁与双通道分流规范】', text: bundle.agentsMd }
+      : { id: skillItemId, title: `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
+          text: bundle.skillDocs[workflowSkill] },
+  ];
+  if (workflowSkill !== 'auto' || params.includeAutoRules) {
+    documents.push({ id: 'builtin.general', title: '【通用工程与表达底线】', text: bundle.generalRulesMd });
+  }
+  for (const { id, title, text } of documents) {
+    if (excluded.has(id)) continue;
+    if (!text?.trim()) throw new Error(`工作流缺少必备正文：${title}，请重新加载完整版本`);
+    const filtered = filterWorkflowExcerpt(text, filterableHints);
+    if (!filtered.ok) return unsupportedResult();
+    fragments.push({ ids: [id], role: 'builtin', text: ['', title, filtered.text].join('\n') });
+    includedIds.push(id);
+    readEvidence.push({ itemId: id, at: now, purpose: 'injection' });
   }
 
   fragments.push({
@@ -484,8 +490,18 @@ export function buildWorkflowWrappedPrompt(params: {
     text: ['', '【主人原始任务指令】', userPrompt].join('\n'),
   });
 
+  const finalPrompt = fragments.map((fragment) => fragment.text).join('\n');
+  const bytes = Buffer.byteLength(finalPrompt, 'utf8');
+  if (bytes > MAX_WORKFLOW_PROMPT_BYTES) {
+    throw new Error(
+      `工作流注入后的任务共 ${bytes} 字节，超过 ${MAX_WORKFLOW_PROMPT_BYTES} 字节上限，已停止发送。请精简工作流或本次任务后重试。`
+    );
+  }
   return {
-    finalPrompt: fragments.map((fragment) => fragment.text).join('\n'),
+    finalPrompt,
+    truncated: false,
+    workflowDir,
+    resourcePaths,
     detectedProjectRules,
     appliedSkill: workflowSkill,
     includedIds: [...new Set(includedIds)],
@@ -545,6 +561,7 @@ export function buildWorkflowInjectionPreview(params: {
   workflowSkill: WorkflowSkillId;
   workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
+  workflowDir?: string;
   userPrompt?: string;
   excludedIds?: readonly WorkflowItemId[];
   verifiedProjectRules?: readonly string[];
@@ -556,32 +573,31 @@ export function buildWorkflowInjectionPreview(params: {
   truncated: boolean;
 } {
   const wrapped = buildWorkflowWrappedPrompt({
-    cwd: params.cwd,
-    userPrompt: params.userPrompt?.trim() || '（示例任务）',
-    workflowSkill: params.workflowSkill,
-    workflowMode: params.workflowMode,
-    bundle: params.bundle,
-    excludedIds: params.excludedIds,
-    verifiedProjectRules: params.verifiedProjectRules,
+    ...params,
+    userPrompt: params.userPrompt ?? '（示例任务）',
   });
-  const sources = [
-    '固定前导：零污染铁律与项目自有规则优先',
-    params.workflowSkill === 'auto'
-      ? '内置 AGENTS.md 入口门禁摘要'
-      : params.workflowSkill === 'none'
-        ? '不使用工作流（自由对话）'
-        : `指定技能规范：${params.workflowSkill}`,
-    params.workflowSkill === 'auto'
-      ? '未附加通用底线（auto 模式）'
-      : '通用工程与表达底线摘要',
-    ...wrapped.detectedProjectRules.map((rule) => `项目规则：${rule}`),
-  ];
+  if (verifyWorkflowWrappedExclusions(wrapped, params.excludedIds ?? [], params)) {
+    throw new Error('工作流无法安全排除选定内容，已停止生成预览');
+  }
+  const sources: string[] = [];
+  if (wrapped.fragments.some((fragment) => fragment.role === 'fixed')) {
+    sources.push('固定前导：零污染铁律与项目自有规则优先');
+    if (wrapped.includedIds.includes('builtin.entry')) sources.push('内置 AGENTS.md 入口门禁');
+    if (wrapped.includedIds.includes(`builtin.skill:${params.workflowSkill}`)) {
+      sources.push(`指定技能规范：${params.workflowSkill}`);
+    }
+    if (wrapped.includedIds.includes('builtin.general')) sources.push('通用工程与表达底线');
+    if (wrapped.resourcePaths.length) sources.push('工作流只读资源路径');
+    sources.push(...wrapped.detectedProjectRules.map((rule) => `项目规则：${rule}`));
+  } else {
+    sources.push('不使用工作流（仅发送用户原文）');
+  }
   return {
     finalPrompt: wrapped.finalPrompt,
     sources,
     bundleVersion: params.bundle.bundleVersion,
     detectedProjectRules: wrapped.detectedProjectRules,
-    truncated: false,
+    truncated: wrapped.truncated,
   };
 }
 
@@ -590,12 +606,13 @@ const IGNORED_INJECT_SEGMENTS = new Set([
   'node_modules',
   '__pycache__',
   '.pytest_cache',
+  '.DS_Store',
 ]);
 
 /** 仅白名单收集工作流本体文件（顶层 AGENTS.md 与 .agents/ 目录），严禁复制 .git 或无关缓存产物 */
 function listAllowedWorkflowFiles(rootDir: string): string[] {
   const result: string[] = [];
-  if (fs.existsSync(path.join(rootDir, 'AGENTS.md'))) {
+  if (fs.lstatSync(path.join(rootDir, 'AGENTS.md'), { throwIfNoEntry: false })?.isFile()) {
     result.push('AGENTS.md');
   }
 
@@ -607,6 +624,9 @@ function listAllowedWorkflowFiles(rootDir: string): string[] {
       if (IGNORED_INJECT_SEGMENTS.has(entry.name) || entry.name.endsWith('.pyc')) {
         continue;
       }
+      if (prefix === '.agents/rules' && entry.name === CODING_FLOW_PROJECT_BASELINE.split('/').at(-1)) {
+        continue;
+      }
       const rel = `${prefix}/${entry.name}`;
       if (entry.isDirectory()) {
         walk(rel);
@@ -616,7 +636,9 @@ function listAllowedWorkflowFiles(rootDir: string): string[] {
     }
   };
 
-  walk('.agents');
+  if (fs.lstatSync(path.join(rootDir, '.agents'), { throwIfNoEntry: false })?.isDirectory()) {
+    walk('.agents');
+  }
   return result;
 }
 
@@ -802,6 +824,10 @@ function planWorkflowUpgrade(
   const targetDir = params.pathGuard.assertAuthorized(params.targetDir);
   const previousManifest = normalizePreviousManifest(params.previousManifest);
   const sourceDir = path.resolve(params.sourceDir);
+  const validation = validateAndLoadWorkflowBundle(sourceDir);
+  if (!validation.ok) {
+    throw new WorkflowUpgradeError('WORKFLOW_UPGRADE_INVALID_SOURCE', validation.reason);
+  }
   const files: WorkflowUpgradeFileReport[] = [];
   const manifest: Record<string, string> = {};
   const counts = Object.fromEntries(

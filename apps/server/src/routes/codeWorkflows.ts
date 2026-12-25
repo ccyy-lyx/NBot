@@ -869,6 +869,7 @@ export function registerCodeWorkflowRoutes(
           'workflow.preview_injection',
           {
             skill: body.skill ?? 'auto',
+            workflowMode: body.workflowMode,
             cwd,
             userPrompt: body.userPrompt,
           },
@@ -881,7 +882,8 @@ export function registerCodeWorkflowRoutes(
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
           message: err instanceof Error ? err.message : 'Injection preview failed',
-          userMessage: '无法读取注入内容，请确认目标电脑在线后重试',
+          userMessage: err instanceof Error && err.message.startsWith('工作流')
+            ? humanWorkflowError(err) : '无法读取注入内容，请确认目标电脑在线后重试',
         });
       }
     }
