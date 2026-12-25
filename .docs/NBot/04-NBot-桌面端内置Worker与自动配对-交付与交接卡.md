@@ -468,11 +468,20 @@ C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/
 | T-04 | 面向文案与验收编号体系：「本机」「需主人登录」「修复桌面安装包」「执行结果未确认」及 G1–G3、AC-001–029、DR-01–09 映射 | 本需求验收资产与交互文案，供本项目验收复用，不具跨项目复用性 |
 | T-05 | 审查流程一次性裁决：`M3-ENG-02/M3-SPEC-06` 第 3 次实质回修未过后触发 3 轮上限熔断（`E-M3-12`），主人 `e1135` 书面特批唯一第 4 轮极窄收口（仅 5 文件 `89ba14cf`） | 一次性流程裁决，不构成规则；后续再遇同类应回到既有三轮上限与熔断流程 |
 
-### 6.4 经验回流记录（Stage 3 占位）
+### 6.4 经验回流记录（Stage 3 已执行 · 主人 `e1204` 批准）
+
+> 说明：§6 顶部「本角色未修改…」保留为 Stage 2 提案时点记录。Stage 3 按主人 `e1204` 批准仅定向回写本项目专属 `P-01～P-06` 至 `.agents/rules/项目基线.md`；未修改 `AGENTS.md`、`.agents/skills/`、业务源码、`C:/liuyx/workSpace/NBot`、`phase1-auto` 或 `coding_flow`，也未写入通用条目 `G-01～G-10` 或本需求特例 `T-01～T-05`。
 
 | 编号 | 已沉淀的规则 | 回流目标文件 | 状态 |
 | --- | --- | --- | --- |
-| — | 本轮尚未回写（全自动模式；等主人勾选批准后由对应维护角色定向回写） | — | 待批准 |
+| P-01 | 新增数据库触发器/函数/表须同步核对 `backupRestoreArchive.ts` TOC 与 `backupRestoreSql.ts` SQL 回放精准白名单（锁定表/函数规范句），补拒绝负例与隔离 PG16 原生归档恢复实测 | `.agents/rules/项目基线.md` §5 第 20 条、§6 | 已按主人 `e1204` 批准回写（2026-12-25） |
+| P-02 | 安装器三文件（`installer-template.nsi`、`installer-hooks.nsh`、`nbot-reinstall.nsh`）为受控长期定制面；改安装/升级/卸载/维护逻辑须对真实生成 `installer.nsi` 跑流程测试、GUI 页面测试与 `nsis-inspect.mjs`；升级 Tauri 前先复核模板 include 与替换页 | `.agents/rules/项目基线.md` §2、§5 第 21 条 | 已按主人 `e1204` 批准回写（2026-12-25） |
+| P-03 | `apps/desktop/src-tauri/gen/schemas/` 的 4 份 Tauri 生成 JSON 按生成物管理、不提交；提测与审查清单显式登记并计入工作区指纹 | `.agents/rules/项目基线.md` §4 | 已按主人 `e1204` 批准回写（2026-12-25） |
+| P-04 | 对齐真实根入口 `npm run build` + `npm run build:desktop`（根定义 `npm --prefix apps/desktop run build`）、`apps/desktop/src-tauri` 下 `cargo test --locked`；临时 `CARGO_HOME`/离线缓存与 `NBOT_BUNDLE_CACHE_DIR`，仓库内不生成 `.cargo/config.toml`；补 Windows Tauri `resource_dir()` 的 `\\?\` 逐字路径归一化回归点 | `.agents/rules/项目基线.md` §2、§6 | 已按主人 `e1204` 批准回写（2026-12-25） |
+| P-05 | Windows 实时防护（如 `QQPCMgr RTP Service`）对新写入/恢复可执行文件有 1–3 秒扫描句柄占用；夹具以等待/轮询稳定化，严禁关闭防护取证或放宽产品断言 | `.agents/rules/项目基线.md` §6 | 已按主人 `e1204` 批准回写（2026-12-25） |
+| P-06 | 退版前在维护事务撤销全部设备凭证、清票、升 `revision` 保墓碑与 `bound_at`，保留新增表不 `DROP`；未决旧输入无法证明未发时隔离；恢复统一换代使旧会话/票/旧审批决定/旧通知失效 | `.agents/rules/项目基线.md` §4（部署与回滚单位） | 已按主人 `e1204` 批准回写（2026-12-25） |
+| G-01～G-10 | 公共通用工作流提案（§6.2） | `coding_flow` 源仓库（由 `cf工作流维护专员` 维护） | 未回写；仍待研发主管转 `cf工作流维护专员` |
+| T-01～T-05 | 仅本需求特例（§6.3） | 留在本卡与既有契约 | 不回流（按原提案保留） |
 
 ---
 
