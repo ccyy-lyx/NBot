@@ -43,6 +43,7 @@ import {
   type CodeSendMessageQueuedDto,
   type CodeMcpAuditDto,
   type CodeMcpPolicyDto,
+  type CodeInjectionPreviewReq,
   type CodeMcpPolicyUpdateReq,
   type CodeMcpServerDto,
   type CodeModelPreferencesDto,
@@ -3230,11 +3231,7 @@ export class NBotApiClient {
   }
 
   /** S9：只读预览当前技能会注入的工作流内容 */
-  public previewCodeInjection(body: {
-    skill?: string;
-    projectId?: string;
-    userPrompt?: string;
-  }): Promise<{
+  public previewCodeInjection(body: CodeInjectionPreviewReq): Promise<{
     finalPrompt: string;
     sources: string[];
     bundleVersion: string;

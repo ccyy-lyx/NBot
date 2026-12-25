@@ -72,6 +72,7 @@ function saveState() {
         cwd: thread.cwd,
         approvalPolicy: thread.approvalPolicy,
         sandbox: thread.sandbox,
+        additionalDirectories: thread.additionalDirectories,
       };
     }
     writeFileSync(stateFile, JSON.stringify(data));
@@ -100,6 +101,7 @@ function createThread(params = {}) {
     cwd: params.cwd ?? process.cwd(),
     approvalPolicy: params.approvalPolicy ?? 'never',
     sandbox: params.sandbox ?? 'workspace-write',
+    additionalDirectories: params.additionalDirectories ?? [],
     current: null,
   };
   threads.set(id, thread);
@@ -377,6 +379,7 @@ function handleRequest(id, method, params) {
       return;
     }
     if (typeof params.model === 'string') thread.model = params.model;
+    thread.additionalDirectories = params.additionalDirectories ?? [];
     // 0.175.0 用 config.model_reasoning_effort；旧字段保留兼容
     const nextEffort =
       params.config?.model_reasoning_effort ?? params.reasoningEffort;

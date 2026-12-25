@@ -15,6 +15,7 @@ import {
 import { CodexAppServerRuntime } from '../src/runtime/codexAppServerRuntime.js';
 import { CursorSdkRuntime } from '../src/runtime/cursorSdkRuntime.js';
 import { OpenCodeServerRuntime } from '../src/runtime/opencodeServerRuntime.js';
+import { createWorkflowFixture, makeWritableRecursive } from './fixtures/workflowFixture.js';
 // @ts-expect-error 测试夹具是无类型声明的 .mjs 文件，仅测试进程内使用
 import { startMockOpenCodeServer } from './fixtures/mockOpenCodeServer.mjs';
 
@@ -26,6 +27,9 @@ interface Frame {
   reqId?: string;
   method?: string;
   params?: Record<string, unknown>;
+  ok?: boolean;
+  error?: string;
+  data?: Record<string, unknown>;
   payload: Record<string, unknown>;
 }
 
@@ -142,6 +146,16 @@ async function fixture(options: { nativeRuntime?: AgentRuntime } = {}) {
     if (!socket) throw new Error('Worker 尚未连接');
     socket.send(JSON.stringify({ type, payload }));
   };
+  let nextRpc = 0;
+  const rpc = async (method: string, params: Record<string, unknown>) => {
+    const reqId = `workflow-${++nextRpc}`;
+    sockets.at(-1)!.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+    return vi.waitFor(() => {
+      const frame = received.find((item) => item.type === 'rpc.response' && item.reqId === reqId);
+      if (!frame) throw new Error(`等待 ${method} 响应`);
+      return frame;
+    }, { timeout: 10_000 });
+  };
   const run = (input: {
     sessionId: string; clientMsgId: string; dispatchSeq: string; receiptStoreId: string;
     agentId?: string; runtimeKind?: string; workflowSkill?: string;
@@ -177,6 +191,7 @@ async function fixture(options: { nativeRuntime?: AgentRuntime } = {}) {
     await stop();
     for (const socket of sockets) socket.terminate();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    makeWritableRecursive(home);
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   };
   const getBundle = () => {
@@ -187,7 +202,7 @@ async function fixture(options: { nativeRuntime?: AgentRuntime } = {}) {
     if (!worker) throw new Error('Worker 尚未启动');
     (worker as unknown as { bundle: unknown }).bundle = bundle;
   };
-  return { workspace, home, repo, startWorker, stop, close, waitFor, send, run, received,
+  return { workspace, home, repo, startWorker, stop, close, waitFor, send, rpc, run, received,
     deliveryFor, terminalFor, nativeSends, nativeResumes, legacySends, getBundle, setBundle,
     setNativeReady: (value: boolean) => { nativeReady = value; },
     setLegacyMode: (id: 'codex' | 'agy', mode: 'normal' | 'empty' | 'error_done') => { legacyModes[id] = mode; } };
@@ -206,6 +221,98 @@ function snapshot(excluded: { once?: string[]; session?: string[] }): ContextExc
     sessionExcludedIds: (excluded.session ?? []) as ContextExclusionSnapshot['sessionExcludedIds'],
   };
 }
+
+describe('工作流完整下发', () => {
+  it('真实 Worker 预览、Codex turn/start 与旧适配器保留长文尾部，按需读取上一次有效副本', async () => {
+    const runtime = new CodexAppServerRuntime({
+      spawnForTest: { command: process.execPath, args: [mockCodexAppServer] },
+    });
+    const h = await fixture({ nativeRuntime: runtime });
+    const stateFile = path.join(h.workspace, 'received.json');
+    vi.stubEnv('MOCK_CODEX_STATE_FILE', stateFile);
+    const source = path.join(h.workspace, 'source');
+    const resource = '.agents/skills/wf-execute/resources/后端开发执行规范.md';
+    const prompt = '请执行本次检查';
+    const skill = 'wf-execute';
+    const text = '长文标记前的内容。'.repeat(1300);
+    createWorkflowFixture(source, { extraFiles: {
+      'AGENTS.md': `${text}入口尾部`,
+      '.agents/skills/wf-execute/SKILL.md': `[后端](resources/后端开发执行规范.md)\n${text}技能尾部`,
+      '.agents/rules/通用工程与表达底线.md': `${text}规则尾部`,
+      [resource]: '只在需要时读取的后端规范',
+    } });
+    try {
+      const hello = await h.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      const refreshed = await h.rpc('workflow.refresh', { sourcePath: source });
+      expect(refreshed.ok, refreshed.error).toBe(true);
+      const version = h.getBundle().bundleVersion;
+      const preview = (workflowSkill: string, workflowMode = 'nbot') => h.rpc('workflow.preview_injection', {
+        skill: workflowSkill, cwd: h.repo, userPrompt: prompt, workflowMode,
+      });
+      const manual = await preview(skill);
+      expect(manual.data).toMatchObject({ truncated: false, bundleVersion: version, detectedProjectRules: ['AGENTS.md'] });
+      h.run({ sessionId: 'native', clientMsgId: 'native', dispatchSeq: '1', receiptStoreId, prompt });
+      await vi.waitFor(() => expect(h.terminalFor('native')?.payload.kind).toBe('done'), { timeout: 15_000 });
+      const capture = JSON.parse(await fs.readFile(stateFile, 'utf8')).threads['thread-1'];
+      const received = capture.history[0] as string;
+      expect(received === manual.data?.finalPrompt).toBe(true);
+      expect(received.includes('技能尾部')).toBe(true);
+      expect(received.includes('规则尾部')).toBe(true);
+      expect(received.endsWith(prompt)).toBe(true);
+      const mounted = path.join(await fs.realpath(h.home), 'workflows', 'coding_flow', version);
+      expect(capture.additionalDirectories).toContain(mounted);
+      expect(received.includes(path.join(mounted, resource))).toBe(true);
+      expect(received.includes('只在需要时读取的后端规范')).toBe(false);
+      await fs.unlink(path.join(source, resource));
+      const failed = await h.rpc('workflow.refresh', { sourcePath: source });
+      expect(failed.ok).toBe(false);
+      expect(failed.error).toContain(resource);
+      expect(h.getBundle().bundleVersion).toBe(version);
+      expect(await fs.readFile(path.join(mounted, resource), 'utf8')).toBe('只在需要时读取的后端规范');
+
+      for (const workflowSkill of ['auto', skill]) {
+        const result = await preview(workflowSkill);
+        h.run({ sessionId: workflowSkill, clientMsgId: workflowSkill, dispatchSeq: '1', receiptStoreId,
+          agentId: 'agy', runtimeKind: 'acp', workflowSkill, prompt });
+        await vi.waitFor(() => expect(h.terminalFor(workflowSkill)?.payload.kind).toBe('done'));
+        const legacy = h.legacySends.agy.at(-1)!;
+        expect(legacy === result.data?.finalPrompt).toBe(true);
+        expect(legacy.includes(workflowSkill === 'auto' ? '入口尾部' : '技能尾部')).toBe(true);
+        expect(legacy.includes(path.join(mounted, resource))).toBe(true);
+      }
+      const off = await preview(skill, 'off');
+      expect(off.data).toMatchObject({ finalPrompt: prompt, truncated: false, detectedProjectRules: [] });
+      h.run({ sessionId: 'native', clientMsgId: 'off', dispatchSeq: '2', receiptStoreId, workflowMode: 'off', prompt });
+      await vi.waitFor(() => expect(h.terminalFor('off')?.payload.kind).toBe('done'), { timeout: 15_000 });
+      const latest = JSON.parse(await fs.readFile(stateFile, 'utf8')).threads['thread-1'];
+      expect(latest.history.at(-1)).toBe(prompt);
+      expect(latest.additionalDirectories).not.toContain(mounted);
+      expect(await fs.readdir(h.repo)).toEqual(['AGENTS.md']);
+    } finally {
+      await h.close();
+    }
+  }, 45_000);
+
+  it('超过 UTF-8 发送上限时预览与实际均明确失败，外部助手收到零次调用', async () => {
+    const h = await fixture();
+    try {
+      const hello = await h.startWorker();
+      const bundle = h.getBundle();
+      h.setBundle({ ...bundle, skillDocs: { ...bundle.skillDocs, 'wf-execute': '界'.repeat(360_000) } });
+      const result = await h.rpc('workflow.preview_injection', { skill: 'wf-execute', cwd: h.repo });
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/工作流.*上限/);
+      h.run({ sessionId: 'limit', clientMsgId: 'limit', dispatchSeq: '1', receiptStoreId: String(hello.payload.receiptStoreId) });
+      await vi.waitFor(() => expect(h.terminalFor('limit')?.payload.kind).toBe('error'));
+      expect(h.terminalFor('limit')?.payload.content).toMatch(/工作流.*上限/);
+      expect(h.nativeSends).toEqual([]);
+      expect(h.legacySends.codex).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  });
+});
 
 describe('Worker 排除送达与不安全通道阻断', () => {
   it('原生与旧适配器只接收已过滤最终字节，首条两项均无、后条恢复技能仍排路径，其他会话不受影响', async () => {

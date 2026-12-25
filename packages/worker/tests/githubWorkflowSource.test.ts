@@ -182,6 +182,15 @@ describe('S1 GitHub 工作流拉取', () => {
     expect(validateAndLoadWorkflowBundle(prepared.dir).ok).toBe(true);
   });
 
+  it('完整下载后仍按技能内联引用校验资源，缺项不能返回可用快照', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    files.set('.agents/skills/wf-fix/SKILL.md', '读取 `resources/修护记录单模板.md`');
+    await expect(fetchGithubWorkflowSnapshot({ fetchImpl: makeFetch(files) }))
+      .rejects.toThrow('.agents/skills/wf-fix/resources/修护记录单模板.md');
+  });
+
   it('忽略根 README/LICENSE/examples/tests，只同步 AGENTS.md 与 .agents', async () => {
     const source = makeDir('source');
     createWorkflowFixture(source);

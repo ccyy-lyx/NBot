@@ -7,6 +7,7 @@
  * 4) 失败抛出带稳定错误码与中文人话的 GithubWorkflowError，绝不半套写入缓存。
  */
 import { CODING_FLOW_REQUIRED_FILES } from '@nbot/shared';
+import { inspectWorkflowReferences } from '../workflowReferences.js';
 
 /** 便于测试注入的最小 fetch 形态（与 Node 全局 fetch 兼容） */
 export type FetchLike = (
@@ -449,9 +450,7 @@ function parseManagedTreeEntries(rawTree: unknown[]): GithubTreeEntry[] {
   if (missing.length > 0) {
     throw new GithubWorkflowError(
       'GITHUB_WORKFLOW_MISSING_CORE',
-      `上游缺少 ${missing.length} 个必备核心文件（${missing
-        .slice(0, 3)
-        .join('、')}${missing.length > 3 ? ' 等' : ''}）`
+      `上游缺少 ${missing.length} 个必备核心文件（${missing.join('、')}）`
     );
   }
 
@@ -566,5 +565,13 @@ export async function fetchGithubWorkflowSnapshot(
     return { path: entry.path, content };
   });
 
+  const byPath = new Map(files.map((file) => [file.path, file.content]));
+  const { missingFiles } = inspectWorkflowReferences((file) => byPath.get(file)?.toString('utf8'));
+  if (missingFiles.length > 0) {
+    throw new GithubWorkflowError(
+      'GITHUB_WORKFLOW_BAD_PACKAGE',
+      `上游工作流缺少或无法读取必备文件（${missingFiles.join('、')}），已保留当前版本`
+    );
+  }
   return { commitSha, treeSha, files, totalBytes };
 }

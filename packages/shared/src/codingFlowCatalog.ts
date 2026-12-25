@@ -29,7 +29,7 @@ export interface WorkflowSkillMeta {
   summary?: string;
 }
 
-/** 刷新源目录时必须全部存在的核心文件相对路径（任一缺失即拒刷并保留原内置副本） */
+/** 所有版本共用的入口。模板、规范、检查单和脚本由 Worker 从该版本的入口递归解析。 */
 export const CODING_FLOW_REQUIRED_FILES = [
   'AGENTS.md',
   '.agents/rules/通用工程与表达底线.md',
@@ -42,6 +42,9 @@ export const CODING_FLOW_REQUIRED_FILES = [
   '.agents/skills/wf-review/SKILL.md',
   '.agents/skills/wf-ship/SKILL.md',
 ] as const;
+
+/** 由目标项目自行提供，即使工作流文档提到它，也不属于通用包依赖。 */
+export const CODING_FLOW_PROJECT_BASELINE = '.agents/rules/项目基线.md';
 
 /** 固定 10 项内置工作流默认元数据（严格对齐 01 §3.5 第 4 条通俗描述要求） */
 export const BUILTIN_WORKFLOW_SKILLS: readonly WorkflowSkillMeta[] = [

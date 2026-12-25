@@ -41,6 +41,7 @@ function sameSessionOptions(a: SessionOptions, b: SessionOptions): boolean {
   return (
     a.cwd === b.cwd &&
     a.permissionMode === b.permissionMode &&
+    a.workflowBundleDir === b.workflowBundleDir &&
     (a.model ?? null) === (b.model ?? null) &&
     (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null) &&
     normalizeModelOptions(a.modelOptions) === normalizeModelOptions(b.modelOptions)
@@ -174,7 +175,9 @@ export class SessionManager {
   ): Promise<{ session: AgentSession; rebuilt: boolean }> {
     const cwdChanged = entry.options.cwd !== options.cwd;
     const permissionChanged = entry.options.permissionMode !== options.permissionMode;
-    if (!cwdChanged && !permissionChanged && entry.session.setOptions) {
+    // 工作流挂载绑定原生会话。关闭、排除或更新工作流时必须撤下旧目录。
+    const workflowChanged = entry.options.workflowBundleDir !== options.workflowBundleDir;
+    if (!cwdChanged && !permissionChanged && !workflowChanged && entry.session.setOptions) {
       try {
         await entry.session.setOptions({
           model: options.model ?? null,

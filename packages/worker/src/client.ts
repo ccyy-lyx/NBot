@@ -478,10 +478,10 @@ export class WorkerClient {
       },
     });
     this.attachmentStore = new AttachmentStore();
-    this.workflowMount = new WorkflowBundleMount();
+    this.workflowMount = new WorkflowBundleMount(nbotHome);
 
     // 启动优先上次成功缓存/本地源目录，失败回退随仓内置；启动过程不联网
-    const startup = loadStartupWorkflow();
+    const startup = loadStartupWorkflow({ nbotHome });
     this.bundle = startup.bundle;
     this.workflowState = startup.state;
     // M2/S10：设备票模式挂接壳 ↔ Worker 私有执行管道（CLI 长令牌旧模式不挂接）。
@@ -517,8 +517,35 @@ export class WorkerClient {
 
   /** 写盘成功后才切换内存状态；写盘失败抛错，由调用方保留旧 bundle/state */
   private writeWorkflowState(state: ActiveWorkflowState): void {
-    writeActiveWorkflowState(state);
+    writeActiveWorkflowState(state, this.nbotHome);
     this.workflowState = state;
+  }
+
+  /** 绑定当前已接受的版本，避免本地源修改或刷新失败后混用旧正文和新资源。 */
+  private prepareWorkflowDirectory(bundle: LoadedWorkflowBundle): string {
+    const mounted = this.workflowMount.mountedDir;
+    if (mounted && path.basename(mounted) === bundle.bundleVersion) {
+      const cached = validateAndLoadWorkflowBundle(mounted);
+      if (cached.ok && cached.bundle.bundleVersion === bundle.bundleVersion) return mounted;
+    }
+    const prepared = this.workflowMount.prepare(bundle.sourcePath);
+    if (prepared.version !== bundle.bundleVersion) {
+      throw new Error('工作流源文件已变化，请刷新工作流后重试');
+    }
+    return prepared.dir;
+  }
+
+  /** 预览和发送共用只读副本、同范围项目提示探测及目录排除规则。 */
+  private workflowPromptContext(
+    cwd: string, workflowSkill: WorkflowSkillId, workflowMode: CodeWorkflowMode,
+    excludedIds: readonly WorkflowItemId[] = [], stillAuthorized?: () => boolean
+  ) {
+    const enabled = workflowMode === 'nbot' && workflowSkill !== 'none';
+    return {
+      cwd, workflowSkill, workflowMode, excludedIds, bundle: this.bundle,
+      workflowDir: enabled && !excludedIds.length ? this.prepareWorkflowDirectory(this.bundle) : undefined,
+      verifiedProjectRules: enabled ? probeProjectPathHints(cwd, this.pathGuard, stillAuthorized) : [],
+    };
   }
 
   private stateWriteError(): GithubWorkflowError {
@@ -548,7 +575,7 @@ export class WorkerClient {
 
     try {
       const snapshot = await fetchGithubWorkflowSnapshot();
-      const root = resolveWorkflowCacheRoot();
+      const root = resolveWorkflowCacheRoot(this.nbotHome);
       fs.mkdirSync(root, { recursive: true });
       const tempDir = fs.mkdtempSync(path.join(root, '.github-'));
       try {
@@ -2750,16 +2777,10 @@ export class WorkerClient {
       const promptForAgent = handoffSummary
         ? `${handoffSummary}\n\n用户新消息：\n${userPrompt}`
         : userPrompt;
-      const verifiedProjectRules = probeProjectPathHints(safeCwd, this.pathGuard,
-        () => canStart() && this.pathGuard.isPathAuthorized(safeCwd));
       const wrapped: WorkflowWrappedPromptResult = buildWorkflowWrappedPrompt({
-        cwd: safeCwd,
+        ...this.workflowPromptContext(safeCwd, workflowSkill, workflowMode, excludedIds,
+          () => canStart() && this.pathGuard.isPathAuthorized(safeCwd)),
         userPrompt: promptForAgent,
-        workflowSkill,
-        workflowMode,
-        bundle: this.bundle,
-        excludedIds,
-        verifiedProjectRules,
       });
       if (contextActive) {
         if (wrapped.exclusionError) {
@@ -2852,6 +2873,8 @@ export class WorkerClient {
           mcpPolicy,
           mcpServers: resolveMcpServerUrls(payload.mcpServers, this.options.hubWsUrl),
           attachmentsDir: this.attachmentStore.rootDir,
+          ...(nativeRuntime.runtimeKind === 'codex-app-server' && wrapped.workflowDir
+            ? { workflowBundleDir: wrapped.workflowDir } : {}),
           ...(contextSnapshot ? { contextExclusion: contextSnapshot } : {}),
         };
         // 有排除要求时，不透明恢复已有外部会话可能把旧 NBot 注入重新带回上下文，先阻断。
@@ -3559,19 +3582,8 @@ export class WorkerClient {
       if (method === 'workflow.preview_injection') {
         const rawSkill =
           typeof params.skill === 'string' ? params.skill : 'auto';
-        const allowedSkills = [
-          'auto',
-          'wf-init',
-          'wf-fix',
-          'wf-clarify',
-          'wf-design',
-          'wf-plan',
-          'wf-execute',
-          'wf-review',
-          'wf-ship',
-          'none',
-        ];
-        if (!allowedSkills.includes(rawSkill)) {
+        const skill = WorkflowSkillIdSchema.safeParse(rawSkill);
+        if (!skill.success) {
           this.sendRaw({
             type: 'rpc.response',
             reqId,
@@ -3580,20 +3592,10 @@ export class WorkerClient {
           });
           return;
         }
-        const workflowSkill = rawSkill as WorkflowSkillId;
-        const cwd =
-          typeof params.cwd === 'string' && params.cwd.trim()
-            ? params.cwd.trim()
-            : os.tmpdir();
-        const userPrompt =
-          typeof params.userPrompt === 'string' && params.userPrompt.trim()
-            ? params.userPrompt.trim()
-            : '（示例任务）';
+        const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : '';
         const preview = buildWorkflowInjectionPreview({
-          cwd,
-          workflowSkill,
-          bundle: this.bundle,
-          userPrompt,
+          ...this.workflowPromptContext(cwd, skill.data, readWorkflowMode(params.workflowMode)),
+          userPrompt: typeof params.userPrompt === 'string' ? params.userPrompt : undefined,
         });
         this.sendRaw({
           type: 'rpc.response',
@@ -3640,7 +3642,8 @@ export class WorkerClient {
           });
           return;
         }
-        // 先写盘再切换内存；写盘失败时保留旧 bundle，不误报成功
+        // 本地源可随时被改写。先固定完整只读副本，再写状态、切换内存。
+        this.prepareWorkflowDirectory(result.bundle);
         const state = makeLocalWorkflowState(
           result.bundle,
           new Date().toISOString()
