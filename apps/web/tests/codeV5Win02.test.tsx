@@ -16,7 +16,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   type AuthorizedProjectDto,
+  type CodeApprovalDto,
   type CodeMessageDto,
+  type CodeQuestionDto,
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type UserSummary,
@@ -25,6 +27,7 @@ import {
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 import { setApiBaseUrl } from '../src/lib/api';
+import { resolveRemoteCodeStatus } from '../src/lib/codeStatusSource';
 import { LegacyProjectClaimDialog } from '../src/components/LegacyProjectClaimDialog';
 
 const BASE_A = 'https://hub-a.example.test';
@@ -175,7 +178,10 @@ interface FakeTauri {
 }
 
 /** 最小 Tauri 2 壳桥：sync_worker_session 回在线信封，并支持状态事件订阅与推送。 */
-function installFakeTauri(options: { projectDirectory?: string | null } = {}): FakeTauri {
+function installFakeTauri(options: {
+  projectDirectory?: string | null;
+  pickProjectDirectory?: () => Promise<string | null> | string | null;
+} = {}): FakeTauri {
   const callbacks = new Map<number, (payload: unknown) => void>();
   const listeners: Array<{ event: string; eventId: number; handlerId: number }> = [];
   let nextCallback = 1;
@@ -191,6 +197,7 @@ function installFakeTauri(options: { projectDirectory?: string | null } = {}): F
     }
     if (cmd === 'plugin:event|unlisten') return null;
     if (cmd === 'pick_project_directory') {
+      if (options.pickProjectDirectory) return options.pickProjectDirectory();
       return options.projectDirectory ?? null;
     }
     if (cmd === 'sync_worker_session') {
@@ -289,6 +296,8 @@ function baseMockFetch(
         permissionGeneration: '1001',
       });
     }
+    const handled = await handler(url, init, method);
+    if (handled) return handled;
     if (url.pathname === '/api/v1/code/approvals') return jsonResponse({ items: [] });
     if (url.pathname === '/api/v1/code/workflows') {
       return jsonResponse({
@@ -305,8 +314,6 @@ function baseMockFetch(
         counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
       });
     }
-    const handled = await handler(url, init, method);
-    if (handled) return handled;
     return jsonResponse({ items: [] });
   });
 }
@@ -2234,6 +2241,1711 @@ describe('V5-WIN-02 第 9 轮复审回修：接管确认快照复核、历史会
       );
       await waitFor(() => expect(trigger).toHaveFocus());
       expect(claimPosts).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+/* ============================== V5-WIN-02 r11 第 3 轮攻坚：R1/R2/R3/Q2/Q3 回归 ============================== */
+
+describe('V5-WIN-02 r11 状态解析许可即时撤销（R2/R3 引擎）', () => {
+  it('R2 设备列表同步抛错/先失败/格式异常即时撤销且不误放行；真实空列表 + 旧 CLI 在线才可写', async () => {
+    const summaryGate = createDeferred<CodeWorkspaceStatusDto>();
+    let permitLost = 0;
+    const api = {
+      getCodeStatus: vi.fn().mockReturnValueOnce(summaryGate.promise),
+      listWorkerDevices: vi.fn(() => { throw new Error('sync list failure'); }),
+    };
+    const pending = resolveRemoteCodeStatus({
+      api: api as never,
+      manualInstallId: null,
+      describeDevicesError: () => '设备列表读取失败',
+      onPermitUnavailable: () => { permitLost += 1; },
+    });
+    await waitFor(() => expect(permitLost).toBeGreaterThan(0));
+    summaryGate.resolve(makeStatus({
+      online: true,
+      projects: [LEGACY_CLI_PROJECT],
+      onlineDeviceInstallIds: [INSTALL_LOCAL],
+      preferredInstallId: INSTALL_LOCAL,
+    }));
+    const failed = await pending;
+    expect(failed.devices).toBeNull();
+    expect(failed.dispatchReady).toBe(false);
+    expect(failed.devicesError).toBe('设备列表读取失败');
+
+    // 设备列表返回格式未知（非数组）：按读取失败处理，不能当作空列表放行旧 CLI。
+    let malformedLost = 0;
+    const malformed = await resolveRemoteCodeStatus({
+      api: {
+        getCodeStatus: vi.fn().mockResolvedValue(makeStatus({ online: true, projects: [LEGACY_CLI_PROJECT] })),
+        listWorkerDevices: vi.fn().mockResolvedValue({ items: 'not-an-array' } as never),
+      },
+      manualInstallId: null,
+      describeDevicesError: () => '设备列表格式异常',
+      onPermitUnavailable: () => { malformedLost += 1; },
+    });
+    expect(malformed.devices).toBeNull();
+    expect(malformed.dispatchReady).toBe(false);
+    expect(malformedLost).toBeGreaterThan(0);
+
+    // 真实空数组 [] 是成功的“没有已配对电脑”；旧 CLI 在线时兼容可写，且不触发许可撤销。
+    let emptyLost = 0;
+    const empty = await resolveRemoteCodeStatus({
+      api: {
+        getCodeStatus: vi.fn().mockResolvedValue(makeStatus({ online: true, projects: [LEGACY_CLI_PROJECT] })),
+        listWorkerDevices: vi.fn().mockResolvedValue({ items: [] }),
+      },
+      manualInstallId: null,
+      describeDevicesError: () => '不应出现',
+      onPermitUnavailable: () => { emptyLost += 1; },
+    });
+    expect(empty.source).toBe('global');
+    expect(empty.devices).toEqual([]);
+    expect(empty.dispatchReady).toBe(true);
+    expect(emptyLost).toBe(0);
+  });
+
+  it('R3 旧目标 A 失许可/自动改选 B 先撤销 A 许可，只认完整 B 定向状态；B 失败不放行', async () => {
+    const bScopedGate = createDeferred<CodeWorkspaceStatusDto>();
+    let permitLost = 0;
+    const summary = makeStatus({
+      online: true,
+      onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+      preferredInstallId: INSTALL_LOCAL,
+    });
+    const devices = [
+      device({ installId: INSTALL_LOCAL, canDispatch: false }),
+      device({
+        installId: INSTALL_B, workerNodeId: NODE_B, hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2, canDispatch: true,
+      }),
+    ];
+    const api = {
+      getCodeStatus: vi.fn((installId?: string) =>
+        installId ? bScopedGate.promise : Promise.resolve(summary)),
+      listWorkerDevices: vi.fn().mockResolvedValue({ items: devices }),
+    };
+    const pending = resolveRemoteCodeStatus({
+      api: api as never,
+      manualInstallId: null,
+      describeDevicesError: () => '设备失败',
+      previousTargetInstallId: INSTALL_LOCAL,
+      onPermitUnavailable: () => { permitLost += 1; },
+    });
+    await waitFor(() => expect(api.getCodeStatus).toHaveBeenCalledWith(INSTALL_B));
+    // 设备列表一到齐就撤销 A 的旧许可；B 定向状态仍挂起时绝不放行。
+    expect(permitLost).toBeGreaterThan(0);
+    bScopedGate.resolve(remoteStatus(INSTALL_B));
+    const committed = await pending;
+    expect(committed.source).toBe('desktop');
+    expect(committed.targetInstallId).toBe(INSTALL_B);
+    expect(committed.selectedInstallId).toBe(INSTALL_B);
+    expect(committed.dispatchReady).toBe(true);
+
+    // B 定向状态返回不可在线：最终许可仍为 false 且再次通知撤销。
+    let bLost = 0;
+    const degraded = await resolveRemoteCodeStatus({
+      api: {
+        getCodeStatus: vi.fn((installId?: string) =>
+          Promise.resolve(installId ? remoteStatus(INSTALL_B, { online: false }) : summary)),
+        listWorkerDevices: vi.fn().mockResolvedValue({ items: devices }),
+      } as never,
+      manualInstallId: INSTALL_B,
+      describeDevicesError: () => '设备失败',
+      previousTargetInstallId: INSTALL_B,
+      onPermitUnavailable: () => { bLost += 1; },
+    });
+    expect(degraded.targetInstallId).toBe(INSTALL_B);
+    expect(degraded.dispatchReady).toBe(false);
+    expect(bLost).toBeGreaterThan(0);
+  });
+});
+
+describe('V5-WIN-02 r11 第 3 轮：R1/R2/R3 App 级回归', () => {
+  it('R1 接管确认打开于 A：切 B 且会话/审批/工作流旁路失败时旧确认立即失效、0 /claim；B 完整状态后仍禁用，取消后 B 可建发且 A 历史保留', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    const sessionPosts: Array<Record<string, unknown>> = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+      device({
+        installId: INSTALL_B, workerNodeId: NODE_B, hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2, canDispatch: true,
+      }),
+    ];
+    const sessionA = makeRemoteSession({
+      id: 'sess-study-1', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: '书房历史会话', status: 'aborted',
+    });
+    const ownerMsg: CodeMessageDto = {
+      id: 'msg-history-owner', codeSessionId: sessionA.id, senderType: 'owner',
+      workflowSkill: 'auto', content: '书房电脑上的历史任务', events: [],
+      clientMsgId: null, createdAt: CONFIRMED_AT,
+    };
+    let holdSides = false;
+    let holdBStatus = false;
+    let bStatusDeferred: Deferred<Response> | null = null;
+    const heldSides: Array<{ path: string; deferred: Deferred<Response> }> = [];
+
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(remoteStatus(null, {
+            onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+            preferredInstallId: INSTALL_LOCAL,
+          }));
+        }
+        if (installId === INSTALL_B && holdBStatus) {
+          bStatusDeferred = createDeferred<Response>();
+          return bStatusDeferred.promise;
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (
+        holdSides &&
+        method === 'GET' &&
+        (url.pathname === '/api/v1/code/sessions' ||
+          url.pathname === '/api/v1/code/approvals' ||
+          url.pathname === '/api/v1/code/workflows')
+      ) {
+        const deferred = createDeferred<Response>();
+        heldSides.push({ path: url.pathname, deferred });
+        return deferred.promise;
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        return legacyClaimable409();
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [ownerMsg] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: sessionA.status, activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [],
+          prefs: { revision: '1', sessionExcludedIds: [] }, failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sessionPosts.push(body);
+        return jsonRaw({
+          ok: true,
+          data: {
+            id: 'sess-b-new', projectId: String(body.projectId ?? PROJECT_B.id),
+            projectName: '客厅仓库', projectAbsPath: PROJECT_B.absPath,
+            agentId: String(body.agentId ?? 'codex'), title: String(body.title ?? 'B 新会话'),
+            activeWorkflowSkill: 'auto', status: 'idle', externalSessionRef: null,
+            permissionMode: 'full', createdAt: CONFIRMED_AT, updatedAt: CONFIRMED_AT,
+          },
+        }, 201);
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-b-new/messages' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw({
+          ok: true,
+          data: {
+            message: {
+              id: 'cmsg-b-new', codeSessionId: 'sess-b-new', senderType: 'owner',
+              workflowSkill: body.workflowSkill ?? 'auto', workflowMode: 'nbot',
+              content: String(body.content ?? ''), events: [],
+              attachments: [], clientMsgId: String(body.clientMsgId ?? ''), createdAt: CONFIRMED_AT,
+            },
+            concurrentWarningCount: 0,
+          },
+        }, 201);
+      }
+      return undefined;
+    });
+
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() =>
+        expect(calls.some((call) =>
+          call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_LOCAL}`)).toBe(true)
+      );
+      await waitFor(() => expect(screen.getAllByText('书房电脑上的历史任务').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      // A 失许可且自动改选 B；本轮 B 定向状态与会话/审批/工作流旁路列表均挂起。
+      devices[0]!.canDispatch = false;
+      holdSides = true;
+      holdBStatus = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() => expect(bStatusDeferred).not.toBeNull());
+      await waitFor(() => expect(heldSides.map((item) => item.path).sort()).toEqual([
+        '/api/v1/code/approvals', '/api/v1/code/sessions', '/api/v1/code/workflows',
+      ]));
+      // 即便 B 的定向状态尚未返回，设备列表已证明 A 不再可派发：旧确认立刻失效，点击 0 次 /claim。
+      await waitFor(() =>
+        expect(within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')).toBeInTheDocument());
+      const blockedConfirm = within(claimDialog).getByRole('button', { name: '确认接管' });
+      expect(blockedConfirm).toBeDisabled();
+      fireEvent.click(blockedConfirm);
+      expect(claimPosts).toHaveLength(0);
+
+      // 旁路会话/审批/工作流全部失败：仍然 0 次 /claim，旧确认不关闭。
+      await act(async () => {
+        for (const side of heldSides) side.deferred.reject(new Error(`${side.path} failed`));
+      });
+      await act(async () => { await Promise.resolve(); });
+      expect(claimPosts).toHaveLength(0);
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      expect(screen.getByRole('dialog', { name: '接管旧工作区' })).toBeInTheDocument();
+
+      // B 完整定向状态成功：B 工作区成为当前目标，但旧确认针对 A 仍禁用。
+      await act(async () => {
+        bStatusDeferred!.resolve(jsonResponse(remoteStatus(INSTALL_B)));
+      });
+      await waitFor(() => expect(screen.queryByText('客厅仓库')).not.toBeNull());
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+      // 旁路列表失败保留旧会话与当前历史，不把 A 历史清空。
+      await waitFor(() => expect(screen.getAllByText('书房电脑上的历史任务').length).toBeGreaterThan(0));
+      // 取消可用，取消后关闭旧确认。
+      await user.click(within(claimDialog).getByRole('button', { name: '取消' }));
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument());
+
+      // 取消后 B 目标可正常新建并发送首条任务。
+      await user.click(screen.getAllByRole('button', { name: '新建会话' })[0]!);
+      const draftInput = await screen.findByLabelText('新会话任务输入框');
+      await waitFor(() => expect(draftInput).toBeEnabled());
+      await user.type(draftInput, '在 B 上执行新任务');
+      await user.click(screen.getByRole('button', { name: '发送第一条任务' }));
+      await waitFor(() => expect(sessionPosts).toHaveLength(1));
+      expect(sessionPosts[0]).toMatchObject({ projectId: PROJECT_B.id });
+      await waitFor(() => expect(messagePosts).toHaveLength(1));
+      expect(messagePosts[0]).toMatchObject({ content: '在 B 上执行新任务' });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R1 同目标 A 状态成功但旁路会话/审批/工作流失败：不误关接管确认，仍可确认一次 /claim', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    let holdSides = false;
+    let heldSidesStarted = false;
+    const heldSides: Array<{ path: string; deferred: Deferred<Response> }> = [];
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' })];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        return jsonResponse(installId ? remoteStatus(installId) : remoteStatus(null, {
+          onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (holdSides && method === 'GET' &&
+          (url.pathname === '/api/v1/code/sessions' ||
+            url.pathname === '/api/v1/code/approvals' ||
+            url.pathname === '/api/v1/code/workflows')) {
+        heldSidesStarted = true;
+        const deferred = createDeferred<Response>();
+        heldSides.push({ path: url.pathname, deferred });
+        return deferred.promise;
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') return legacyClaimable409();
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      holdSides = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() => expect(heldSidesStarted).toBe(true));
+      await waitFor(() => expect(heldSides).toHaveLength(3));
+      // 状态分支已成功确认同一目标 A；旁路失败不得撤销 A 许可或关闭旧确认。
+      await act(async () => {
+        for (const side of heldSides) side.deferred.reject(new Error(`${side.path} failed`));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      expect(screen.getByRole('dialog', { name: '接管旧工作区' })).toBeInTheDocument();
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled();
+      expect(within(claimDialog).queryByText('目标电脑状态已变化，请重新确认后再接管')).toBeNull();
+      await user.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R2 设备列表先失败（汇总仍挂起）立即撤销旧确认；汇总 online=true 但设备失败仍禁写，真实空列表 [] + 旧 CLI 在线才可写且历史/取消保留', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' })];
+    const sessionA = makeRemoteSession({
+      id: 'sess-r2-a', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: 'R2 历史会话', status: 'aborted',
+    });
+    const ownerMsg: CodeMessageDto = {
+      id: 'msg-r2-owner', codeSessionId: sessionA.id, senderType: 'owner', workflowSkill: 'auto',
+      content: 'R2 历史内容仍可读', events: [], clientMsgId: null, createdAt: CONFIRMED_AT,
+    };
+    let holdSummary = false;
+    let failDevices = false;
+    let summaryDeferred: Deferred<Response> | null = null;
+    const summaryStatus = makeStatus({ online: true, projects: [PROJECT_A] });
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          if (holdSummary) {
+            summaryDeferred = createDeferred<Response>();
+            return summaryDeferred.promise;
+          }
+          return jsonResponse(summaryStatus);
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        if (failDevices) return Promise.reject(new Error('worker-devices down'));
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') return legacyClaimable409();
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') return jsonResponse({ items: [sessionA] });
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [ownerMsg] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: sessionA.status, activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(screen.getAllByText('R2 历史内容仍可读').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      // 本轮：设备列表先拒绝（汇总仍挂起）。即使旧确认看似有效也必须立即撤销，0 /claim。
+      holdSummary = true;
+      failDevices = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() => expect(summaryDeferred).not.toBeNull());
+      await waitFor(() =>
+        expect(within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')).toBeInTheDocument());
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+
+      // 汇总释放：online=true 但设备列表失败（devices=null）仍禁写，旧确认保持禁用。
+      holdSummary = false;
+      await act(async () => { summaryDeferred!.resolve(jsonResponse(summaryStatus)); });
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled());
+      // 保留旧展示与历史，不白屏；取消可用。
+      expect(screen.getAllByText('R2 历史内容仍可读').length).toBeGreaterThan(0);
+      expect(within(claimDialog).getByRole('button', { name: '取消' })).toBeEnabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+      await user.click(within(claimDialog).getByRole('button', { name: '取消' }));
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument());
+      // 设备未知时发送/输入仍应禁用。
+      expect(screen.getByLabelText('消息输入框')).toBeDisabled();
+
+      // 恢复：真实空列表 [] + 汇总 online=true（旧 CLI 可写）才解除禁写。
+      failDevices = false;
+      devices.length = 0;
+      await triggerBackgroundWorkspaceRefresh(() =>
+        calls.filter((call) => call.path === '/api/v1/code/status').length);
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeEnabled());
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R2 远程 summary 失败与 scoped GET 失败均撤销许可、保留展示且 0 /claim；恢复后新一次刷新可确认一次 /claim', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    let summaryFail = false;
+    let scopedFail = false;
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' })];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          if (summaryFail) {
+            return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'summary down' } }, 500);
+          }
+          return jsonResponse(remoteStatus(null, {
+            onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+          }));
+        }
+        if (scopedFail) {
+          return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'scoped down' } }, 500);
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') return legacyClaimable409();
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      // 远程汇总接口失败：撤销许可，旧确认禁用，显示与取消保留。
+      summaryFail = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')).toBeInTheDocument());
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+      expect(screen.getAllByText('书房仓库').length).toBeGreaterThan(0);
+      expect(within(claimDialog).getByRole('button', { name: '取消' })).toBeEnabled();
+
+      // 恢复汇总但 scoped GET 失败：同样撤销许可、0 /claim。
+      summaryFail = false;
+      scopedFail = true;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+      expect(screen.getAllByText('书房仓库').length).toBeGreaterThan(0);
+
+      // 恢复 scoped 成功：新一次刷新重新确认 A，旧确认恢复可用并执行一次 /claim。
+      scopedFail = false;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+      await user.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R2 桌面本地模式 scoped GET 失败同步降级禁写并保留展示；恢复成功后旧确认可执行一次 /claim', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    let localStatusFail = false;
+    const fake = installFakeTauri();
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (installId === INSTALL_LOCAL) {
+          if (localStatusFail) {
+            return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'local status down' } }, 500);
+          }
+          return jsonResponse(makeStatus({
+            online: true, nodeId: NODE_LOCAL, nodeKey: `device-${INSTALL_LOCAL.slice(0, 8)}`,
+            hostname: '书房电脑', lastSeenAt: CONFIRMED_AT, projects: [LOCAL_PROJECT],
+          }));
+        }
+        return jsonResponse(makeStatus({ online: false, projects: [LEGACY_CLI_PROJECT] }));
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') return legacyClaimable409();
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession()} disableAutoWs>
+          <BootstrapProbe />
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('本机在线'), { timeout: 3000 });
+      await waitFor(() => expect(screen.getAllByText('本机仓库').length).toBeGreaterThan(0));
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+
+      localStatusFail = true;
+      await act(async () => {
+        fake.emit('nbot:worker-status', {
+          generation: 2, state: 'online', installId: INSTALL_LOCAL,
+          connectionId: CONN_LOCAL_2, lastConfirmedAt: CONFIRMED_AT,
+        });
+      });
+      await waitFor(() =>
+        expect(within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')).toBeInTheDocument());
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+      expect(screen.getAllByText('本机仓库').length).toBeGreaterThan(0);
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+      expect(within(claimDialog).getByRole('button', { name: '取消' })).toBeEnabled();
+
+      localStatusFail = false;
+      await act(async () => {
+        fake.emit('nbot:worker-status', {
+          generation: 3, state: 'online', installId: INSTALL_LOCAL,
+          connectionId: CONN_LOCAL, lastConfirmedAt: CONFIRMED_AT,
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled());
+      await user.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R3 旧 A 迟到成功/失败不会覆盖挂起或已提交的新 B（requestSeq/selectionEpoch）；旧 A 成功后新 B 仍可写', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const devices = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+      device({
+        installId: INSTALL_B, workerNodeId: NODE_B, hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2, canDispatch: true,
+      }),
+    ];
+    let holdA = false;
+    let holdB = false;
+    const aDeferreds: Array<Deferred<Response>> = [];
+    let bDeferred: Deferred<Response> | null = null;
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(remoteStatus(null, {
+            onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B], preferredInstallId: INSTALL_LOCAL,
+          }));
+        }
+        if (installId === INSTALL_LOCAL && holdA) {
+          const d = createDeferred<Response>();
+          aDeferreds.push(d);
+          return d.promise;
+        }
+        if (installId === INSTALL_B && holdB) {
+          bDeferred = createDeferred<Response>();
+          return bDeferred.promise;
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() => expect(screen.getAllByText('书房仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      // 两次旧 A 刷新均挂起：一次将迟到失败，一次将迟到成功。
+      holdA = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() => expect(aDeferreds).toHaveLength(1));
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() => expect(aDeferreds).toHaveLength(2));
+
+      // 切到 B：B 定向状态挂起期间，新目标尚未确认，写入保持禁用。
+      holdB = true;
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 客厅电脑' }));
+      await waitFor(() => expect(bDeferred).not.toBeNull());
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+
+      // B 仍挂起时，旧 A 刷新失败与旧 A 刷新成功都不得写入状态或放行。
+      await act(async () => { aDeferreds[0]!.reject(new Error('old A rejected late')); });
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+
+      // B 完整状态先提交成功。
+      await act(async () => { bDeferred!.resolve(jsonResponse(remoteStatus(INSTALL_B))); });
+      await waitFor(() => expect(screen.getAllByText('客厅仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+
+      // 旧 A 刷新随后迟到成功：不得覆盖已提交的 B，也不得改变 B 写入许可。
+      await act(async () => { aDeferreds[1]!.resolve(jsonResponse(remoteStatus(INSTALL_LOCAL))); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      expect(screen.getAllByText('客厅仓库').length).toBeGreaterThan(0);
+      expect(screen.queryByText('书房仓库')).toBeNull();
+      expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('R3 旧 CLI worker.status online 帧不直接恢复未知许可，只触发受守卫刷新；离线帧立即撤销', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    let failDevices = false;
+    let holdSummary = false;
+    let summaryDeferred: Deferred<Response> | null = null;
+    const summary = remoteStatus(null, { online: true });
+    baseMockFetch(calls, (url) => {
+      if (url.pathname === '/api/v1/code/status') {
+        if (holdSummary) {
+          summaryDeferred = createDeferred<Response>();
+          return summaryDeferred.promise;
+        }
+        return jsonResponse(summary);
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        if (failDevices) return Promise.reject(new Error('worker-devices unknown'));
+        return jsonResponse({ items: [] });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      // 设备列表失败导致许可未知：即便 summary.online=true 也禁写。
+      failDevices = true;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-r3-trigger' },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled());
+
+      // 旧 CLI online 帧：挂起权威刷新期间许可仍未知/禁写，绝不因帧直接放行。
+      holdSummary = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      const beforeOnline = statusCalls();
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'worker.status', timestamp: CONFIRMED_AT,
+          payload: { online: true, agents: {}, lastSeenAt: CONFIRMED_AT },
+        });
+      });
+      await waitFor(() => expect(statusCalls()).toBeGreaterThan(beforeOnline));
+      await waitFor(() => expect(summaryDeferred).not.toBeNull());
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+      // 释放汇总但设备仍失败：仍禁写。
+      holdSummary = false;
+      await act(async () => { summaryDeferred!.resolve(jsonResponse(summary)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled();
+
+      // 设备恢复为真实空列表后，online 帧触发的受守卫刷新才可重新确认许可。
+      failDevices = false;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'worker.status', timestamp: CONFIRMED_AT,
+          payload: { online: true, agents: {}, lastSeenAt: CONFIRMED_AT },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeEnabled());
+
+      // 离线帧立即撤销当前许可，保留展示但禁写。
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'worker.status', timestamp: CONFIRMED_AT,
+          payload: { online: false, agents: {}, lastSeenAt: CONFIRMED_AT },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('新会话任务输入框')).toBeDisabled());
+      // 保留原展示（不清空工作区/不白屏），仅写入许可被撤销。
+      expect(screen.getAllByText('旧命令行仓库').length).toBeGreaterThan(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe('V5-WIN-02 r11 第 3 轮：Q2 自动排空跨 await 守卫与旁路失败恢复', () => {
+  it.each(['done', 'error'] as const)('Q2 WS %s 触发的自动续发在对账等待中失去 A 许可：零 POST 保留队首；状态恢复但 sessions 仍失败时自动排空重新评估并只发送一次', async (terminalKind) => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    vi.stubGlobal('WebSocket', TestFakeWebSocket);
+    const calls: RecordedCall[] = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    let sessionStatus: 'running' | 'idle' = 'running';
+    let failSessions = false;
+    let sessionFailResponses = 0;
+    let holdQueueRead = false;
+    let queueDeferred: Deferred<Response> | null = null;
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true })];
+    const sessionA = makeRemoteSession({
+      id: 'sess-q2', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: '排队会话', status: 'running',
+    });
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        return jsonResponse(installId ? remoteStatus(installId) : remoteStatus(null, {
+          onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        if (failSessions) {
+          sessionFailResponses += 1;
+          return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'sessions down' } }, 500);
+        }
+        return jsonResponse({ items: [{ ...sessionA, status: sessionStatus }] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/send-queue`) {
+        if (method === 'POST') {
+          return jsonResponse({ error: { code: 'QUEUE_REJECTED', message: 'queue unavailable', userMessage: '排队暂不可用' } }, 409);
+        }
+        if (holdQueueRead) {
+          const d = createDeferred<Response>();
+          queueDeferred = d;
+          return d.promise;
+        }
+        // 首次挂载对账失败：不写入 syncedEpoch，迫使 WS 结束后的自动续发在发送前重新对账。
+        return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'queue read unavailable' } }, 500);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages`) {
+        if (method === 'GET') return jsonResponse({ items: [] });
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw({
+          ok: true,
+          data: {
+            message: {
+              id: 'cmsg-q2-1', codeSessionId: sessionA.id, senderType: 'owner',
+              workflowSkill: body.workflowSkill ?? 'auto', workflowMode: 'nbot',
+              content: String(body.content ?? ''), events: [], attachments: [],
+              clientMsgId: String(body.clientMsgId ?? ''), createdAt: CONFIRMED_AT,
+            },
+            concurrentWarningCount: 0,
+          },
+        }, 201);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: sessionStatus, activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        // 本用例聚焦队列：上下文读取失败不携带 contextExclusion，本地队首保持 queued 供自动续发/手动重试。
+        return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'context unavailable' } }, 500);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs={false}>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const input = await screen.findByLabelText('消息输入框');
+      await waitFor(() => expect(input).toBeEnabled());
+
+      // 运行中发送默认本地排队（Hub 入队 409 拒绝，不丢本地项）。
+      await user.type(input, '排队的后续任务');
+      await user.click(screen.getByRole('button', { name: '发送消息' }));
+      expect(await screen.findByLabelText('排队中的任务')).toBeInTheDocument();
+      const queuedText = screen.getByLabelText('排队中的任务');
+      expect(queuedText).toHaveTextContent('排队的后续任务');
+
+      // 会话转 idle；WS 结束触发自动续发，send-queue 对账保持挂起。
+      sessionStatus = 'idle';
+      holdQueueRead = true;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.stream', timestamp: CONFIRMED_AT,
+          payload: {
+            sessionId: sessionA.id, runId: 'run-q2', eventId: `evt-q2-${terminalKind}`,
+            seq: 1, kind: terminalKind, content: '', payload: {},
+          },
+        });
+      });
+      await waitFor(() => expect(queueDeferred).not.toBeNull(), { timeout: 3000 });
+      // 自动续发已进入对账等待后失去 A 许可：新一次刷新落地立即撤销许可并禁写。
+      devices[0]!.canDispatch = false;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q2-revoke' },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeDisabled());
+      // 释放对账后队首仍不得 POST。
+      await act(async () => { queueDeferred!.resolve(jsonResponse({ items: [] })); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      expect(messagePosts).toHaveLength(0);
+      expect(screen.getByLabelText('排队中的任务')).toHaveTextContent('排队的后续任务');
+
+      // 恢复 A 许可，但旁路 sessions 仍失败：状态分支提交后自动排空 effect 重新评估并发送一次。
+      devices[0]!.canDispatch = true;
+      holdQueueRead = false;
+      failSessions = true;
+      const beforeRecover = statusCalls();
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q2-trigger' },
+        });
+      });
+      await waitFor(() => expect(statusCalls()).toBeGreaterThan(beforeRecover));
+      await waitFor(() => expect(messagePosts).toHaveLength(1), { timeout: 4000 });
+      expect(messagePosts[0]).toMatchObject({ content: '排队的后续任务' });
+      expect(sessionFailResponses).toBeGreaterThan(0);
+      expect(screen.getByLabelText('消息输入框')).toBeEnabled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe('V5-WIN-02 r11 第 3 轮：Q3 邻近 await 写路径收口', () => {
+  it('Q3 refreshDelivery：回执等待中失权零重发；同目标回执失败保留提示不落入发送；恢复后同目标重试只发送一次', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true })];
+    const sessionA = makeRemoteSession({
+      id: 'sess-q3-retry', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: '重试会话', status: 'aborted',
+    });
+    const scopeKey = 'a'.repeat(64);
+    const ownerMsg: CodeMessageDto = {
+      id: 'msg-q3-owner', codeSessionId: sessionA.id, senderType: 'owner', workflowSkill: 'auto',
+      content: '需要重试的任务', events: [], clientMsgId: 'client-retry-1',
+      contextDelivery: {
+        clientMsgId: 'client-retry-1', state: 'pending', effectiveExcludedIds: [],
+        includedIds: [], deliveredAt: null, reason: null,
+      },
+      createdAt: CONFIRMED_AT,
+    };
+    const deliveredReceipt = {
+      clientMsgId: 'client-retry-1', state: 'delivered' as const, effectiveExcludedIds: [],
+      includedIds: [], deliveredAt: CONFIRMED_AT, reason: null,
+    };
+    const abortMsg: CodeMessageDto = {
+      id: 'msg-q3-abort', codeSessionId: sessionA.id, senderType: 'system', workflowSkill: null,
+      content: '任务已被用户中止', events: [{
+        kind: 'error', eventId: 'q3-abort-1', detail: '任务已被用户中止', timestamp: CONFIRMED_AT,
+      }], clientMsgId: null, createdAt: CONFIRMED_AT,
+    };
+    let deliveryMode: 'hold' | 'error' | 'delivered' = 'hold';
+    let deliveryDeferred: Deferred<Response> | null = null;
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        return jsonResponse(installId ? remoteStatus(installId) : remoteStatus(null, {
+          onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages`) {
+        if (method === 'GET') return jsonResponse({ items: [ownerMsg, abortMsg] });
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw({
+          ok: true,
+          data: {
+            message: {
+              id: 'cmsg-q3-retry-new', codeSessionId: sessionA.id, senderType: 'owner',
+              workflowSkill: body.workflowSkill ?? 'auto', workflowMode: 'nbot',
+              content: String(body.content ?? ''), events: [], attachments: [],
+              clientMsgId: String(body.clientMsgId ?? ''), createdAt: CONFIRMED_AT,
+            },
+            concurrentWarningCount: 0,
+          },
+        }, 201);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: sessionA.status, activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey, source: 'none', workerState: 'online', workdirKind: 'project',
+          snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context/deliveries/client-retry-1`) {
+        if (deliveryMode === 'hold') {
+          deliveryDeferred = createDeferred<Response>();
+          return deliveryDeferred.promise;
+        }
+        if (deliveryMode === 'error') {
+          return jsonResponse({ error: { code: 'INTERNAL_ERROR', message: 'delivery read failed' } }, 500);
+        }
+        return jsonResponse(deliveredReceipt);
+      }
+      return undefined;
+    });
+    try {
+      vi.stubGlobal('WebSocket', TestFakeWebSocket);
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs={false}>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const retryButton = await screen.findByRole('button', { name: '重试本任务' });
+      await waitFor(() => expect(retryButton).toBeEnabled());
+
+      // 第一阶段：回执读取挂起期间失去 A 许可；释放 delivered 回执后仍不得发送。
+      await user.click(retryButton);
+      await waitFor(() => expect(deliveryDeferred).not.toBeNull());
+      devices[0]!.canDispatch = false;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q3-revoke' },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeDisabled());
+      await act(async () => { deliveryDeferred!.resolve(jsonResponse(deliveredReceipt)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      expect(messagePosts).toHaveLength(0);
+
+      // 恢复 A 许可；第二阶段同目标回执读取失败：保留提示且不得落入发送。
+      devices[0]!.canDispatch = true;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q3-recover' },
+        });
+      });
+      await waitFor(() => expect(screen.getByRole('button', { name: '重试本任务' })).toBeEnabled());
+      deliveryMode = 'error';
+      deliveryDeferred = null;
+      await user.click(screen.getByRole('button', { name: '重试本任务' }));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      expect(messagePosts).toHaveLength(0);
+      expect(screen.getByText('送达记录暂未同步，请稍后重试；本次未重复发送。')).toBeInTheDocument();
+
+      // 第三阶段：同目标回执成功 delivered，重试只发送一次原始内容。
+      deliveryMode = 'delivered';
+      await user.click(screen.getByRole('button', { name: '重试本任务' }));
+      await waitFor(() => expect(messagePosts).toHaveLength(1));
+      expect(messagePosts[0]).toMatchObject({ content: '需要重试的任务' });
+      expect(calls.filter((call) => call.method === 'GET' && call.path.includes('/context/deliveries/')).length)
+        .toBeGreaterThanOrEqual(3);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('Q3 createCodeSession：建会话等待中失去 A 许可，释放后零首条发送、登记会话并保留正文作草稿；恢复许可后同目标可继续发送一次', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const sessionPosts: Array<Record<string, unknown>> = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true })];
+    let createGate: Deferred<Response> | null = null;
+    let createdSession: CodeSessionDto | null = null;
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        return jsonResponse(installId ? remoteStatus(installId) : remoteStatus(null, {
+          onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: createdSession ? [createdSession] : [] });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sessionPosts.push(body);
+        createdSession = makeRemoteSession({
+          id: 'sess-q3-created', projectId: String(body.projectId ?? PROJECT_A.id),
+          projectName: PROJECT_A.name, projectAbsPath: PROJECT_A.absPath,
+          title: String(body.title ?? 'Q3 草稿会话'), status: 'idle',
+        });
+        createGate = createDeferred<Response>();
+        return createGate.promise;
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/messages') {
+        if (method === 'GET') return jsonResponse({ items: [] });
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw({
+          ok: true,
+          data: {
+            message: {
+              id: 'cmsg-q3-created-1', codeSessionId: 'sess-q3-created', senderType: 'owner',
+              workflowSkill: body.workflowSkill ?? 'auto', workflowMode: 'nbot',
+              content: String(body.content ?? ''), events: [], attachments: [],
+              clientMsgId: String(body.clientMsgId ?? ''), createdAt: CONFIRMED_AT,
+            },
+            concurrentWarningCount: 0,
+          },
+        }, 201);
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/state') {
+        return jsonResponse({
+          session: { id: 'sess-q3-created', status: 'idle', activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/context') {
+        return jsonResponse({
+          sessionId: 'sess-q3-created', scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/recovery') {
+        return jsonResponse({ sessionId: 'sess-q3-created', status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/worktree') {
+        return jsonResponse({
+          sessionId: 'sess-q3-created', status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === '/api/v1/code/sessions/sess-q3-created/events') {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+    try {
+      vi.stubGlobal('WebSocket', TestFakeWebSocket);
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs={false}>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const draftInput = await screen.findByLabelText('新会话任务输入框');
+      await waitFor(() => expect(draftInput).toBeEnabled());
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const content = '在 A 上创建并继续的任务';
+      await user.type(draftInput, content);
+      await user.click(screen.getByRole('button', { name: '发送第一条任务' }));
+      await waitFor(() => expect(createGate).not.toBeNull());
+      expect(sessionPosts).toHaveLength(1);
+      expect(sessionPosts[0]).toMatchObject({ projectId: PROJECT_A.id });
+      expect(sessionPosts[0]).not.toHaveProperty('content');
+
+      // 建会话请求在途时失去 A 许可；释放创建响应后不得发送首条消息，会话登记且正文保存为该会话草稿。
+      devices[0]!.canDispatch = false;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q3-revoke' },
+        });
+      });
+      await waitFor(() =>
+        expect(screen.getAllByText(/正在确认执行许可|暂不可写|电脑已连接/).length).toBeGreaterThan(0));
+      await act(async () => {
+        createGate!.resolve(jsonRaw({ ok: true, data: createdSession }, 201));
+      });
+      await waitFor(() =>
+        expect(screen.getAllByText(/会话已建立，首条消息未发送/).length).toBeGreaterThan(0));
+      expect(messagePosts).toHaveLength(0);
+      const createdInput = await screen.findByLabelText('消息输入框');
+      expect(createdInput).toBeDisabled();
+      expect(createdInput).toHaveValue(content);
+
+      // 许可恢复且仍为同一目标：草稿仍在，继续发送只产生一次首条消息。
+      devices[0]!.canDispatch = true;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q3-recover' },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeEnabled());
+      await waitFor(() =>
+        expect(screen.queryByText(/正在连接云端|正在同步会话|连接已断开/)).not.toBeInTheDocument());
+      expect(screen.getByLabelText('消息输入框')).toHaveValue(content);
+      await user.click(screen.getByRole('button', { name: '发送消息' }));
+      await waitFor(() => expect(messagePosts).toHaveLength(1));
+      expect(messagePosts[0]).toMatchObject({ content });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('Q3 switchCodeSessionAgent：切换等待中失去 A 许可，释放后不 PATCH 权限并明确提示「助手已切换，权限模式未保存」', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const switchPosts: Array<Record<string, unknown>> = [];
+    const patchPosts: Array<Record<string, unknown>> = [];
+    const devices = [device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true })];
+    const sessionA = makeRemoteSession({
+      id: 'sess-q3-settings', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: 'Q3 设置会话', status: 'idle', permissionMode: 'full',
+    });
+    const richAgents = {
+      ...agentsReady(),
+      codex: { ...agentsReady().codex, models: [{ id: 'gpt-5.3-codex', name: 'GPT-5.3-Codex' }], reasoningEfforts: ['Low', 'High'] },
+      claude: { ...agentsReady().claude, models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }], reasoningEfforts: ['High'] },
+    } as unknown as CodeWorkspaceStatusDto['agents'];
+    const scopedStatus = remoteStatus(INSTALL_LOCAL, { agents: richAgents });
+    let switchGate: Deferred<Response> | null = null;
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (installId) return jsonResponse(scopedStatus);
+        return jsonResponse(remoteStatus(null, {
+          onlineDeviceInstallIds: [INSTALL_LOCAL], preferredInstallId: INSTALL_LOCAL,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/switch-agent` && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        switchPosts.push(body);
+        switchGate = createDeferred<Response>();
+        return switchGate.promise;
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/settings` && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        patchPosts.push(body);
+        return jsonResponse({ ...sessionA, permissionMode: body.permissionMode ?? sessionA.permissionMode });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: 'idle', activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: 0, pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+      const settingsTrigger = await screen.findByRole('button', { name: '选择 Agent、模型、思考强度与权限' });
+      await waitFor(() => expect(settingsTrigger).toBeEnabled());
+      await user.click(settingsTrigger);
+      const dialog = await screen.findByRole('dialog', { name: 'Agent、模型与权限设置' });
+      await user.click(within(dialog).getByRole('button', { name: '选择 Claude Code' }));
+      await user.click(within(dialog).getByRole('button', { name: /^需审批/ }));
+      await user.click(within(dialog).getByRole('button', { name: '切换并应用' }));
+      await waitFor(() => expect(switchGate).not.toBeNull());
+      expect(switchPosts).toHaveLength(1);
+
+      // 切换请求在途时失去 A 许可，再释放第一阶段切换成功响应。
+      devices[0]!.canDispatch = false;
+      await act(async () => {
+        emitWsForTest?.({
+          type: 'code.subagent.completed', timestamp: CONFIRMED_AT,
+          payload: { parentSessionId: 'sess-q3-settings-revoke' },
+        });
+      });
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeDisabled());
+      const switched: CodeSessionDto = { ...sessionA, agentId: 'claude' };
+      await act(async () => {
+        switchGate!.resolve(jsonResponse({
+          session: switched,
+          handoffId: 'handoff-q3',
+          systemMessage: {
+            id: 'sys-q3-switch', codeSessionId: sessionA.id, senderType: 'system',
+            workflowSkill: 'auto', content: '已切换 Agent：Codex → Claude Code', events: [],
+            clientMsgId: null, createdAt: CONFIRMED_AT,
+          },
+        }));
+      });
+      await waitFor(() =>
+        expect(screen.getByText(/助手已切换，权限模式未保存/)).toBeInTheDocument());
+      // 第一阶段切换已应用，但第二阶段权限 PATCH 绝不发出。
+      expect(patchPosts).toHaveLength(0);
+      expect(switchPosts).toHaveLength(1);
+      expect(settingsTrigger).toHaveTextContent('Claude Code');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('Q3 目录选择器：打开期间失去本机许可，释放选择结果后零目录 POST、不开旧 409 接管框；恢复同目标后授权一次并携带本机 installId', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const projectPosts: Array<Record<string, unknown>> = [];
+    const claimPosts: unknown[] = [];
+    const projects: AuthorizedProjectDto[] = [LOCAL_PROJECT];
+    let pickerMode: 'hold' | 'immediate' = 'hold';
+    let pickerGate: Deferred<string | null> | null = null;
+    const fake = installFakeTauri({
+      pickProjectDirectory: () => {
+        if (pickerMode === 'hold') {
+          pickerGate = createDeferred<string | null>();
+          return pickerGate.promise;
+        }
+        return 'D:/repos/q3-new-local';
+      },
+    });
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (installId === INSTALL_LOCAL) {
+          return jsonResponse(makeStatus({
+            online: true, nodeId: NODE_LOCAL, nodeKey: `device-${INSTALL_LOCAL.slice(0, 8)}`,
+            hostname: '书房电脑', lastSeenAt: CONFIRMED_AT, projects: projects.map((item) => ({ ...item })),
+          }));
+        }
+        return jsonResponse(makeStatus({ online: false, projects: [LEGACY_CLI_PROJECT] }));
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        projectPosts.push(body);
+        const created: AuthorizedProjectDto = {
+          id: 'proj-q3-new', workerNodeId: NODE_LOCAL,
+          name: String(body.name ?? 'q3-new-local'), absPath: String(body.absPath ?? 'D:/repos/q3-new-local'),
+          activeSessionCount: 0, createdAt: CONFIRMED_AT,
+        };
+        projects.push(created);
+        return jsonResponse(created);
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession()} disableAutoWs>
+          <BootstrapProbe />
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('本机在线'), { timeout: 3000 });
+      await waitFor(() => expect(screen.getAllByText('本机仓库').length).toBeGreaterThan(0));
+      await user.click(trigger);
+      let panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '授权新目录' }));
+      await waitFor(() => expect(pickerGate).not.toBeNull());
+
+      // 选择器打开期间本机被停用/失去许可；释放选择结果后不得 POST 目录，也不得弹旧接管确认。
+      await act(async () => {
+        fake.emit('nbot:worker-status', {
+          generation: 2, state: 'revoked', installId: INSTALL_LOCAL,
+          connectionId: CONN_LOCAL_2, lastConfirmedAt: CONFIRMED_AT,
+        });
+      });
+      await waitFor(() => expect(trigger).not.toHaveTextContent('本机在线'));
+      await act(async () => { pickerGate!.resolve('D:/repos/q3-new-local'); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      expect(projectPosts).toHaveLength(0);
+      expect(claimPosts).toHaveLength(0);
+      expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument();
+      expect(screen.getAllByText(/本机待确认|本机离线|本机已停用|执行许可/).length).toBeGreaterThan(0);
+
+      // 恢复本机在线与许可，同目标再次授权：选择器返回后只 POST 一次并携带完整本机 installId。
+      pickerMode = 'immediate';
+      await act(async () => {
+        fake.emit('nbot:worker-status', {
+          generation: 3, state: 'online', installId: INSTALL_LOCAL,
+          connectionId: CONN_LOCAL, lastConfirmedAt: CONFIRMED_AT,
+        });
+      });
+      await waitFor(() => expect(trigger).toHaveTextContent('本机在线'), { timeout: 3000 });
+      if (!screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })) {
+        await user.click(trigger);
+        panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      }
+      await user.click(within(panel).getByRole('button', { name: /授权新目录|选择并授权本地项目目录/ }));
+      await waitFor(() => expect(projectPosts).toHaveLength(1));
+      expect(projectPosts[0]).toMatchObject({
+        name: 'q3-new-local',
+        absPath: 'D:/repos/q3-new-local',
+        installId: INSTALL_LOCAL,
+      });
+      expect(claimPosts).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('Q3 审批/提问归属门禁：切到 B 后保留卡片展示但零决定/零回答；切回 A 且许可确认后可各提交一次', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const decisions: Array<Record<string, unknown>> = [];
+    const answers: Array<Record<string, unknown>> = [];
+    const devices = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+      device({
+        installId: INSTALL_B, workerNodeId: NODE_B, hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2, canDispatch: true,
+      }),
+    ];
+    const sessionA = makeRemoteSession({
+      id: 'sess-q3-attn', projectId: PROJECT_A.id, projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath, title: 'Q3 审批会话', status: 'running', permissionMode: 'approval',
+    });
+    let approval: CodeApprovalDto = {
+      id: 'apv-q3', cardClass: 'active', codeSessionId: sessionA.id, sessionTitle: sessionA.title,
+      projectName: PROJECT_A.name, agentId: 'codex', workerReqId: 'wreq-q3',
+      actionType: 'terminal_exec', targetPath: 'src/q3.ts',
+      diffText: '--- a/src/q3.ts\n+++ b/src/q3.ts\n+export const q3 = true;\n',
+      commandText: 'node scripts/q3.mjs', status: 'pending', decidedAt: null, scope: 'inside',
+      permissionMode: 'approval', createdAt: CONFIRMED_AT,
+    };
+    let question: CodeQuestionDto = {
+      id: 'q-q3', cardClass: 'active', codeSessionId: sessionA.id, reqId: 'req-q3',
+      title: 'Q3 确认提问', questions: [{
+        id: 'confirm', title: '是否继续 Q3 任务？', required: true, multiple: false, allowCustom: false,
+        options: [{ id: 'yes', label: '继续' }, { id: 'no', label: '停止' }],
+      }], responseMode: 'blocking', status: 'pending', createdAt: CONFIRMED_AT,
+      closedReason: null, answers: null,
+    };
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(remoteStatus(null, {
+            onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B], preferredInstallId: INSTALL_LOCAL,
+          }));
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions' && method === 'GET') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      if (url.pathname === '/api/v1/code/approvals' && method === 'GET') {
+        return jsonResponse({ items: [approval] });
+      }
+      if (url.pathname === '/api/v1/code/approvals/apv-q3/decision' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        decisions.push(body);
+        approval = { ...approval, status: 'approved', decisionKind: 'once', decidedAt: CONFIRMED_AT };
+        return jsonResponse({
+          approvalId: approval.id, status: 'approved', decisionKind: 'once', ruleId: null, decidedAt: CONFIRMED_AT,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/questions` && method === 'GET') {
+        return jsonResponse({ items: [question] });
+      }
+      if (url.pathname === '/api/v1/code/questions/q-q3/answer' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        answers.push(body);
+        question = { ...question, status: 'answered', cardClass: 'history', closedReason: 'answered' };
+        return jsonResponse(question);
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: { id: sessionA.id, status: 'running', activeRunId: null, archivedAt: null, workerNodeId: NODE_LOCAL },
+          activeRun: null, lastEventSeq: 0, pendingApprovals: approval.status === 'pending' ? 1 : 0,
+          pendingQuestions: question.status === 'pending' ? 1 : 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online',
+          workdirKind: 'project', snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null, latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({ sessionId: sessionA.id, status: 'none', error: null, accountHash: null, checkedAt: null });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [],
+          mergeCommit: null, error: null, checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      const approveButton = await screen.findByRole('button', { name: '批准执行' });
+      await waitFor(() => expect(approveButton).toBeEnabled());
+      const questionCard = await screen.findByRole('region', { name: '助手提问' });
+
+      // 切到 B：A 的卡片保留只读展示，审批与提问提交均禁用且零写入。
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 客厅电脑' }));
+      await waitFor(() =>
+        expect(calls.some((call) =>
+          call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_B}`)).toBe(true));
+      await waitFor(() => expect(screen.getAllByText('客厅仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(screen.getByRole('button', { name: '批准执行' })).toBeDisabled());
+      fireEvent.click(screen.getByRole('button', { name: '批准执行' }));
+      expect(within(questionCard).getByRole('button', { name: '提交回答' })).toBeDisabled();
+      fireEvent.click(within(questionCard).getByLabelText(/继续/));
+      fireEvent.click(within(questionCard).getByRole('button', { name: '提交回答' }));
+      expect(decisions).toHaveLength(0);
+      expect(answers).toHaveLength(0);
+
+      // 切回 A 并确认许可：审批与提问可正常各提交一次。
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 书房电脑' }));
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: '批准执行' })).toBeEnabled());
+      await user.click(screen.getByRole('button', { name: '批准执行' }));
+      await waitFor(() => expect(decisions).toHaveLength(1));
+      expect(decisions[0]).toMatchObject({ decision: 'approve' });
+
+      const questionCardAgain = await screen.findByRole('region', { name: '助手提问' });
+      await user.click(within(questionCardAgain).getByLabelText(/继续/));
+      await user.click(within(questionCardAgain).getByRole('button', { name: '提交回答' }));
+      await waitFor(() => expect(answers).toHaveLength(1));
+      expect(answers[0]).toMatchObject({ answers: expect.any(Array) });
     } finally {
       vi.restoreAllMocks();
     }

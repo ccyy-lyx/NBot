@@ -208,6 +208,14 @@ export interface UseCodeSendQueueOptions {
   onSyncError?: (sessionId: string, message: string) => void;
   onSyncSuccess?: (sessionId: string) => void;
   initiallyOnline?: boolean;
+  /**
+   * V5-WIN-02 r11（M3-SPEC-09）：队首续发（手动重试、空闲自动排空、WS 正常结束）进入对账/发送前
+   * 捕获当前已确认目标与许可守卫；返回 null 表示入口已不可写，函数按「未发送」返回。
+   * 对账完成后、占锁与 POST 前再次同步调用，失败时保留队首内容/clientMsgId/状态与原错误。
+   */
+  captureSendHeadGuard?: (sessionId: string) => (() => boolean) | null;
+  /** V5-WIN-02 r11：入队请求同用目标/许可守卫：入口复核并在 401 续期重放前再次复核。 */
+  captureEnqueueGuard?: (sessionId: string) => (() => boolean) | null;
 }
 
 export interface UseCodeSendQueueResult {
@@ -266,6 +274,8 @@ export function useCodeSendQueue({
   onSyncError,
   onSyncSuccess,
   initiallyOnline = true,
+  captureSendHeadGuard,
+  captureEnqueueGuard,
 }: UseCodeSendQueueOptions): UseCodeSendQueueResult {
   const validIdentity =
     isValidQueueRequestIdentity(identity) &&
@@ -580,8 +590,18 @@ export function useCodeSendQueue({
       targetIdentity: QueueRequestIdentity,
       confirmation?: SubmissionConfirmation
     ) => {
+      // V5-WIN-02 r11（M3-SPEC-09）：入队入口先核对目标/许可；对账与重试窗口内由守卫兜底。
+      const mayEnqueue = captureEnqueueGuard ? captureEnqueueGuard(sessionId) : undefined;
+      if (mayEnqueue === null) {
+        confirmation?.rejected(createQueueAuthChangedError());
+        return;
+      }
       const scope = resolveScopeForIdentity(targetIdentity);
       if (!scope) {
+        confirmation?.rejected(createQueueAuthChangedError());
+        return;
+      }
+      if (mayEnqueue && !mayEnqueue()) {
         confirmation?.rejected(createQueueAuthChangedError());
         return;
       }
@@ -596,17 +616,20 @@ export function useCodeSendQueue({
         [sessionId]: enqueueQueuedCodeSend(prev[sessionId] ?? [], item),
       }));
       // 先保留任务输入。带规则选择的任务由 Hub 确认后才消费本次选择。
-      const request = api.enqueueCodeSendQueue?.(
-        sessionId,
-        {
-          content: input.content,
-          clientMsgId: input.clientMsgId,
-          workflowSkill: input.workflowSkill,
-          attachments: input.attachments,
-          ...(input.contextExclusion ? { contextExclusion: input.contextExclusion } : {}),
-        },
-        frozenIdentity
-      );
+      const enqueuePayload = {
+        content: input.content,
+        clientMsgId: input.clientMsgId,
+        workflowSkill: input.workflowSkill,
+        attachments: input.attachments,
+        ...(input.contextExclusion ? { contextExclusion: input.contextExclusion } : {}),
+      };
+      const request = api.enqueueCodeSendQueue
+        ? mayEnqueue
+          ? api.enqueueCodeSendQueue(sessionId, enqueuePayload, frozenIdentity, {
+              beforeAuthReplay: mayEnqueue,
+            })
+          : api.enqueueCodeSendQueue(sessionId, enqueuePayload, frozenIdentity)
+        : undefined;
       if (!request) return;
       void request
         .then((saved) => {
@@ -662,7 +685,7 @@ export function useCodeSendQueue({
           void hydrate(sessionId, frozenIdentity);
         });
     },
-    [api, hydrate, isScopeCurrent, markChanged, onError, recordTerminal, resolveScopeForIdentity, settleSubmission, updateBySession]
+    [api, captureEnqueueGuard, hydrate, isScopeCurrent, markChanged, onError, recordTerminal, resolveScopeForIdentity, settleSubmission, updateBySession]
   );
 
   const retainServerQueued = useCallback(
@@ -793,6 +816,9 @@ export function useCodeSendQueue({
       allowRetryFailedHead: boolean,
       retrySync: boolean
     ) => {
+      // V5-WIN-02 r11（M3-SPEC-09）：入口先捕获当前已确认目标与许可守卫；入口已不可写时不启动对账或发送。
+      const maySend = captureSendHeadGuard ? captureSendHeadGuard(sessionId) : undefined;
+      if (maySend === null) return undefined;
       const scope = resolveScopeForIdentity(targetIdentity);
       if (!scope) return undefined;
       const frozenIdentity = scope.identity;
@@ -820,6 +846,9 @@ export function useCodeSendQueue({
       if (scope.bySession[sessionId]?.[0]?.contextExclusion) return undefined;
       if (scope.enqueuePending.has(head.id) || scope.enqueueUnknown.has(head.id)) return undefined;
       if (head.status === 'failed' && !allowRetryFailedHead) return undefined;
+      // 对账/同步等待结束后、占锁与 POST 前同步复核当前目标与许可：
+      // 切机或失去许可时直接返回“未发送”，保留对账后的队首内容、clientMsgId、状态与原错误，绝不置 sending。
+      if (maySend && !maySend()) return undefined;
 
       scope.inFlight.add(sessionId);
       markChanged(scope, sessionId);
@@ -832,12 +861,23 @@ export function useCodeSendQueue({
       }));
 
       try {
-        const result = await api.sendCodeMessage(sessionId, {
-          content: head.content,
-          workflowSkill: head.workflowSkill,
-          clientMsgId: head.clientMsgId,
-          attachments: head.attachments,
-        });
+        const result = maySend
+          ? await api.sendCodeMessage(
+              sessionId,
+              {
+                content: head.content,
+                workflowSkill: head.workflowSkill,
+                clientMsgId: head.clientMsgId,
+                attachments: head.attachments,
+              },
+              { beforeAuthReplay: maySend }
+            )
+          : await api.sendCodeMessage(sessionId, {
+              content: head.content,
+              workflowSkill: head.workflowSkill,
+              clientMsgId: head.clientMsgId,
+              attachments: head.attachments,
+            });
         if (!isScopeCurrent(scope)) return undefined;
         if ('queued' in result && result.queued === true) {
           retainServerQueued(
@@ -881,7 +921,7 @@ export function useCodeSendQueue({
         scope.inFlight.delete(sessionId);
       }
     },
-    [api, hydrate, isScopeCurrent, markChanged, onError, onQueued, onSent, resolveScopeForIdentity, retainServerQueued, updateBySession]
+    [api, captureSendHeadGuard, hydrate, isScopeCurrent, markChanged, onError, onQueued, onSent, resolveScopeForIdentity, retainServerQueued, updateBySession]
   );
 
   const flush = useCallback(

@@ -180,27 +180,85 @@ export async function resolveRemoteCodeStatus(params: {
   describeDevicesError: (error: unknown) => string;
   /** 切换电脑、身份或发起新一轮刷新后返回 false；在每次 await 后检查，过期立即中止。 */
   isCurrent?: () => boolean;
+  /**
+   * V5-WIN-02 r11（M3-ENG-09）：任一初始读失败、设备列表格式未知、旧目标缺失/失许可，
+   * 或选中候选发生变化时立即通知 App 同步撤销旧许可；完整新状态到齐并提交前不再放行。
+   */
+  onPermitUnavailable?: () => void;
+  /** V5-WIN-02 r11：本次刷新开始前已确认的远程目标安装号（无目标为 null），用于判断候选是否变化。 */
+  previousTargetInstallId?: string | null;
 }): Promise<RemoteCodeStatusResult> {
-  const { api, manualInstallId, describeDevicesError, isCurrent } = params;
+  const {
+    api,
+    manualInstallId,
+    describeDevicesError,
+    isCurrent,
+    onPermitUnavailable,
+    previousTargetInstallId,
+  } = params;
   const assertCurrent = () => {
     if (isCurrent && !isCurrent()) throw new CodeStatusRequestStaleError();
   };
+  const notifyPermitUnavailable = () => {
+    if (isCurrent && !isCurrent()) return;
+    try {
+      onPermitUnavailable?.();
+    } catch {
+      // 通知回调失败绝不改变状态解析结果；调用方仍会在失败分支同步撤销许可。
+    }
+  };
+
+  // 两条初始读各自包成异步任务并先挂 reject 处理：同步抛错也会转成 reject，任一失败一经观察立即撤销旧许可，
+  // 即使另一条仍挂起也不会让旧确认框继续提交。
+  const summaryPromise = (async () => api.getCodeStatus())();
+  const devicesPromise = (async () => api.listWorkerDevices())();
+  summaryPromise.catch(() => notifyPermitUnavailable());
+  devicesPromise.catch(() => notifyPermitUnavailable());
   const [summaryResult, devicesResult] = await Promise.allSettled([
-    api.getCodeStatus(),
-    api.listWorkerDevices(),
+    summaryPromise,
+    devicesPromise,
   ]);
   assertCurrent();
-  if (summaryResult.status === 'rejected') throw summaryResult.reason;
+  if (summaryResult.status === 'rejected') {
+    notifyPermitUnavailable();
+    throw summaryResult.reason;
+  }
   const summary = summaryResult.value;
-  const devices =
-    devicesResult.status === 'fulfilled'
-      ? Array.isArray(devicesResult.value?.items)
-        ? devicesResult.value.items
-        : []
-      : null;
-  const devicesError =
-    devicesResult.status === 'rejected' ? describeDevicesError(devicesResult.reason) : null;
+  let devices: WorkerDeviceStatus[] | null = null;
+  let devicesError: string | null = null;
+  if (devicesResult.status === 'rejected') {
+    devicesError = describeDevicesError(devicesResult.reason);
+  } else {
+    const value = devicesResult.value;
+    // 真实空数组 [] 是成功的“没有已配对电脑”；格式未知按读取失败处理（unknown），绝不当作空列表放行。
+    if (value && Array.isArray(value.items)) {
+      devices = value.items;
+    } else {
+      devicesError = describeDevicesError(new Error('Worker device list payload is invalid'));
+    }
+  }
+  if (devices === null) {
+    notifyPermitUnavailable();
+  } else {
+    const expectedTargetId =
+      normalizeCodeInstallId(manualInstallId) ?? normalizeCodeInstallId(previousTargetInstallId);
+    if (expectedTargetId) {
+      const previousDevice = devices.find(
+        (device) => normalizeCodeInstallId(device.installId) === expectedTargetId
+      );
+      // 设备列表已证明旧目标缺失、非 active、离线或 canDispatch 非 true：立即撤销旧快照，不等新目标查询。
+      if (!previousDevice || !isRemoteDeviceDispatchReady(previousDevice)) {
+        notifyPermitUnavailable();
+      }
+    }
+  }
   const selection = selectRemoteCodeDevice(devices, summary, manualInstallId);
+  const previousId = normalizeCodeInstallId(previousTargetInstallId);
+  // 设备列表已到齐而自动选机改选到不同候选（切到 B、无目标或回退 CLI）时，也在定向查询前撤销旧许可；
+  // 只有完整 B 状态到齐并提交后才会赋予 B 许可。自动改选本身不递增 selectionEpoch，避免本次请求自废。
+  if (devices !== null && selection.selectedInstallId !== previousId) {
+    notifyPermitUnavailable();
+  }
 
   let selectedInstallId = selection.selectedInstallId;
   let selectedDevice = selection.selectedDevice;
@@ -224,12 +282,19 @@ export async function resolveRemoteCodeStatus(params: {
 
   if (selectedInstallId) {
     assertCurrent();
-    const scoped = await api.getCodeStatus(selectedInstallId);
+    let scoped: CodeWorkspaceStatusDto;
+    try {
+      scoped = await api.getCodeStatus(selectedInstallId);
+    } catch (error) {
+      if (!isCurrent || isCurrent()) notifyPermitUnavailable();
+      throw error;
+    }
     assertCurrent();
     // 写入许可必须同时满足：同快照选定设备 online && canDispatch===true（不是列表里的其它设备），
     // 且定向状态在线；设备列表失败（selectedDevice=null）导致 canDispatch 未知时同样不解锁。
     const dispatchReady =
       isRemoteDeviceDispatchReady(selectedDevice) && scoped.online === true;
+    if (!dispatchReady) notifyPermitUnavailable();
     return {
       source: 'desktop',
       status: scoped,
@@ -244,6 +309,9 @@ export async function resolveRemoteCodeStatus(params: {
     };
   }
   assertCurrent();
+  // 兼容回退：只有真实拿到设备列表（含成功空数组）且旧 CLI 汇总在线时才可写；
+  // 设备列表读取失败（devices=null）时即使 summary.online=true 也绝不误放行。
+  const globalDispatchReady = devices !== null && summary.online === true;
   return {
     source: 'global',
     status: summary,
@@ -252,8 +320,7 @@ export async function resolveRemoteCodeStatus(params: {
     devicesError,
     selectedInstallId: null,
     selectedDevice: null,
-    // 兼容回退：无已选桌面设备时沿用旧 CLI 在线通道的既有写入语义。
-    dispatchReady: summary.online === true,
+    dispatchReady: globalDispatchReady,
     onlineDeviceCount,
     manualSelectionInvalid: selection.manualSelectionInvalid,
   };

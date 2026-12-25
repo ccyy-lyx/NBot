@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { CodeQueuedSendDto, CodeSendQueueDeleteDto, CodeSendQueueListDto } from '@nbot/shared';
 import {
+  AUTH_REPLAY_BLOCKED_CODE,
   getApiBaseGeneration,
   NBotApiClient,
   setApiBaseUrl,
@@ -80,6 +81,46 @@ function deferred<T>() {
   let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((settle, fail) => { resolve = settle; reject = fail; });
   return { promise, resolve, reject };
+}
+
+function realClient(options: {
+  token?: string | null;
+  generation?: number;
+  ownership?: Record<string, unknown> | null;
+  onAuthRevoked?: (reason: string) => void;
+  onTokensRefreshed?: (envelope: { auth: { accessToken: string; refreshToken: string; user: unknown } }) => void;
+} = {}) {
+  const state = {
+    token: options.token === undefined ? 'token-a' : options.token,
+    generation: options.generation ?? 1,
+    ownership: options.ownership as Record<string, unknown> | null | undefined,
+  };
+  const client = new NBotApiClient({
+    getAccessToken: () => state.token,
+    getRefreshToken: () => 'refresh-a',
+    getSessionGeneration: () => state.generation,
+    getCredentialOwnership: () => state.ownership as never,
+    onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
+    onTokensRefreshed: (envelope) => options.onTokensRefreshed?.(envelope as never),
+    onAuthRevoked: options.onAuthRevoked,
+  });
+  return { client, state };
+}
+
+function ownershipFor(identity: QueueRequestIdentity, token = 'token-a', generation = 1) {
+  return {
+    apiBase: identity.apiBase,
+    serviceGeneration: identity.serviceGeneration,
+    sessionGeneration: generation,
+    token,
+    refreshToken: 'refresh-a',
+    loginInstanceId: identity.loginInstanceId,
+    userId: identity.userId,
+    role: 'owner' as const,
+    sid: typeof identity.sid === 'string' ? identity.sid : null,
+    dataEpoch: typeof identity.dataEpoch === 'string' ? identity.dataEpoch : null,
+    credentialRevision: 1,
+  };
 }
 
 describe('S3 运行中发送队列', () => {
@@ -1120,46 +1161,6 @@ describe('S3 运行中发送队列', () => {
 
 
 describe('S23 第 20 轮 私有队列来源身份与跨实例隔离', () => {
-  function realClient(options: {
-    token?: string | null;
-    generation?: number;
-    ownership?: Record<string, unknown> | null;
-    onAuthRevoked?: (reason: string) => void;
-    onTokensRefreshed?: (envelope: { auth: { accessToken: string; refreshToken: string; user: unknown } }) => void;
-  } = {}) {
-    const state = {
-      token: options.token === undefined ? 'token-a' : options.token,
-      generation: options.generation ?? 1,
-      ownership: options.ownership as Record<string, unknown> | null | undefined,
-    };
-    const client = new NBotApiClient({
-      getAccessToken: () => state.token,
-      getRefreshToken: () => 'refresh-a',
-      getSessionGeneration: () => state.generation,
-      getCredentialOwnership: () => state.ownership as never,
-      onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
-      onTokensRefreshed: (envelope) => options.onTokensRefreshed?.(envelope as never),
-      onAuthRevoked: options.onAuthRevoked,
-    });
-    return { client, state };
-  }
-
-  function ownershipFor(identity: QueueRequestIdentity, token = 'token-a', generation = 1) {
-    return {
-      apiBase: identity.apiBase,
-      serviceGeneration: identity.serviceGeneration,
-      sessionGeneration: generation,
-      token,
-      refreshToken: 'refresh-a',
-      loginInstanceId: identity.loginInstanceId,
-      userId: identity.userId,
-      role: 'owner' as const,
-      sid: typeof identity.sid === 'string' ? identity.sid : null,
-      dataEpoch: typeof identity.dataEpoch === 'string' ? identity.dataEpoch : null,
-      credentialRevision: 1,
-    };
-  }
-
   it('fails closed with zero fetch for missing or mismatched queue identities', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
       JSON.stringify({ ok: true, data: { items: [], statuses: {} } }),
@@ -1476,6 +1477,259 @@ describe('S23 第 20 轮 私有队列来源身份与跨实例隔离', () => {
       hook.rerender({ currentIdentity: { ...identity } });
       expect(hook.result.current.bySession.s1).toMatchObject([{ clientMsgId: 'client-1', content: '保留项' }]);
       expect(hook.result.current.resumeSync()).toBe(false);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+});
+
+/* ============================== V5-WIN-02 r11 Q1/Q2/Q4 队列守卫与 401 重放 ============================== */
+
+describe('V5-WIN-02 r11 队列守卫与续期重放（Q1/Q2/Q4）', () => {
+  it('Q1 手动续发在对账等待期间切机/失权：零 POST、保留队首身份与未发送态；恢复许可后同一 clientMsgId 只续发一次', async () => {
+    const sendCodeMessage = vi.fn().mockResolvedValue(okResult);
+    const heldSync = deferred<CodeSendQueueListDto>();
+    const listCodeSendQueue = vi.fn()
+      .mockResolvedValueOnce({ items: [] })
+      .mockReturnValueOnce(heldSync.promise);
+    let allowed = true;
+    const captureSendHeadGuard = vi.fn(() => () => allowed);
+    const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
+      api: { sendCodeMessage, listCodeSendQueue } as unknown as NBotApiClient,
+      onSent: vi.fn(),
+      onError: vi.fn(),
+      captureSendHeadGuard,
+    }));
+
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
+    expect(result.current.bySession.s1[0]).toMatchObject({
+      content: '第一条',
+      clientMsgId: 'client-第一条',
+      status: 'queued',
+    });
+    expect(result.current.bySession.s1[0]?.serverManaged).not.toBe(true);
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    expect(result.current.bySession.s1).toHaveLength(1);
+    // 强制下一轮队首发送先走对账等待，制造跨 await 窗口。
+    act(() => { result.current.pauseSync('s1', identityA); });
+    let pending!: Promise<unknown>;
+    await act(async () => {
+      pending = result.current.retry('s1', identityA);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(listCodeSendQueue).toHaveBeenCalledTimes(2));
+    expect(sendCodeMessage).not.toHaveBeenCalled();
+
+    // 对账等待中切到 B / 失去 A 的执行许可，再释放 not_found 对账结果。
+    allowed = false;
+    await act(async () => {
+      heldSync.resolve({ items: [], statuses: { 'client-第一条': { status: 'not_found' } } });
+      await pending;
+    });
+    expect(sendCodeMessage).not.toHaveBeenCalled();
+    expect(result.current.bySession.s1).toHaveLength(1);
+    expect(result.current.bySession.s1[0]).toMatchObject({
+      content: '第一条',
+      clientMsgId: 'client-第一条',
+      status: 'queued',
+    });
+    expect(result.current.bySession.s1[0]?.status).not.toBe('sending');
+    expect(result.current.bySession.s1[0]?.serverManaged).not.toBe(true);
+    expect(captureSendHeadGuard).toHaveBeenCalled();
+
+    // 回到 A 且许可恢复：同一 clientMsgId 只续发一次。
+    allowed = true;
+    await act(async () => { await result.current.retry('s1', identityA); });
+    expect(sendCodeMessage).toHaveBeenCalledTimes(1);
+    expect(sendCodeMessage.mock.calls[0]?.[1]).toMatchObject({
+      content: '第一条',
+      clientMsgId: 'client-第一条',
+      workflowSkill: 'auto',
+    });
+    expect(result.current.bySession.s1 ?? []).toEqual([]);
+  });
+
+  it('Q1 入口已不可写（守卫返回 null）时手动续发不触发对账、不发请求', async () => {
+    const sendCodeMessage = vi.fn();
+    const listCodeSendQueue = vi.fn();
+    const captureSendHeadGuard = vi.fn(() => null);
+    const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
+      api: { sendCodeMessage, listCodeSendQueue } as unknown as NBotApiClient,
+      onSent: vi.fn(), onError: vi.fn(), captureSendHeadGuard,
+    }));
+    act(() => { result.current.enqueue('s1', makeInput('拦截项'), identityA); });
+    await act(async () => { await result.current.retry('s1', identityA); });
+    expect(captureSendHeadGuard).toHaveBeenCalledWith('s1');
+    expect(listCodeSendQueue).not.toHaveBeenCalled();
+    expect(sendCodeMessage).not.toHaveBeenCalled();
+    expect(result.current.bySession.s1[0]).toMatchObject({
+      content: '拦截项', clientMsgId: 'client-拦截项', status: 'queued',
+    });
+  });
+
+  it('Q2 自动发送与手动续发重叠只产生一次写入，且发送在途失权后不得出现第二次写入', async () => {
+    const heldSend = deferred<never>();
+    const sendCodeMessage = vi.fn().mockReturnValue(heldSend.promise);
+    const listCodeSendQueue = vi.fn().mockResolvedValue({ items: [] });
+    let allowed = true;
+    const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
+      api: { sendCodeMessage, listCodeSendQueue } as unknown as NBotApiClient,
+      onSent: vi.fn(), onError: vi.fn(),
+      captureSendHeadGuard: () => () => allowed,
+    }));
+    act(() => { result.current.enqueue('s1', makeInput('唯一写入'), identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+
+    let manual!: Promise<unknown>;
+    let auto!: Promise<unknown>;
+    await act(async () => {
+      // 同一时刻手动 retry 与自动 flush 并发，只允许队首一次发送。
+      manual = result.current.retry('s1', identityA);
+      auto = result.current.flush('s1', identityA);
+      await Promise.resolve();
+    });
+    expect(sendCodeMessage).toHaveBeenCalledTimes(1);
+    expect(sendCodeMessage.mock.calls[0]?.[1]).toMatchObject({ clientMsgId: 'client-唯一写入' });
+
+    // 在途期间失去许可：再次人工/自动续发都不产生第二次写入。
+    allowed = false;
+    await act(async () => {
+      expect(await result.current.flush('s1', identityA)).toBeUndefined();
+      expect(await result.current.retry('s1', identityA)).toBeUndefined();
+    });
+    expect(sendCodeMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      heldSend.resolve(okResult as never);
+      await manual;
+      await auto;
+    });
+    expect(sendCodeMessage).toHaveBeenCalledTimes(1);
+    expect(result.current.bySession.s1 ?? []).toEqual([]);
+  });
+
+  it('Q4 401 续期期间切到 B / 撤销 A 许可：同登录续期释放后拒绝重放，仅保留首个 401 请求', async () => {
+    const base = 'http://hub-q4-block.test';
+    setApiBaseUrl(base);
+    const generation = getApiBaseGeneration();
+    const identity: QueueRequestIdentity = {
+      ...identityA,
+      apiBase: base,
+      serviceGeneration: generation,
+    };
+    let allowed = true;
+    const refreshGate = deferred<Response>();
+    const messageCalls: Array<string | null> = [];
+    const tokenA2 = 'token-a2';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (url.pathname === '/api/v1/auth/refresh') return refreshGate.promise;
+      if (url.pathname === '/api/v1/code/sessions/s1/messages' && init?.method === 'POST') {
+        messageCalls.push(auth);
+        if (auth === 'Bearer token-a') {
+          return new Response(JSON.stringify({ ok: false, error: {
+            code: 'UNAUTHORIZED', message: 'expired', userMessage: '已过期',
+          } }), { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true, data: {
+          message: { id: 'msg-replayed' }, concurrentWarningCount: 0,
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected url ${url.pathname}`);
+    });
+    try {
+      const { client, state } = realClient({
+        ownership: ownershipFor(identity),
+        onTokensRefreshed: (envelope) => {
+          state.token = envelope.auth.accessToken;
+          state.generation += 1;
+          state.ownership = {
+            ...(state.ownership as Record<string, unknown>),
+            token: envelope.auth.accessToken,
+            refreshToken: envelope.auth.refreshToken,
+            sessionGeneration: state.generation,
+          };
+        },
+      });
+      const pending = client.sendCodeMessage(
+        's1',
+        { content: 'Q4 阻断任务', workflowSkill: 'auto', clientMsgId: 'client-q4-block' },
+        { beforeAuthReplay: () => allowed }
+      );
+      await waitFor(() => expect(refreshGate.promise).toBeDefined());
+      await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/v1/auth/refresh'))).toBe(true));
+      // 续期等待期间目标切到 B / A 许可被撤销；释放同一登录续期。
+      allowed = false;
+      refreshGate.resolve(new Response(JSON.stringify({ ok: true, data: {
+        accessToken: tokenA2, refreshToken: 'refresh-a2', user: { id: identity.userId, role: 'owner' },
+      } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      await expect(pending).rejects.toMatchObject({ status: 409, code: AUTH_REPLAY_BLOCKED_CODE });
+      expect(messageCalls).toEqual(['Bearer token-a']);
+      expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/messages'))).toHaveLength(1);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('Q4 原目标许可仍有效时同登录续期后只重放一次并成功', async () => {
+    const base = 'http://hub-q4-pass.test';
+    setApiBaseUrl(base);
+    const generation = getApiBaseGeneration();
+    const identity: QueueRequestIdentity = {
+      ...identityA,
+      apiBase: base,
+      serviceGeneration: generation,
+    };
+    const refreshGate = deferred<Response>();
+    const messageCalls: Array<string | null> = [];
+    const tokenA2 = 'token-a2';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const auth = new Headers(init?.headers).get('Authorization');
+      if (url.pathname === '/api/v1/auth/refresh') return refreshGate.promise;
+      if (url.pathname === '/api/v1/code/sessions/s1/messages' && init?.method === 'POST') {
+        messageCalls.push(auth);
+        if (auth === 'Bearer token-a') {
+          return new Response(JSON.stringify({ ok: false, error: {
+            code: 'UNAUTHORIZED', message: 'expired', userMessage: '已过期',
+          } }), { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true, data: {
+          message: { id: 'msg-replayed' }, concurrentWarningCount: 0,
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected url ${url.pathname}`);
+    });
+    try {
+      const { client, state } = realClient({
+        ownership: ownershipFor(identity),
+        onTokensRefreshed: (envelope) => {
+          state.token = envelope.auth.accessToken;
+          state.generation += 1;
+          state.ownership = {
+            ...(state.ownership as Record<string, unknown>),
+            token: envelope.auth.accessToken,
+            refreshToken: envelope.auth.refreshToken,
+            sessionGeneration: state.generation,
+          };
+        },
+      });
+      const pending = client.sendCodeMessage(
+        's1',
+        { content: 'Q4 正常重放', workflowSkill: 'auto', clientMsgId: 'client-q4-pass' },
+        { beforeAuthReplay: () => true }
+      );
+      await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/v1/auth/refresh'))).toBe(true));
+      refreshGate.resolve(new Response(JSON.stringify({ ok: true, data: {
+        accessToken: tokenA2, refreshToken: 'refresh-a2', user: { id: identity.userId, role: 'owner' },
+      } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      await expect(pending).resolves.toMatchObject({ message: { id: 'msg-replayed' } });
+      expect(messageCalls).toEqual(['Bearer token-a', `Bearer ${tokenA2}`]);
+      expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/messages'))).toHaveLength(2);
     } finally {
       fetchMock.mockRestore();
     }

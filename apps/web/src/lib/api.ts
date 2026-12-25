@@ -335,6 +335,19 @@ export class ApiClientError extends Error {
 /** 旧命令行遗留工作区可接管标记（POST /api/v1/code/projects 命中同路径离线旧 CLI 项目时返回 409）。 */
 export const LEGACY_PROJECT_CLAIMABLE_CODE = 'LEGACY_PROJECT_CLAIMABLE';
 
+/** V5-WIN-02 r11（M3-SPEC-09）：401 自动续期重放被目标/许可守卫阻断时的明确错误码。 */
+export const AUTH_REPLAY_BLOCKED_CODE = 'AUTH_REPLAY_BLOCKED';
+
+/** 识别「401 续期成功但重放前目标/许可已变化」的明确阻断错误，调用方据此不重发、保留输入。 */
+export function isAuthReplayBlockedError(error: unknown): error is ApiClientError {
+  return error instanceof ApiClientError && error.code === AUTH_REPLAY_BLOCKED_CODE;
+}
+
+/** V5-WIN-02 r11：受目标门禁约束的写请求可在 401 续期后重放前同步复核同一目标与最新许可。 */
+export interface AuthReplayGuardOptions {
+  beforeAuthReplay?: () => boolean;
+}
+
 /**
  * V5-WIN-02：识别「旧命令行遗留同路径工作区可由目标电脑接管」的 409。
  * 仅当状态码 409、error.code 精确匹配且顶层携带非空 projectId 时返回该 ID，其余情况一律 null。
@@ -1197,6 +1210,7 @@ export class NBotApiClient {
       expectedOrigin?: AuthResponseOrigin | null;
       expectedQueueIdentity?: QueueRequestIdentity | null;
       frozenPermissionGeneration?: string;
+      beforeAuthReplay?: () => boolean;
     } = {}
   ): Promise<{ data: T; origin: AuthResponseOrigin; pageProof: string | null; pageProofExpiresAt: string | null }> {
     const {
@@ -1207,6 +1221,7 @@ export class NBotApiClient {
       expectedOrigin = null,
       expectedQueueIdentity = null,
       frozenPermissionGeneration,
+      beforeAuthReplay,
       ...fetchInit
     } = init;
     const headers = new Headers(fetchInit.headers);
@@ -1405,6 +1420,23 @@ export class NBotApiClient {
             ? this.authChangedError()
             : this.serviceChangedError();
         }
+        // V5-WIN-02 r11（M3-SPEC-09）：401 续期成功也只允许重放一次；重放前按固定来源/目标 + 最新许可
+        // 同步复核，目标切换、许可撤回或未知时阻断重放并抛出明确错误（首次 401 未生效，绝不补发旧请求）。
+        if (beforeAuthReplay) {
+          let replayAllowed = false;
+          try {
+            replayAllowed = beforeAuthReplay() === true;
+          } catch {
+            replayAllowed = false;
+          }
+          if (!replayAllowed) {
+            throw new ApiClientError(409, {
+              code: AUTH_REPLAY_BLOCKED_CODE,
+              message: 'Auth replay blocked: target or permit changed',
+              userMessage: '目标电脑或执行许可已变化，请求未重发',
+            });
+          }
+        }
         const retryHeaders = new Headers(fetchInit.headers);
         retryHeaders.delete('Authorization');
         return this.requestWithOrigin<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
@@ -1453,6 +1485,7 @@ export class NBotApiClient {
       expectedOwnership?: CredentialOwnership | null;
       expectedOrigin?: AuthResponseOrigin | null;
       expectedQueueIdentity?: QueueRequestIdentity | null;
+      beforeAuthReplay?: () => boolean;
     } = {}
   ): Promise<T> {
     const { data } = await this.requestWithOrigin<T>(path, init);
@@ -2357,7 +2390,8 @@ export class NBotApiClient {
    * 由调用方经 legacyClaimableProjectId(error) 识别并提示确认后调用 claimCodeProject。
    */
   public createAuthorizedProject(
-    body: AuthorizedProjectCreateReq & { installId?: string; claimLegacy?: boolean }
+    body: AuthorizedProjectCreateReq & { installId?: string; claimLegacy?: boolean },
+    replay?: AuthReplayGuardOptions
   ): Promise<AuthorizedProjectDto> {
     let installId: string | undefined;
     if (body.installId !== undefined) {
@@ -2383,6 +2417,7 @@ export class NBotApiClient {
     return this.request('/api/v1/code/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
@@ -2392,7 +2427,8 @@ export class NBotApiClient {
    */
   public claimCodeProject(
     projectId: string,
-    installId: string
+    installId: string,
+    replay?: AuthReplayGuardOptions
   ): Promise<AuthorizedProjectDto> {
     const normalizedProjectId = normalizeRequiredWorkerTargetUuid(
       projectId,
@@ -2407,6 +2443,7 @@ export class NBotApiClient {
       {
         method: 'POST',
         body: JSON.stringify({ installId: normalizedInstallId }),
+        beforeAuthReplay: replay?.beforeAuthReplay,
       }
     );
   }
@@ -2509,7 +2546,7 @@ export class NBotApiClient {
   }
 
   /** B2-3：合并回基线分支（必须二次确认） */
-  public mergeCodeWorktree(sessionId: string): Promise<{
+  public mergeCodeWorktree(sessionId: string, replay?: AuthReplayGuardOptions): Promise<{
     merged: boolean;
     conflict: boolean;
     conflictFiles: string[];
@@ -2523,6 +2560,7 @@ export class NBotApiClient {
       {
         method: 'POST',
         body: JSON.stringify({ confirm: true }),
+        beforeAuthReplay: replay?.beforeAuthReplay,
       }
     );
   }
@@ -2530,16 +2568,21 @@ export class NBotApiClient {
   /** B2-3：标记或取消保留，控制合并成功后的自动清理 */
   public keepCodeWorktree(
     sessionId: string,
-    keep: boolean
+    keep: boolean,
+    replay?: AuthReplayGuardOptions
   ): Promise<{ keep: boolean; worktree: CodeWorktreeStatusDto }> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/keep`,
-      { method: 'POST', body: JSON.stringify({ keep }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({ keep }),
+        beforeAuthReplay: replay?.beforeAuthReplay,
+      }
     );
   }
 
   /** B2-3：仅在界面二次确认后调用，向后端传递确认标记 */
-  public cleanupCodeWorktree(sessionId: string): Promise<{
+  public cleanupCodeWorktree(sessionId: string, replay?: AuthReplayGuardOptions): Promise<{
     removed: boolean;
     kept: boolean;
     reasons: string[];
@@ -2547,7 +2590,11 @@ export class NBotApiClient {
   }> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`,
-      { method: 'POST', body: JSON.stringify({ confirmed: true }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirmed: true }),
+        beforeAuthReplay: replay?.beforeAuthReplay,
+      }
     );
   }
 
@@ -2559,18 +2606,18 @@ export class NBotApiClient {
   }
 
   /** B2-4：账号不一致时用户确认强制继续 */
-  public confirmCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+  public confirmCodeRecovery(sessionId: string, replay?: AuthReplayGuardOptions): Promise<CodeRecoveryDto> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/confirm`,
-      { method: 'POST' }
+      { method: 'POST', beforeAuthReplay: replay?.beforeAuthReplay }
     );
   }
 
   /** B2-4：重试恢复 */
-  public retryCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+  public retryCodeRecovery(sessionId: string, replay?: AuthReplayGuardOptions): Promise<CodeRecoveryDto> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/retry`,
-      { method: 'POST' }
+      { method: 'POST', beforeAuthReplay: replay?.beforeAuthReplay }
     );
   }
 
@@ -2600,27 +2647,32 @@ export class NBotApiClient {
   }
 
   public createCodeSession(
-    body: CodeSessionCreateReq
+    body: CodeSessionCreateReq,
+    replay?: AuthReplayGuardOptions
   ): Promise<CodeSessionDto> {
     return this.request('/api/v1/code/sessions', {
       method: 'POST',
       body: JSON.stringify(body),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
   public updateCodeSessionSettings(
     sessionId: string,
-    body: CodeSessionSettingsReq
+    body: CodeSessionSettingsReq,
+    replay?: AuthReplayGuardOptions
   ): Promise<CodeSessionDto> {
     return this.request(`/api/v1/code/sessions/${sessionId}/settings`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
   public switchCodeSessionAgent(
     sessionId: string,
-    body: CodeSessionSwitchAgentReq
+    body: CodeSessionSwitchAgentReq,
+    replay?: AuthReplayGuardOptions
   ): Promise<{
     session: CodeSessionDto;
     handoffId: string;
@@ -2629,6 +2681,7 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/sessions/${sessionId}/switch-agent`, {
       method: 'POST',
       body: JSON.stringify(body),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
@@ -2933,11 +2986,13 @@ export class NBotApiClient {
 
   public sendCodeMessage(
     sessionId: string,
-    body: CodeSendMessageReq
+    body: CodeSendMessageReq,
+    replay?: AuthReplayGuardOptions
   ): Promise<CodeSendMessageResult> {
     return this.request<CodeSendMessageResult>(`/api/v1/code/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
@@ -2972,7 +3027,7 @@ export class NBotApiClient {
   public decideCodeApproval(
     approvalId: string,
     decision: CodeApprovalDecision,
-    options?: { optionId?: string; feedback?: string }
+    options?: { optionId?: string; feedback?: string; beforeAuthReplay?: () => boolean }
   ): Promise<{
     approvalId: string;
     status: string;
@@ -2980,9 +3035,11 @@ export class NBotApiClient {
     ruleId?: string | null;
     decidedAt: string;
   }> {
+    const { beforeAuthReplay, ...bodyOptions } = options ?? {};
     return this.request(`/api/v1/code/approvals/${approvalId}/decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision, ...options }),
+      body: JSON.stringify({ decision, ...bodyOptions }),
+      beforeAuthReplay,
     });
   }
 
@@ -3106,7 +3163,8 @@ export class NBotApiClient {
   public enqueueCodeSendQueue(
     sessionId: string,
     body: CodeSendMessageReq,
-    identity?: QueueRequestIdentity
+    identity?: QueueRequestIdentity,
+    replay?: AuthReplayGuardOptions
   ): Promise<CodeQueuedSendDto> {
     if (identity !== undefined) this.assertQueueRequestIdentityCurrent(identity);
     const frozenIdentity = identity ? freezeQueueRequestIdentity(identity) : null;
@@ -3116,6 +3174,7 @@ export class NBotApiClient {
         method: 'POST',
         body: JSON.stringify(body),
         ...(frozenIdentity ? { expectedQueueIdentity: frozenIdentity } : {}),
+        beforeAuthReplay: replay?.beforeAuthReplay,
       }
     );
   }
@@ -3196,18 +3255,21 @@ export class NBotApiClient {
   /** S3：回答原生结构化提问 */
   public answerCodeQuestion(
     questionId: string,
-    body: CodeQuestionAnswerReq
+    body: CodeQuestionAnswerReq,
+    replay?: AuthReplayGuardOptions
   ): Promise<CodeQuestionDto> {
     return this.request(`/api/v1/code/questions/${questionId}/answer`, {
       method: 'POST',
       body: JSON.stringify(body),
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
   /** S5：分叉原生会话（OpenCode）；返回新会话 */
-  public forkCodeSession(sessionId: string): Promise<CodeSessionDto> {
+  public forkCodeSession(sessionId: string, replay?: AuthReplayGuardOptions): Promise<CodeSessionDto> {
     return this.request(`/api/v1/code/sessions/${sessionId}/fork`, {
       method: 'POST',
+      beforeAuthReplay: replay?.beforeAuthReplay,
     });
   }
 
