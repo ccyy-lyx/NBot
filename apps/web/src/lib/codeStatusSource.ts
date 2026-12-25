@@ -54,6 +54,21 @@ export function isRemoteDeviceDispatchReady(
   );
 }
 
+/**
+ * V5-WIN-02 r10（M3-SPEC-09）：判断 Code 会话是否归属当前选中/已确认的目标电脑。
+ * 只有会话所属项目在当前目标节点的已授权项目列表内，才允许使用该目标电脑的执行许可写入；
+ * 切到电脑 B 后仍可浏览电脑 A 的历史会话，但绝不能借用 B 的在线/可派发状态放行 A 的发送、重试或入队。
+ */
+export function isCodeSessionOnTargetDevice(
+  sessionProjectId: string | null | undefined,
+  status: Pick<CodeWorkspaceStatusDto, 'projects'> | null | undefined
+): boolean {
+  if (typeof sessionProjectId !== 'string' || !sessionProjectId) return false;
+  const projects = status?.projects;
+  if (!Array.isArray(projects) || projects.length === 0) return false;
+  return projects.some((project) => project?.id === sessionProjectId);
+}
+
 /** 归一化安装号为小写完整 UUID；非法/空值返回 null。 */
 export function normalizeCodeInstallId(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;

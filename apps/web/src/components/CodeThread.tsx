@@ -57,10 +57,12 @@ import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { deriveCodeTimelineItems } from '../lib/codeTimeline';
 import {
+  WORKER_SESSION_NOT_ON_TARGET_HINT,
   workerOfflineComposerHint,
   workerPermitPendingComposerHint,
   type WorkerSurfaceMode,
 } from '../lib/codeWorkerCopy';
+import { isCodeSessionOnTargetDevice } from '../lib/codeStatusSource';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { ApprovalTargetPreview } from './ApprovalTargetPreview';
@@ -452,9 +454,23 @@ export function CodeThread({
     };
   }, [headerMenuOpen]);
   const workerOnline = Boolean(status?.online);
+  // V5-WIN-02 r10（M3-SPEC-09）：历史会话保留只读浏览；写动作必须按会话实际归属项目所在电脑核对。
+  // 会话所属项目不在当前选中电脑的已授权项目内时，即使当前电脑已确认可派发也绝不借用其许可。
+  const sessionOnOtherComputer = Boolean(
+    activeSession && status && !isCodeSessionOnTargetDevice(activeSession.projectId, status)
+  );
   // V5-WIN-02 r9：在线展示与写入许可分离；online 但 canDispatch 非 true/未知时仅保留浏览，发消息/排队禁用。
   const workerWriteAllowed =
-    typeof dispatchReady === 'boolean' ? workerOnline && dispatchReady : workerOnline;
+    (typeof dispatchReady === 'boolean' ? workerOnline && dispatchReady : workerOnline) &&
+    !sessionOnOtherComputer;
+  // 审批/提问等会话内写动作被阻止时的通俗原因（与输入框提示同一口径）。
+  const approvalWriteBlockedHint = sessionOnOtherComputer
+    ? WORKER_SESSION_NOT_ON_TARGET_HINT
+    : !workerOnline
+      ? workerOfflineComposerHint(workerSurface)
+      : !workerWriteAllowed
+        ? workerPermitPendingComposerHint(workerSurface)
+        : null;
   const isRunning =
     activeSession?.status === 'running' ||
     activeSession?.status === 'waiting_approval';
@@ -1098,7 +1114,7 @@ export function CodeThread({
           <div key={question.id} data-code-question-id={question.id}>
             <CodeQuestionCard
               question={question}
-              disabled={!onAnswerQuestion || !workerOnline}
+              disabled={!onAnswerQuestion || !workerWriteAllowed}
               onAnswer={async (answers) => {
                 if (!onAnswerQuestion) return;
                 await onAnswerQuestion(question.id, answers);
@@ -1149,7 +1165,8 @@ export function CodeThread({
               <div key={apv.id} data-code-approval-id={apv.id}>
                 <OutsideApprovalCard
                   approval={apv}
-                  workerOnline={workerOnline}
+                  workerOnline={workerWriteAllowed}
+                  blockedHint={approvalWriteBlockedHint}
                   onDecide={onDecideApproval}
                 />
               </div>
@@ -1163,7 +1180,8 @@ export function CodeThread({
               <div key={apv.id} data-code-approval-id={apv.id}>
                 <ApprovalDiffCard
                   approval={apv}
-                  workerOnline={workerOnline}
+                  workerOnline={workerWriteAllowed}
+                  blockedHint={approvalWriteBlockedHint}
                   onDecide={onDecideApproval}
                 />
               </div>
@@ -1231,9 +1249,14 @@ export function CodeThread({
                   {onRetryLast && canRetryLast && msg.id === lastMessageId ? (
                     <button
                       type="button"
+                      disabled={!workerWriteAllowed}
                       onClick={() => void onRetryLast()}
-                      title="会重新发送上一条任务；已执行的操作不会自动撤销"
-                      className="self-center inline-flex items-center gap-1 px-3 py-1 rounded-full text-[10.5px] font-bold cursor-pointer"
+                      title={
+                        sessionOnOtherComputer
+                          ? WORKER_SESSION_NOT_ON_TARGET_HINT
+                          : '会重新发送上一条任务；已执行的操作不会自动撤销'
+                      }
+                      className="self-center inline-flex items-center gap-1 px-3 py-1 rounded-full text-[10.5px] font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       style={{
                         backgroundColor: 'var(--ink-btn)',
                         color: 'var(--ink-btn-text)',
@@ -1556,8 +1579,14 @@ export function CodeThread({
                     !queuedSends[0]?.serverManaged && (
                       <button
                         type="button"
+                        disabled={!workerWriteAllowed}
+                        title={
+                          sessionOnOtherComputer
+                            ? WORKER_SESSION_NOT_ON_TARGET_HINT
+                            : undefined
+                        }
                         onClick={onFlushQueued}
-                        className="ml-auto px-2 py-0.5 rounded-full border text-[10.5px] font-semibold cursor-pointer"
+                        className="ml-auto px-2 py-0.5 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         style={{
                           backgroundColor: 'var(--subtle-bg)',
                           borderColor: 'var(--border)',
@@ -1725,11 +1754,13 @@ export function CodeThread({
           disabledHint={
             activeSession?.archivedAt
               ? '该会话已归档，请先在「已归档」中恢复后再发送（历史仍可查看）'
-              : !workerOnline
-                ? workerOfflineComposerHint(workerSurface)
-                : !workerWriteAllowed
-                  ? workerPermitPendingComposerHint(workerSurface)
-                  : undefined
+              : sessionOnOtherComputer
+                ? WORKER_SESSION_NOT_ON_TARGET_HINT
+                : !workerOnline
+                  ? workerOfflineComposerHint(workerSurface)
+                  : !workerWriteAllowed
+                    ? workerPermitPendingComposerHint(workerSurface)
+                    : undefined
           }
           placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           metaSlot={

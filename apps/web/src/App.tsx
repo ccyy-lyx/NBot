@@ -131,6 +131,8 @@ import {
   type CodeStatusSource,
 } from './lib/codeStatusSource';
 import {
+  LEGACY_CLAIM_TARGET_CHANGED_NOTICE,
+  WORKER_SESSION_NOT_ON_TARGET_HINT,
   workerOfflineGateDetail,
   workerOfflineGateTitle,
   workerOfflinePillLabel,
@@ -232,15 +234,55 @@ type ConfirmedCodeTarget = {
   dispatchReady: boolean;
   selectionEpoch: number;
   scope: SourceReadScope;
+  /** V5-WIN-02 r10（M3-SPEC-09）：同快照目标节点已授权项目 ID，用于按会话实际归属核对执行许可。 */
+  projectIds: string[];
 };
 
-type LegacyClaimRequest = {
+type LegacyClaimRequestInput = {
   projectId: string;
   name: string;
   absPath: string;
   installId: string;
   origin: 'add-workspace' | 'popover-authorize';
 };
+
+/** V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：接管确认打开瞬间的目标模式、身份作用域与切机代次快照。 */
+type LegacyClaimRequest = LegacyClaimRequestInput & {
+  mode: 'local' | 'remote';
+  scope: SourceReadScope;
+  selectionEpoch: number;
+};
+
+type CodeSessionWriteGate = {
+  ok: boolean;
+  waitingPermit: boolean;
+  /** 会话所属项目不在当前已确认目标电脑名下（另一台电脑/节点的历史会话只读）。 */
+  notOnTarget: boolean;
+  targetInstallId: string | null;
+};
+
+type LegacyClaimTargetCheck =
+  | { ok: true }
+  | { ok: false; reason: 'changed' | 'permit' | 'offline' };
+
+/** V5-WIN-02 r10：写门禁拒绝时按会话归属/等待许可/离线给出统一大白话提示。 */
+function describeCodeWriteBlock(
+  gate: { waitingPermit?: boolean; notOnTarget?: boolean },
+  surface: WorkerSurfaceMode
+): { title: string; message: string } {
+  if (gate.notOnTarget) {
+    return { title: '该会话暂不可写入', message: WORKER_SESSION_NOT_ON_TARGET_HINT };
+  }
+  return gate.waitingPermit
+    ? { title: workerPermitPendingGateTitle(surface), message: workerPermitPendingGateDetail(surface) }
+    : { title: workerOfflineGateTitle(surface), message: workerOfflineGateDetail(surface) };
+}
+
+/** V5-WIN-02 r10（M3-ENG-10）：状态浮层触发的接管确认关闭后，焦点回侧栏电脑状态触发按钮。 */
+function statusPopoverTriggerElement(): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  return document.querySelector<HTMLElement>('button[aria-label="电脑与 7 大外部助手状态"]');
+}
 
 type CodeMessageLoadState = Readonly<{
   sessionId: string;
@@ -625,6 +667,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
   >({});
   const [codeRecoveryBusy, setCodeRecoveryBusy] = useState(false);
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
+  // V5-WIN-02 r10：写门禁同步读取最新会话列表（按会话实际归属项目核对执行许可），不等下一次重渲染。
+  const codeSessionsRef = useRef(codeSessions);
+  codeSessionsRef.current = codeSessions;
   /** B2-6：子会话/直达会话不在主列表时按 id 缓存 */
   const [codeExtraSessions, setCodeExtraSessions] = useState<
     Record<string, CodeSessionDto>
@@ -634,6 +679,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
   >([]);
+  const archivedCodeSessionsRef = useRef(archivedCodeSessions);
+  archivedCodeSessionsRef.current = archivedCodeSessions;
   const [archivedCodeOpen, setArchivedCodeOpen] = useState(false);
   const [archivedCodeError, setArchivedCodeError] = useState<string | null>(
     null
@@ -1716,6 +1763,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           dispatchReady: Boolean(desktopWorkerRef.current.localOnline),
           selectionEpoch,
           scope,
+          projectIds: (statusOutcome.status?.projects ?? []).map((project) => project.id),
         };
       } else {
         const nextSelectedInstallId = statusOutcome.selectedInstallId ?? null;
@@ -1732,6 +1780,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           dispatchReady: nextDispatchReady,
           selectionEpoch,
           scope,
+          projectIds: (statusOutcome.status?.projects ?? []).map((project) => project.id),
         };
       }
       setCodeAgentActivity(
@@ -1835,6 +1884,127 @@ export function AppContent({ initialPath }: AppRouterProps) {
       targetInstallId: null,
     };
   }, []);
+
+  /**
+   * V5-WIN-02 r10（M3-SPEC-09）：按会话实际归属核对写门禁。
+   * 先过现有写门禁（当前已确认目标在线且可派发），再核对该会话所属项目是否属于同一已确认快照的目标电脑：
+   * 不属于（例如当前选中 B 已就绪，但会话是待许可/离线的 A 的历史会话）时只能只读浏览，
+   * 发送、重试、入队及其他会话写动作一律同步拦截，绝不借用当前选中电脑的许可。
+   */
+  const resolveCodeSessionWriteGate = useCallback(
+    (sessionId: string | null): CodeSessionWriteGate => {
+      const gate = resolveCodeWriteGate();
+      if (!gate.ok) return { ...gate, notOnTarget: false };
+      const snapshot = confirmedCodeTargetRef.current;
+      const localMode = desktopLocalModeRef.current;
+      const snapshotCurrent =
+        snapshot !== null &&
+        snapshot.mode === (localMode ? 'local' : 'remote') &&
+        snapshot.scope === codeSourceReadRef.current &&
+        snapshot.selectionEpoch === selectionEpochRef.current &&
+        snapshot.dispatchReady === true;
+      if (!snapshotCurrent) {
+        return { ok: false, waitingPermit: true, notOnTarget: false, targetInstallId: null };
+      }
+      if (!sessionId) {
+        return { ok: true, waitingPermit: false, notOnTarget: false, targetInstallId: gate.targetInstallId };
+      }
+      const session =
+        codeSessionsRef.current.find((item) => item.id === sessionId) ??
+        archivedCodeSessionsRef.current.find((item) => item.id === sessionId) ??
+        codeExtraSessionsRef.current[sessionId] ?? null;
+      if (!session || !snapshot.projectIds.includes(session.projectId)) {
+        return { ok: false, waitingPermit: true, notOnTarget: true, targetInstallId: null };
+      }
+      return { ok: true, waitingPermit: false, notOnTarget: false, targetInstallId: gate.targetInstallId };
+    },
+    [resolveCodeWriteGate]
+  );
+
+  /**
+   * V5-WIN-02 r10（M3-SPEC-09）：只核对「会话是否属于当前目标电脑」的归属门禁。
+   * 用于审批决议、回答提问等既有写入口：界面已按已确认许可控制按钮可用性，提交时再同步拦下
+   * 「另一台电脑的历史会话」，避免在身份/权限续期后的快照刷新窗口内借用当前选中电脑的许可。
+   * 当前目标授权项目列表可用且不含该会话项目 → 判为另一台电脑；列表为空（状态尚未带回项目）时不误判。
+   */
+  const resolveCodeSessionOwnershipGate = useCallback(
+    (sessionId: string | null): { ok: boolean; notOnTarget: boolean } => {
+      if (!sessionId) return { ok: true, notOnTarget: false };
+      const session =
+        codeSessionsRef.current.find((item) => item.id === sessionId) ??
+        archivedCodeSessionsRef.current.find((item) => item.id === sessionId) ??
+        codeExtraSessionsRef.current[sessionId] ?? null;
+      if (!session) return { ok: true, notOnTarget: false };
+      const snapshot = confirmedCodeTargetRef.current;
+      const snapshotCurrent =
+        snapshot !== null &&
+        snapshot.scope === codeSourceReadRef.current &&
+        snapshot.selectionEpoch === selectionEpochRef.current &&
+        snapshot.projectIds.length > 0;
+      const projectIds = snapshotCurrent
+        ? snapshot.projectIds
+        : (effectiveCodeStatusRef.current?.projects ?? []).map((project) => project.id);
+      if (projectIds.length === 0) return { ok: true, notOnTarget: false };
+      return projectIds.includes(session.projectId)
+        ? { ok: true, notOnTarget: false }
+        : { ok: false, notOnTarget: true };
+    },
+    []
+  );
+
+  /**
+   * V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：复核接管确认的目标是否仍有效。
+   * 同时核对：打开确认时的身份作用域/切机代次、目标模式、当前已确认快照的 installId 是否等于弹窗目标、
+   * 该目标是否仍可派发（桌面本地模式为 localOnline === true）。任一不满足即判定旧确认失效。
+   */
+  const evaluateLegacyClaimTarget = useCallback(
+    (
+      request: LegacyClaimRequest,
+      scope: SourceReadScope = codeSourceReadRef.current,
+      selectionEpoch: number = selectionEpochRef.current
+    ): LegacyClaimTargetCheck => {
+      if (request.scope !== scope || request.selectionEpoch !== selectionEpoch) {
+        return { ok: false, reason: 'changed' };
+      }
+      const localMode = desktopLocalModeRef.current;
+      if (localMode !== (request.mode === 'local')) return { ok: false, reason: 'changed' };
+      const targetInstallId = normalizeCodeInstallId(request.installId);
+      if (!targetInstallId) return { ok: false, reason: 'changed' };
+      const snapshot = confirmedCodeTargetRef.current;
+      const snapshotCurrent =
+        snapshot !== null &&
+        snapshot.scope === scope &&
+        snapshot.selectionEpoch === selectionEpoch;
+      if (localMode) {
+        const worker = desktopWorkerRef.current;
+        if (!worker.localOnline) return { ok: false, reason: 'offline' };
+        const liveTarget = resolveLocalDirectoryTarget(worker, isTauriDesktop());
+        if (liveTarget.kind !== 'ready' || liveTarget.installId !== targetInstallId) {
+          return { ok: false, reason: 'changed' };
+        }
+        if (
+          !snapshotCurrent ||
+          snapshot.mode !== 'local' ||
+          snapshot.dispatchReady !== true ||
+          normalizeCodeInstallId(snapshot.installId) !== targetInstallId
+        ) {
+          return { ok: false, reason: 'changed' };
+        }
+        return { ok: true };
+      }
+      // 远程模式：必须与当前已确认快照逐项一致，且该快照处于可派发状态；切到 B 或许可变为待确认/未知都不再放行 A。
+      if (
+        snapshotCurrent &&
+        snapshot.mode === 'remote' &&
+        snapshot.dispatchReady === true &&
+        normalizeCodeInstallId(snapshot.installId) === targetInstallId
+      ) {
+        return { ok: true };
+      }
+      return { ok: false, reason: 'permit' };
+    },
+    []
+  );
 
   /** S5：进入新会话草稿页；没有工作区时先引导添加 */
   const handleNewCodeSession = useCallback(
@@ -2082,14 +2252,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setAddWorkspaceOpen(true);
   }, [effectiveDispatchReady, effectiveOnline, desktopLocalMode, resolveCurrentDirectoryTarget, showToast, workerSurface]);
 
-  const openLegacyClaimRequest = useCallback((request: LegacyClaimRequest) => {
+  const openLegacyClaimRequest = useCallback((request: LegacyClaimRequestInput) => {
     // 新的确认实例：旧实例的在途回调全部作废，避免重入或旧请求污染新弹窗。
     legacyClaimTokenRef.current += 1;
     legacyClaimInFlightRef.current = false;
-    legacyClaimRequestRef.current = request;
+    // 记录打开确认瞬间的目标模式、身份作用域与切机代次；后续任何一项变化都会让旧确认同步失效。
+    const confirmed: LegacyClaimRequest = {
+      ...request,
+      mode: desktopLocalModeRef.current ? 'local' : 'remote',
+      scope: codeSourceReadRef.current,
+      selectionEpoch: selectionEpochRef.current,
+    };
+    legacyClaimRequestRef.current = confirmed;
     setLegacyClaimBusy(false);
     setLegacyClaimError(null);
-    setLegacyClaimRequest(request);
+    setLegacyClaimRequest(confirmed);
   }, []);
 
   const handleAddWorkspace = useCallback(
@@ -2222,6 +2399,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
     const originIdentity = captureCurrentQueueIdentity();
     const scope = codeSourceReadRef.current;
     const selectionEpoch = selectionEpochRef.current;
+    // V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：发出 /claim 前按同一当前有效快照与写门禁同步复核：
+    // confirmedInstallId === dialog.installId、可派发（本机 localOnline === true）、身份作用域与切机代次一致；
+    // 任一不满足立即阻断，发出 0 次 /claim 请求。
+    if (!evaluateLegacyClaimTarget(request, scope, selectionEpoch).ok) {
+      setLegacyClaimError(null);
+      showToast('目标电脑状态已变化', LEGACY_CLAIM_TARGET_CHANGED_NOTICE);
+      return;
+    }
     const token = ++legacyClaimTokenRef.current;
     legacyClaimInFlightRef.current = true;
     /** 身份作用域 + 确认实例令牌同时仍有效（登出/切服/换号/重入均失效）。 */
@@ -2269,12 +2454,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, [
     api,
     captureCurrentQueueIdentity,
+    evaluateLegacyClaimTarget,
     legacyClaimBusy,
     leaveAttentionVisit,
     navigate,
     refreshCodeWorkspace,
     showToast,
   ]);
+
+  /**
+   * V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：接管确认的有效性在每个渲染同步评估（不只靠 effect 延后失效）。
+   * 目标许可失效、设备列表未知、自动/手动选机切到另一台电脑或身份/代次变化时，立刻禁用「确认接管」
+   * 并在弹窗内给出大白话提示「目标电脑状态已变化，请重新确认后再接管」；取消仍可用，目标恢复后可再次确认。
+   */
+  const legacyClaimTargetInvalid =
+    legacyClaimRequest !== null && !evaluateLegacyClaimTarget(legacyClaimRequest).ok;
 
   /** V5-WIN-02 远程浮层：切换当前操作的电脑（null 恢复自动选择）；立即推进切机版本并使在途旧刷新作废。 */
   const handleSelectRemoteDevice = useCallback((installId: string | null) => {
@@ -2517,6 +2711,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (!session) {
         throw new Error('未找到当前 Code 会话');
       }
+      // V5-WIN-02 r10（M3-SPEC-09）：改助手/模型/权限会向会话所属电脑下发，按实际归属与当前目标许可复核。
+      const settingsGate = resolveCodeSessionWriteGate(activeCodeSessionId);
+      if (!settingsGate.ok) {
+        throw new Error(describeCodeWriteBlock(settingsGate, workerSurfaceFromLocal(desktopLocalModeRef.current)).message);
+      }
 
       const applySession = (next: CodeSessionDto) => {
         setCodeSessions((prev) =>
@@ -2569,7 +2768,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       applySession(updated);
       showToast('已更新会话设置', '模型、档位与权限已保存，后续操作按新设置执行');
     },
-    [activeCodeSessionId, api, codeSessions, showToast]
+    [activeCodeSessionId, api, codeSessions, resolveCodeSessionWriteGate, showToast]
   );
 
   /** 模型/档位点选即生效：只更新模型字段，不弹全局 toast，不关闭弹层 */
@@ -2596,6 +2795,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
         updateBody.modelOptions = params.modelOptions;
       }
       if (Object.keys(updateBody).length === 0) return;
+      // V5-WIN-02 r10（M3-SPEC-09）：点选即生效的模型/档位更新同样是写动作，按会话实际归属与当前目标许可复核。
+      const modelGate = resolveCodeSessionWriteGate(activeCodeSessionId);
+      if (!modelGate.ok) {
+        throw new Error(describeCodeWriteBlock(modelGate, workerSurfaceFromLocal(desktopLocalModeRef.current)).message);
+      }
       const updated = await api.updateCodeSessionSettings(
         session.id,
         updateBody
@@ -2604,7 +2808,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
     },
-    [activeCodeSessionId, api, codeSessions]
+    [activeCodeSessionId, api, codeSessions, resolveCodeSessionWriteGate]
   );
 
   /** O9：工作流三模式 / 联网三态；保存后下一条消息生效，失败原样抛出由菜单提示 */
@@ -2616,6 +2820,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (!activeCodeSessionId) {
         throw new Error('尚未选择 Code 会话');
       }
+      // V5-WIN-02 r10（M3-SPEC-09）：会话设置写入属会话写动作，按实际归属与当前目标许可复核。
+      const modeGate = resolveCodeSessionWriteGate(activeCodeSessionId);
+      if (!modeGate.ok) {
+        throw new Error(describeCodeWriteBlock(modeGate, workerSurfaceFromLocal(desktopLocalModeRef.current)).message);
+      }
       const updated = await api.updateCodeSessionSettings(
         activeCodeSessionId,
         patch
@@ -2624,7 +2833,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
     },
-    [activeCodeSessionId, api]
+    [activeCodeSessionId, api, resolveCodeSessionWriteGate]
   );
 
   /** 选择器内收藏/隐藏：复用账号级模型偏好接口与 revision 乐观锁 */
@@ -3087,6 +3296,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const enqueueContextTask = (sessionId: string, input: {
     content: string; clientMsgId: string; attachments?: CodeAttachmentMetaDto[]; workflowSkill: WorkflowSkillId;
   }, onAccepted?: () => void) => {
+    // V5-WIN-02 r10（M3-SPEC-09）：入队同样先过当前目标写门禁，并核对该会话所属项目在当前目标电脑名下。
+    const writeGate = resolveCodeSessionWriteGate(sessionId);
+    if (!writeGate.ok) {
+      throw new Error(describeCodeWriteBlock(writeGate, workerSurface).message);
+    }
     const originIdentity = captureCurrentQueueIdentity();
     if (!originIdentity) {
       throw new ApiClientError(401, {
@@ -3139,6 +3353,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     if (session?.status === 'idle' && queued.length > 0) {
       const sessionIdentity = getAcceptedQueueIdentity(activeCodeSessionId);
       if (!sessionIdentity) return;
+      // V5-WIN-02 r10（M3-SPEC-09）：自动排空队首前同样核对会话归属与当前目标许可，历史会话绝不借用他机许可自动发送。
+      if (!resolveCodeSessionWriteGate(activeCodeSessionId).ok) return;
       void flushQueuedCodeSend(activeCodeSessionId, sessionIdentity);
     }
   }, [
@@ -3148,12 +3364,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
     codeQueueBySession,
     flushQueuedCodeSend,
     getAcceptedQueueIdentity,
+    resolveCodeSessionWriteGate,
     wsConnectionState,
   ]);
 
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
   const handleAnswerCodeQuestion = useCallback(
     async (questionId: string, answers: CodeQuestionDto['answers']) => {
+      // V5-WIN-02 r10（M3-SPEC-09）：回答提问是会话内写动作，按会话实际归属核对，历史会话绝不借用当前选中电脑的许可。
+      const questionGate = resolveCodeSessionOwnershipGate(activeCodeSessionId);
+      if (!questionGate.ok) {
+        const blocked = describeCodeWriteBlock(
+          questionGate,
+          workerSurfaceFromLocal(desktopLocalModeRef.current)
+        );
+        showToast(blocked.title, blocked.message);
+        throw new Error(blocked.message);
+      }
       const scope = codeSourceReadRef.current;
       let updated: CodeQuestionDto;
       try {
@@ -3182,12 +3409,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
       // 成功写会作废旧在途快照；随后以服务端历史分类恢复真实结果，避免实时帧与响应竞态把卡清空。
       if (updated.status !== 'pending' && activeCodeSessionId) void refreshCodeSources(activeCodeSessionId);
     },
-    [api, showToast, activeCodeSessionId, refreshCodeSources]
+    [api, showToast, activeCodeSessionId, refreshCodeSources, resolveCodeSessionOwnershipGate]
   );
 
   /** S5：分叉原生会话并切到新会话 */
   const handleForkCodeSession = useCallback(async () => {
     if (!activeCodeSessionId) return;
+    // V5-WIN-02 r10（M3-SPEC-09）：分叉会在原会话所属电脑上新建运行，按会话归属与当前目标许可门禁复核。
+    const forkGate = resolveCodeSessionWriteGate(activeCodeSessionId);
+    if (!forkGate.ok) {
+      const blocked = describeCodeWriteBlock(forkGate, workerSurfaceFromLocal(desktopLocalModeRef.current));
+      showToast(blocked.title, blocked.message);
+      return;
+    }
     const originIdentity = captureCurrentQueueIdentity();
     try {
       const created = await api.forkCodeSession(activeCodeSessionId);
@@ -3204,7 +3438,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         err instanceof Error ? err.message : '该通道暂不支持分叉'
       );
     }
-  }, [activeCodeSessionId, api, navigate, showToast, enterAttentionVisit, captureCurrentQueueIdentity, recordAcceptedQueueSessions]);
+  }, [activeCodeSessionId, api, navigate, showToast, enterAttentionVisit, captureCurrentQueueIdentity, recordAcceptedQueueSessions, resolveCodeSessionWriteGate]);
 
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
@@ -4656,7 +4890,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
             void refreshCodeSources(sid);
             void refreshCodeWorkspace();
             // S3：当前轮次正常结束后按 FIFO 自动发送排队队首（失败不自动重投）
-            if (wsSubscriptionIdentity && api.isQueueRequestIdentityCurrent(wsSubscriptionIdentity)) {
+            // V5-WIN-02 r10（M3-SPEC-09）：自动发送前先核对会话实际归属与当前目标许可，防历史会话借用他机许可。
+            if (
+              wsSubscriptionIdentity &&
+              api.isQueueRequestIdentityCurrent(wsSubscriptionIdentity) &&
+              resolveCodeSessionWriteGate(sid).ok
+            ) {
               void flushQueuedCodeSend(sid, wsSubscriptionIdentity, { retrySync: true });
             }
           }
@@ -4846,6 +5085,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshCodeSources,
     refreshCodeRules,
     refreshArchivedCodeSessions,
+    resolveCodeSessionWriteGate,
     activeCodeSessionId,
     navigate,
     flushQueuedCodeSend,
@@ -5744,6 +5984,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               remoteOnlineCount={onlineDeviceCount}
               onSelectRemoteDevice={handleSelectRemoteDevice}
               onRefreshRemoteDevices={handleRefreshRemoteDevices}
+              // V5-WIN-02 r10（M3-ENG-10）：接管确认模态框打开期间挂起浮层的 Escape / 外部点击监听与复焦，干净移交弹层控制权。
+              suspendDismiss={Boolean(legacyClaimRequest)}
             />
           ) : undefined
         }
@@ -5977,19 +6219,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onSend={async (content, clientMsgId, attachments) => {
                 if (!sid) return;
-                // V5-WIN-02 r9：发消息绑定当前已确认目标快照与许可门禁；等待许可/离线/切机中一律拒绝。
-                const gate = resolveCodeWriteGate();
+                // V5-WIN-02 r10（M3-SPEC-09）：发消息绑定当前已确认目标快照与许可门禁，
+                // 并核对该会话所属项目属于当前目标电脑；历史会话只读，绝不借用当前选中电脑的许可。
+                const gate = resolveCodeSessionWriteGate(sid);
                 if (!gate.ok) {
-                  const message = gate.waitingPermit
-                    ? workerPermitPendingGateDetail(workerSurface)
-                    : workerOfflineGateDetail(workerSurface);
-                  showToast(
-                    gate.waitingPermit
-                      ? workerPermitPendingGateTitle(workerSurface)
-                      : workerOfflineGateTitle(workerSurface),
-                    message
-                  );
-                  throw new Error(message);
+                  const blocked = describeCodeWriteBlock(gate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  throw new Error(blocked.message);
                 }
                 if (wsConnectionState !== 'online') {
                   showToast(
@@ -6065,18 +6301,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onRetryLast={async () => {
                 if (!sid) return;
-                // V5-WIN-02 r9：重试发消息同样受当前已确认目标快照与许可门禁约束。
-                const gate = resolveCodeWriteGate();
+                // V5-WIN-02 r10（M3-SPEC-09）：重试发消息同样受当前已确认目标快照、许可门禁与会话实际归属约束。
+                const gate = resolveCodeSessionWriteGate(sid);
                 if (!gate.ok) {
-                  const message = gate.waitingPermit
-                    ? workerPermitPendingGateDetail(workerSurface)
-                    : workerOfflineGateDetail(workerSurface);
-                  showToast(
-                    gate.waitingPermit
-                      ? workerPermitPendingGateTitle(workerSurface)
-                      : workerOfflineGateTitle(workerSurface),
-                    message
-                  );
+                  const blocked = describeCodeWriteBlock(gate, workerSurface);
+                  showToast(blocked.title, blocked.message);
                   return;
                 }
                 if (wsConnectionState !== 'online') {
@@ -6104,6 +6333,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     previousDelivery = await activeSessionContext.refreshDelivery(lastUserMessage.clientMsgId, activeSessionContext.data.scopeKey) ?? previousDelivery;
                   }
                   if (codeViewRef.current !== view) return;
+                  // V5-WIN-02 r10：等待送达回执期间目标许可或选机可能已变化，发出重试前按同一门禁再复核一次。
+                  const refreshedGate = resolveCodeSessionWriteGate(sid);
+                  if (!refreshedGate.ok) {
+                    const blocked = describeCodeWriteBlock(refreshedGate, workerSurface);
+                    showToast(blocked.title, blocked.message);
+                    return;
+                  }
                   if (previousDelivery.state !== 'delivered' && previousDelivery.state !== 'cancelled') {
                     showToast('请先核对上次送达', '在「本次加载」确认原任务的送达或取消结果后再提交。');
                     return;
@@ -6184,18 +6420,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
               queuedSends={queuedSends}
               onQueueSend={(content, clientMsgId, attachments) => {
                 if (!sid) return;
-                const gate = resolveCodeWriteGate();
+                // V5-WIN-02 r10（M3-SPEC-09）：运行中入队同样核对会话实际归属与当前目标许可。
+                const gate = resolveCodeSessionWriteGate(sid);
                 if (!gate.ok) {
-                  const message = gate.waitingPermit
-                    ? workerPermitPendingGateDetail(workerSurface)
-                    : workerOfflineGateDetail(workerSurface);
-                  showToast(
-                    gate.waitingPermit
-                      ? workerPermitPendingGateTitle(workerSurface)
-                      : workerOfflineGateTitle(workerSurface),
-                    message
-                  );
-                  throw new Error(message);
+                  const blocked = describeCodeWriteBlock(gate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  throw new Error(blocked.message);
                 }
                 try {
                   enqueueContextTask(sid, { content, clientMsgId, attachments, workflowSkill: activeSkill });
@@ -6224,17 +6454,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onFlushQueued={queuedSends[0]?.contextExclusion ? undefined : () => {
                 if (!sid) return;
-                const gate = resolveCodeWriteGate();
+                // V5-WIN-02 r10（M3-SPEC-09）：人工继续发送队首同样按会话归属与当前目标许可复核。
+                const gate = resolveCodeSessionWriteGate(sid);
                 if (!gate.ok) {
-                  const message = gate.waitingPermit
-                    ? workerPermitPendingGateDetail(workerSurface)
-                    : workerOfflineGateDetail(workerSurface);
-                  showToast(
-                    gate.waitingPermit
-                      ? workerPermitPendingGateTitle(workerSurface)
-                      : workerOfflineGateTitle(workerSurface),
-                    message
-                  );
+                  const blocked = describeCodeWriteBlock(gate, workerSurface);
+                  showToast(blocked.title, blocked.message);
                   return;
                 }
                 const actionIdentity = captureCurrentQueueIdentity();
@@ -6282,6 +6506,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               recoveryBusy={codeRecoveryBusy}
               onConfirmRecovery={() => {
                 if (!sid) return;
+                // V5-WIN-02 r10（M3-SPEC-09）：确认恢复会重新派发到会话所属电脑，按会话归属与当前目标许可门禁复核。
+                const recoveryGate = resolveCodeSessionWriteGate(sid);
+                if (!recoveryGate.ok) {
+                  const blocked = describeCodeWriteBlock(recoveryGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  return;
+                }
                 const accountVersion = codeAccountRef.current.version;
                 const actionVersion = (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
                 codeRecoveryVersionRef.current[sid] = actionVersion;
@@ -6320,6 +6551,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onRetryRecovery={() => {
                 if (!sid) return;
+                // V5-WIN-02 r10（M3-SPEC-09）：重试恢复同样是派发型写动作，按会话归属与当前目标许可门禁复核。
+                const recoveryGate = resolveCodeSessionWriteGate(sid);
+                if (!recoveryGate.ok) {
+                  const blocked = describeCodeWriteBlock(recoveryGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  return;
+                }
                 const accountVersion = codeAccountRef.current.version;
                 const actionVersion = (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
                 codeRecoveryVersionRef.current[sid] = actionVersion;
@@ -6450,6 +6688,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onKeepWorktree={(keep) => {
                 if (!sid || codeWorktreeBusyBySession[sid]) return;
+                // V5-WIN-02 r10（M3-SPEC-09）：worktree 写动作按会话实际归属与当前目标许可复核。
+                const worktreeGate = resolveCodeSessionWriteGate(sid);
+                if (!worktreeGate.ok) {
+                  const blocked = describeCodeWriteBlock(worktreeGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  return;
+                }
                 codeWorktreeVersionRef.current[sid] =
                   (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
                 setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
@@ -6472,6 +6717,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onMergeWorktree={() => {
                 if (!sid || codeWorktreeBusyBySession[sid]) return;
+                // V5-WIN-02 r10（M3-SPEC-09）：合并回主分支在会话所属电脑执行，按实际归属与当前目标许可复核。
+                const worktreeGate = resolveCodeSessionWriteGate(sid);
+                if (!worktreeGate.ok) {
+                  const blocked = describeCodeWriteBlock(worktreeGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  return;
+                }
                 codeWorktreeVersionRef.current[sid] =
                   (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
                 setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
@@ -6509,6 +6761,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onCleanupWorktree={() => {
                 if (!sid || codeWorktreeBusyBySession[sid]) return;
+                // V5-WIN-02 r10（M3-SPEC-09）：清理隔离目录在会话所属电脑执行，按实际归属与当前目标许可复核。
+                const worktreeGate = resolveCodeSessionWriteGate(sid);
+                if (!worktreeGate.ok) {
+                  const blocked = describeCodeWriteBlock(worktreeGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  return;
+                }
                 codeWorktreeVersionRef.current[sid] =
                   (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
                 setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
@@ -6579,6 +6838,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onDecideApproval={async (approvalId, decision) => {
                 const scope = codeSourceReadRef.current;
                 const knownApproval = codeApprovals.find((item) => item.id === approvalId);
+                // V5-WIN-02 r10（M3-SPEC-09）：审批决议是会话内写动作，按会话实际归属核对，绝不借用当前选中电脑的许可。
+                const approvalGate = resolveCodeSessionOwnershipGate(knownApproval?.codeSessionId ?? sid);
+                if (!approvalGate.ok) {
+                  const blocked = describeCodeWriteBlock(approvalGate, workerSurface);
+                  showToast(blocked.title, blocked.message);
+                  throw new Error(blocked.message);
+                }
                 let res: Awaited<ReturnType<NBotApiClient['decideCodeApproval']>>;
                 try {
                   res = await api.decideCodeApproval(approvalId, decision);
@@ -7074,6 +7340,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
           absPath={legacyClaimRequest?.absPath ?? ''}
           busy={legacyClaimBusy}
           error={legacyClaimError}
+          // V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：目标快照/许可/选机变化时旧确认同步失效，禁用确认并提示重新确认。
+          confirmDisabled={legacyClaimTargetInvalid}
+          targetNotice={legacyClaimTargetInvalid ? LEGACY_CLAIM_TARGET_CHANGED_NOTICE : null}
+          // V5-WIN-02 r10（M3-ENG-10）：状态浮层入口关闭后把焦点还给侧栏电脑状态触发按钮。
+          returnFocusFallback={
+            legacyClaimRequest?.origin === 'popover-authorize'
+              ? statusPopoverTriggerElement
+              : undefined
+          }
           onConfirm={() => void handleConfirmLegacyClaim()}
           onCancel={handleCancelLegacyClaim}
         />

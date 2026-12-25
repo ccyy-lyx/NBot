@@ -72,6 +72,12 @@ export interface WorkerStatusPopoverProps {
   remoteOnlineCount?: number;
   onSelectRemoteDevice?: (installId: string | null) => void;
   onRefreshRemoteDevices?: () => void;
+  /**
+   * V5-WIN-02 r10（M3-ENG-10）：接管确认模态框打开期间挂起浮层关闭监听与复焦逻辑。
+   * 为 true 时彻底移除 document 上的 Escape / mousedown 外部点击监听，收起浮层面板，
+   * 且绝不在打开/关闭转换中抢占模态框焦点；模态框负责把焦点还给侧栏触发按钮。
+   */
+  suspendDismiss?: boolean;
 }
 
 type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral';
@@ -295,8 +301,12 @@ export function WorkerStatusPopover({
   remoteOnlineCount,
   onSelectRemoteDevice,
   onRefreshRemoteDevices,
+  suspendDismiss = false,
 }: WorkerStatusPopoverProps) {
   const [open, setOpen] = useState(false);
+  // V5-WIN-02 r10：渲染期同步最新挂起状态，确保 document 监听在 effect 清理前也能立刻退让。
+  const suspendDismissRef = useRef(suspendDismiss);
+  suspendDismissRef.current = suspendDismiss;
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [selectedAgentId, setSelectedAgentId] = useState<CodeAgentId>('codex');
   const [creating, setCreating] = useState(false);
@@ -1345,10 +1355,20 @@ export function WorkerStatusPopover({
     };
   }, [open, updatePanelPosition]);
 
-  // Escape 关闭并把焦点还给触发按钮；点击浮层与按钮之外关闭。
+  // V5-WIN-02 r10（M3-ENG-10）：接管确认模态框接管弹层控制权时立即收起浮层面板；
+  // 焦点由模态框接管，浮层不在此时调用 trigger.focus()。
   useEffect(() => {
-    if (!open) return;
+    if (!suspendDismiss) return;
+    if (open) setOpen(false);
+  }, [suspendDismiss, open]);
+
+  // Escape 关闭并把焦点还给触发按钮；点击浮层与按钮之外关闭。
+  // V5-WIN-02 r10（M3-ENG-10）：suspendDismiss 期间彻底不注册 document 监听，避免与模态框在
+  // 同一节点上的 Escape / mousedown 监听冲突而关闭浮层或把焦点抢回背景触发按钮。
+  useEffect(() => {
+    if (!open || suspendDismiss) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (suspendDismissRef.current) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
         setOpen(false);
@@ -1356,6 +1376,7 @@ export function WorkerStatusPopover({
       }
     };
     const handlePointerDown = (event: MouseEvent) => {
+      if (suspendDismissRef.current) return;
       const target = event.target as Node | null;
       if (!target) return;
       if (rootRef.current?.contains(target) || panelRef.current?.contains(target)) {
@@ -1369,12 +1390,17 @@ export function WorkerStatusPopover({
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('mousedown', handlePointerDown);
     };
-  }, [open]);
+  }, [open, suspendDismiss]);
 
   // V5-WIN-02 r9（M3-ENG-10）：打开时焦点移入浮层（首个可聚焦控件，否则面板容器）；
   // 关闭（Escape / 点击外部 / 操作后）焦点准确还原到触发按钮。
+  // V5-WIN-02 r10：suspendDismiss 期间挂起移焦与复焦，绝不抢占接管确认模态框的焦点。
   const wasOpenRef = useRef(false);
   useEffect(() => {
+    if (suspendDismiss) {
+      wasOpenRef.current = false;
+      return;
+    }
     if (open) {
       wasOpenRef.current = true;
       const panel = panelRef.current;
@@ -1388,7 +1414,7 @@ export function WorkerStatusPopover({
       wasOpenRef.current = false;
       triggerRef.current?.focus();
     }
-  }, [open]);
+  }, [open, suspendDismiss]);
 
   return (
     <div className="relative min-w-0 max-w-full" ref={rootRef}>

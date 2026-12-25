@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   type AuthorizedProjectDto,
+  type CodeMessageDto,
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type UserSummary,
@@ -174,7 +175,7 @@ interface FakeTauri {
 }
 
 /** 最小 Tauri 2 壳桥：sync_worker_session 回在线信封，并支持状态事件订阅与推送。 */
-function installFakeTauri(): FakeTauri {
+function installFakeTauri(options: { projectDirectory?: string | null } = {}): FakeTauri {
   const callbacks = new Map<number, (payload: unknown) => void>();
   const listeners: Array<{ event: string; eventId: number; handlerId: number }> = [];
   let nextCallback = 1;
@@ -189,6 +190,9 @@ function installFakeTauri(): FakeTauri {
       return nextEventId++;
     }
     if (cmd === 'plugin:event|unlisten') return null;
+    if (cmd === 'pick_project_directory') {
+      return options.projectDirectory ?? null;
+    }
     if (cmd === 'sync_worker_session') {
       return {
         generation: 1,
@@ -311,8 +315,24 @@ afterEach(() => {
   cleanupAfterEach();
 });
 
+/** V5-WIN-02 r10：捕获测试用 WS 事件发射器，用于触发 code.subagent.completed 背景刷新。 */
+let emitWsForTest: ((event: Parameters<ReturnType<typeof useAuth>['emitWsEventForTest']>[0]) => void) | null = null;
+
+function WsEventProbe() {
+  const { emitWsEventForTest } = useAuth();
+  useEffect(() => {
+    emitWsForTest = emitWsEventForTest;
+    return () => {
+      emitWsForTest = null;
+    };
+  }, [emitWsEventForTest]);
+  return null;
+}
+
 function cleanupAfterEach() {
   cleanup();
+  emitWsForTest = null;
+  vi.unstubAllGlobals();
   delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   delete (window as unknown as { __TAURI__?: unknown }).__TAURI__;
   delete (window as unknown as { Capacitor?: unknown }).Capacitor;
@@ -1504,5 +1524,718 @@ describe('V5-WIN-02 第 8 轮复审回修：切机迟到响应、执行许可门
     expect(dialog.contains(document.activeElement)).toBe(true);
     await user.tab({ shift: true });
     expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+});
+
+/* ============================== V5-WIN-02 第 9 轮复审回修（第 2 轮） ============================== */
+
+const CLAIMED_PROJECT: AuthorizedProjectDto = {
+  id: LEGACY_PROJECT_ID,
+  workerNodeId: NODE_LOCAL,
+  name: '旧命令行仓库',
+  absPath: 'D:/repos/legacy-repo',
+  activeSessionCount: 0,
+  createdAt: '2026-12-01T00:00:00.000Z',
+};
+
+/** V5-WIN-02 r10：最小 WebSocket 替身，让 App 的 WS 连接态进入 online 以验证真实发送路径。 */
+class TestFakeWebSocket {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+
+  constructor(_url: string) {
+    queueMicrotask(() => {
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+    });
+  }
+
+  send(_data: string): void {}
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+function legacyClaimable409(): Response {
+  return jsonRaw(
+    {
+      ok: false,
+      error: {
+        code: 'LEGACY_PROJECT_CLAIMABLE',
+        message: 'Legacy CLI project directory can be claimed by this desktop device',
+        userMessage: '发现旧命令行留下的同路径工作区，可由这台电脑接管；原有会话记录会保留',
+      },
+      projectId: LEGACY_PROJECT_ID,
+    },
+    409
+  );
+}
+
+/** 打开添加工作区对话框并提交同路径目录，命中 409 后等待接管确认弹窗出现。 */
+async function openLegacyClaimFromAddWorkspace(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getAllByRole('button', { name: '添加工作区' })[0]);
+  const addDialog = await screen.findByRole('dialog', { name: '添加工作区' });
+  await user.type(within(addDialog).getByLabelText('项目目录路径'), 'D:/repos/legacy-repo');
+  const nameField = within(addDialog).getByLabelText('工作区名称');
+  await user.clear(nameField);
+  await user.type(nameField, '旧命令行仓库');
+  await user.click(within(addDialog).getByRole('button', { name: '添加工作区' }));
+  return screen.findByRole('dialog', { name: '接管旧工作区' });
+}
+
+/** 通过 code.subagent.completed 事件触发一次真实的后台工作区刷新（与 App 的子任务完成刷新同一入口）。 */
+async function triggerBackgroundWorkspaceRefresh(statusCalls: () => number) {
+  const before = statusCalls();
+  await act(async () => {
+    emitWsForTest?.({
+      type: 'code.subagent.completed',
+      timestamp: CONFIRMED_AT,
+      payload: { parentSessionId: 'sess-refresh-trigger' },
+    });
+  });
+  await waitFor(() => expect(statusCalls()).toBeGreaterThan(before));
+}
+
+describe('V5-WIN-02 第 9 轮复审回修：接管确认快照复核、历史会话归属许可与双弹层焦点', () => {
+  it('M3-ENG-09/M3-SPEC-09：接管确认打开于 A 后刷新令 A 失去 canDispatch，确认同步失效且 0 次 /claim，恢复后可正常确认', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+    ];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        return legacyClaimable409();
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled()
+      );
+
+      // A 失去执行许可；后台刷新落地后旧确认同步失效：禁用确认并展示大白话原因，点击也 0 次 /claim。
+      devices[0]!.canDispatch = false;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(
+          within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')
+        ).toBeInTheDocument()
+      );
+      const disabledConfirm = within(claimDialog).getByRole('button', { name: '确认接管' });
+      expect(disabledConfirm).toBeDisabled();
+      fireEvent.click(disabledConfirm);
+      expect(claimPosts).toHaveLength(0);
+      expect(screen.getByRole('dialog', { name: '接管旧工作区' })).toBeInTheDocument();
+
+      // 目标恢复可派发后重新确认：放行且只发一次 /claim 到弹窗里的安装号。
+      devices[0]!.canDispatch = true;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(
+          within(claimDialog).queryByText('目标电脑状态已变化，请重新确认后再接管')
+        ).not.toBeInTheDocument()
+      );
+      const enabledConfirm = within(claimDialog).getByRole('button', { name: '确认接管' });
+      expect(enabledConfirm).toBeEnabled();
+      await user.click(enabledConfirm);
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-ENG-09/M3-SPEC-09：接管确认打开于 A 后 worker-devices 读取失败（许可未知），确认同步失效且 0 次 /claim', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    let devicesFail = false;
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+    ];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        if (devicesFail) {
+          return jsonResponse(
+            { error: { code: 'INTERNAL_ERROR', message: 'device list unavailable' } },
+            500
+          );
+        }
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        return legacyClaimable409();
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('电脑在线'));
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled()
+      );
+
+      // 设备列表读取失败导致 canDispatch 未知：旧确认同步失效，绝不凭旧的“已确认”记忆发出 /claim。
+      devicesFail = true;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(
+          within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')
+        ).toBeInTheDocument()
+      );
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-ENG-09：自动选机为 A 打开接管确认后后台刷新切到 B，点确认 0 次 /claim；恢复自动选回 A 后可正常确认', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    const devices: WorkerDeviceStatus[] = [
+      device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑', canDispatch: true }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+        canDispatch: true,
+      }),
+    ];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        return jsonResponse(remoteStatus(installId));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        return legacyClaimable409();
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return jsonResponse(CLAIMED_PROJECT);
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs>
+          <AppContent initialPath="/code" />
+          <WsEventProbe />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (call) =>
+              call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_LOCAL}`
+          )
+        ).toBe(true)
+      );
+      await waitFor(() => expect(screen.queryAllByText('书房仓库').length).toBeGreaterThan(0));
+      await waitFor(() => expect(emitWsForTest).not.toBeNull());
+
+      const claimDialog = await openLegacyClaimFromAddWorkspace(user);
+      await waitFor(() =>
+        expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeEnabled()
+      );
+
+      // A 失去许可，自动选机改选 B；旧确认框的目标仍是 A，必须立刻失效且 0 次 /claim。
+      devices[0]!.canDispatch = false;
+      const statusCalls = () => calls.filter((call) => call.path === '/api/v1/code/status').length;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (call) =>
+              call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_B}`
+          )
+        ).toBe(true)
+      );
+      await waitFor(() =>
+        expect(
+          within(claimDialog).getByText('目标电脑状态已变化，请重新确认后再接管')
+        ).toBeInTheDocument()
+      );
+      expect(within(claimDialog).getByRole('button', { name: '确认接管' })).toBeDisabled();
+      fireEvent.click(within(claimDialog).getByRole('button', { name: '确认接管' }));
+      expect(claimPosts).toHaveLength(0);
+
+      // 恢复正例：A 重新可派发后自动选回 A，旧确认恢复有效并可成功确认一次。
+      devices[0]!.canDispatch = true;
+      await triggerBackgroundWorkspaceRefresh(statusCalls);
+      await waitFor(() =>
+        expect(
+          within(claimDialog).queryByText('目标电脑状态已变化，请重新确认后再接管')
+        ).not.toBeInTheDocument()
+      );
+      const enabledConfirm = within(claimDialog).getByRole('button', { name: '确认接管' });
+      expect(enabledConfirm).toBeEnabled();
+      await user.click(enabledConfirm);
+      await waitFor(() => expect(claimPosts).toHaveLength(1));
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-SPEC-09：选中 B 时打开 A 的历史会话保留只读浏览，发送/重试同步禁用且 0 次发送；切回 A 且许可确认后解锁', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    const messagePosts: Array<Record<string, unknown>> = [];
+    const devices: WorkerDeviceStatus[] = [
+      device({
+        installId: INSTALL_LOCAL,
+        workerNodeId: NODE_LOCAL,
+        hostname: '书房电脑',
+        online: true,
+        canDispatch: false,
+      }),
+      device({
+        installId: INSTALL_B,
+        workerNodeId: NODE_B,
+        hostname: '客厅电脑',
+        connectionId: CONN_LOCAL_2,
+        online: true,
+        canDispatch: true,
+      }),
+    ];
+    const sessionA = makeRemoteSession({
+      id: 'sess-study-1',
+      projectId: PROJECT_A.id,
+      projectName: PROJECT_A.name,
+      projectAbsPath: PROJECT_A.absPath,
+      title: '书房历史会话',
+      status: 'aborted',
+    });
+    const ownerMsg: CodeMessageDto = {
+      id: 'msg-history-owner',
+      codeSessionId: sessionA.id,
+      senderType: 'owner',
+      workflowSkill: 'auto',
+      content: '书房电脑上的历史任务',
+      events: [],
+      clientMsgId: null,
+      createdAt: CONFIRMED_AT,
+    };
+    const abortMsg: CodeMessageDto = {
+      id: 'msg-history-abort',
+      codeSessionId: sessionA.id,
+      senderType: 'system',
+      workflowSkill: null,
+      content: '任务已被用户中止',
+      events: [
+        {
+          kind: 'error',
+          eventId: 'history-aborted-1',
+          detail: '任务已被用户中止',
+          timestamp: CONFIRMED_AT,
+        },
+      ],
+      clientMsgId: null,
+      createdAt: CONFIRMED_AT,
+    };
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (!installId) {
+          return jsonResponse(
+            remoteStatus(null, {
+              onlineDeviceInstallIds: [INSTALL_LOCAL, INSTALL_B],
+              preferredInstallId: INSTALL_LOCAL,
+            })
+          );
+        }
+        if (installId === INSTALL_LOCAL) {
+          return jsonResponse(remoteStatus(INSTALL_LOCAL, { projects: [PROJECT_A] }));
+        }
+        return jsonResponse(remoteStatus(INSTALL_B, { projects: [PROJECT_B] }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({ items: devices.map((item) => ({ ...item })) });
+      }
+      if (url.pathname === '/api/v1/code/sessions') {
+        return jsonResponse({ items: [sessionA] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'GET') {
+        return jsonResponse({ items: [ownerMsg, abortMsg] });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/state`) {
+        return jsonResponse({
+          session: {
+            id: sessionA.id,
+            status: sessionA.status,
+            activeRunId: null,
+            archivedAt: null,
+            workerNodeId: NODE_LOCAL,
+          },
+          activeRun: null,
+          lastEventSeq: 0,
+          pendingApprovals: 0,
+          pendingQuestions: 0,
+          worker: { online: true, state: 'online', graceMs: 60000, graceRemainingMs: 60000 },
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/messages` && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        messagePosts.push(body);
+        return jsonRaw(
+          {
+            ok: true,
+            data: {
+              message: {
+                id: 'cmsg-history-1',
+                codeSessionId: sessionA.id,
+                senderType: 'owner',
+                workflowSkill: body.workflowSkill ?? 'auto',
+                workflowMode: 'nbot',
+                content: String(body.content ?? ''),
+                events: [],
+                attachments: [],
+                clientMsgId: String(body.clientMsgId ?? ''),
+                createdAt: CONFIRMED_AT,
+              },
+              concurrentWarningCount: 0,
+            },
+          },
+          201
+        );
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/context`) {
+        return jsonResponse({
+          sessionId: sessionA.id,
+          scopeKey: 'a'.repeat(64),
+          source: 'none',
+          workerState: 'online',
+          workdirKind: 'project',
+          snapshot: null,
+          addons: [],
+          prefs: { revision: '1', sessionExcludedIds: [] },
+          failure: null,
+          latestDelivery: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/events`) {
+        return jsonResponse({ items: [], lastSeq: 0, hasMore: false });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/recovery`) {
+        return jsonResponse({
+          sessionId: sessionA.id,
+          status: 'none',
+          error: null,
+          accountHash: null,
+          checkedAt: null,
+        });
+      }
+      if (url.pathname === `/api/v1/code/sessions/${sessionA.id}/worktree`) {
+        return jsonResponse({
+          sessionId: sessionA.id,
+          status: 'none',
+          path: null,
+          branch: null,
+          baseRef: null,
+          baseBranch: null,
+          dirtyFiles: [],
+          unpushedCommits: 0,
+          merged: false,
+          referencedBy: [],
+          conflictFiles: [],
+          mergeCommit: null,
+          error: null,
+          checkedAt: null,
+        });
+      }
+      return undefined;
+    });
+    try {
+      vi.stubGlobal('WebSocket', TestFakeWebSocket);
+      render(
+        <AuthProvider initialSession={ownerSession({ sid: null, dataEpoch: null })} disableAutoWs={false}>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('2 台电脑在线'));
+      // 自动选中可派发的 B；会话列表里 A 的历史会话仍保留打开。
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (call) =>
+              call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_B}`
+          )
+        ).toBe(true)
+      );
+      await waitFor(() =>
+        expect(screen.getAllByText('书房电脑上的历史任务').length).toBeGreaterThan(0)
+      );
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeDisabled());
+      // 等 WS 连接态进入 online（真实发送入口要求连接在线）。
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/正在连接云端|正在同步会话|连接已断开，正在自动重连/)
+        ).not.toBeInTheDocument()
+      );
+      expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled();
+      const retry = screen.getByRole('button', { name: '重试本任务' });
+      expect(retry).toBeDisabled();
+      await waitFor(() =>
+        expect(
+          screen.getAllByText('该会话所属电脑当前未就绪，请切回对应电脑并等待确认后再发送').length
+        ).toBeGreaterThan(0)
+      );
+      // 禁用态下点击发送与重试均不得发出任何发送请求；历史消息仍可只读浏览。
+      fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+      fireEvent.click(retry);
+      expect(messagePosts).toHaveLength(0);
+      expect(screen.getAllByText('书房电脑上的历史任务').length).toBeGreaterThan(0);
+      expect(document.body.textContent ?? '').not.toContain('主力电脑');
+
+      // 切回 A：仍待许可时维持禁发与等待许可提示；A 许可转真并刷新后自动解锁正常发送。
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '选择电脑 书房电脑' }));
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (call) =>
+              call.path === '/api/v1/code/status' && call.search === `?installId=${INSTALL_LOCAL}`
+          )
+        ).toBe(true)
+      );
+      await waitFor(() =>
+        expect(screen.getAllByText(/电脑已连接，正在确认执行许可，请稍候/).length).toBeGreaterThan(0)
+      );
+      expect(screen.getByLabelText('消息输入框')).toBeDisabled();
+
+      devices[0]!.canDispatch = true;
+      await user.click(screen.getByRole('button', { name: '刷新已配对电脑' }));
+      await waitFor(() => expect(screen.getByLabelText('消息输入框')).toBeEnabled());
+      expect(screen.getByRole('button', { name: '重试本任务' })).toBeEnabled();
+      expect(
+        screen.queryByText('该会话所属电脑当前未就绪，请切回对应电脑并等待确认后再发送')
+      ).not.toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })
+        ).not.toBeInTheDocument()
+      );
+      await user.type(screen.getByLabelText('消息输入框'), '回到书房电脑继续任务');
+      await user.click(screen.getByRole('button', { name: '发送消息' }));
+      await waitFor(() => expect(messagePosts).toHaveLength(1));
+      expect(messagePosts[0]).toMatchObject({ content: '回到书房电脑继续任务' });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('M3-ENG-10：真实经状态浮层打开接管确认——模态内点击不失焦、busy Escape 不关且焦点留在模态内、完成/取消后焦点回到侧栏触发按钮', async () => {
+    setApiBaseUrl(BASE_A);
+    window.history.replaceState({}, '', '/code');
+    const calls: RecordedCall[] = [];
+    installFakeTauri({ projectDirectory: 'D:/repos/legacy-repo' });
+    const claimDeferred = createDeferred<Response>();
+    const claimPosts: Array<{ path: string; body: unknown }> = [];
+    baseMockFetch(calls, (url, init, method) => {
+      if (url.pathname === '/api/v1/code/status') {
+        const installId = url.searchParams.get('installId');
+        if (installId === INSTALL_LOCAL) {
+          return jsonResponse(
+            makeStatus({
+              online: true,
+              nodeId: NODE_LOCAL,
+              nodeKey: `device-${INSTALL_LOCAL.slice(0, 8)}`,
+              hostname: '书房电脑',
+              lastSeenAt: CONFIRMED_AT,
+              projects: [LOCAL_PROJECT],
+            })
+          );
+        }
+        return jsonResponse(makeStatus({ online: false }));
+      }
+      if (url.pathname === '/api/v1/code/worker-devices') {
+        return jsonResponse({
+          items: [
+            device({ installId: INSTALL_LOCAL, workerNodeId: NODE_LOCAL, hostname: '书房电脑' }),
+          ],
+        });
+      }
+      if (url.pathname === '/api/v1/code/projects' && method === 'POST') {
+        return legacyClaimable409();
+      }
+      if (url.pathname.endsWith('/claim') && method === 'POST') {
+        claimPosts.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) });
+        return claimDeferred.promise;
+      }
+      return undefined;
+    });
+    try {
+      render(
+        <AuthProvider initialSession={ownerSession()} disableAutoWs>
+          <BootstrapProbe />
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
+      const user = userEvent.setup();
+      const trigger = await screen.findByRole('button', { name: '电脑与 7 大外部助手状态' });
+      await waitFor(() => expect(trigger).toHaveTextContent('本机在线'));
+      await waitFor(() => expect(screen.queryAllByText('本机仓库').length).toBeGreaterThan(0));
+
+      // 真实经由状态浮层「授权新目录」入口：命中 409 后把弹层控制权干净移交给接管确认模态框。
+      await user.click(trigger);
+      const panel = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panel).getByRole('button', { name: '授权新目录' }));
+      const dialog = await screen.findByRole('dialog', { name: '接管旧工作区' });
+      await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('dialog', { name: '电脑与 7 大外部助手状态详情' })
+        ).not.toBeInTheDocument()
+      );
+      await waitFor(() =>
+        expect(within(dialog).getByRole('button', { name: '确认接管' })).toBeEnabled()
+      );
+
+      // 模态框内点击：背景浮层已挂起/关闭，绝不触发外点关闭或把焦点抢回侧栏按钮。
+      fireEvent.mouseDown(within(dialog).getByText('发现旧连接留下的同路径工作区'));
+      fireEvent.click(within(dialog).getByText('发现旧连接留下的同路径工作区'));
+      expect(dialog).toBeInTheDocument();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+
+      // 确认在途 busy=true：点确认后按钮禁用，焦点仍在模态内。
+      await user.click(within(dialog).getByRole('button', { name: '确认接管' }));
+      await waitFor(() =>
+        expect(within(dialog).getByRole('button', { name: '正在接管…' })).toBeDisabled()
+      );
+      expect(dialog.contains(document.activeElement)).toBe(true);
+
+      // busy 期间按 Escape：模态保持打开，焦点牢牢留在模态内，绝不跳回背景侧栏触发按钮。
+      await user.keyboard('{Escape}');
+      expect(screen.getByRole('dialog', { name: '接管旧工作区' })).toBeInTheDocument();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(trigger);
+
+      // 接管完成：模态关闭后焦点干净回到侧栏状态触发按钮。
+      await act(async () => {
+        claimDeferred.resolve(jsonResponse(CLAIMED_PROJECT));
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument()
+      );
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(claimPosts).toHaveLength(1);
+      expect(claimPosts[0]).toEqual({
+        path: `/api/v1/code/projects/${LEGACY_PROJECT_ID}/claim`,
+        body: { installId: INSTALL_LOCAL },
+      });
+
+      // 取消路径：再次从浮层打开接管确认并取消，焦点同样回到侧栏状态触发按钮。
+      await user.click(trigger);
+      const panelAgain = await screen.findByRole('dialog', { name: '电脑与 7 大外部助手状态详情' });
+      await user.click(within(panelAgain).getByRole('button', { name: '授权新目录' }));
+      const dialogAgain = await screen.findByRole('dialog', { name: '接管旧工作区' });
+      await waitFor(() => expect(dialogAgain.contains(document.activeElement)).toBe(true));
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '接管旧工作区' })).not.toBeInTheDocument()
+      );
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(claimPosts).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

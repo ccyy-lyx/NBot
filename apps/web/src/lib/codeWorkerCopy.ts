@@ -111,3 +111,15 @@ export function workerPermitPendingGateDetail(mode: WorkerSurfaceMode): string {
 export function workerPermitPendingWorkspaceHint(mode: WorkerSurfaceMode): string {
   return workerPermitPendingHint(mode);
 }
+
+/**
+ * V5-WIN-02 r10（M3-SPEC-09）：当前打开的历史会话所属项目不在当前选中/已确认目标电脑名下时的只读提示。
+ * 保留历史浏览，但发送、重试、入队等写动作必须由该会话实际归属电脑的在线与执行许可决定，
+ * 绝不借用当前选中电脑的许可放行（文案不含任何旧称谓）。
+ */
+export const WORKER_SESSION_NOT_ON_TARGET_HINT =
+  '该会话所属电脑当前未就绪，请切回对应电脑并等待确认后再发送';
+
+/** V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09）：接管确认弹窗的目标快照或执行许可已变化时的失效提示。 */
+export const LEGACY_CLAIM_TARGET_CHANGED_NOTICE =
+  '目标电脑状态已变化，请重新确认后再接管';

@@ -5,7 +5,9 @@
  * 2. 确认后由上层调用 POST /api/v1/code/projects/:id/claim { installId }；取消时不做任何改动；
  * 3. 接管失败时在弹窗内保留通俗原因，不自动改号、不自动重试或改为其他电脑；
  * 4. V5-WIN-02 r9（M3-ENG-10）：完整模态焦点管理——打开初始焦点落入弹窗、Tab/Shift+Tab 在弹窗内循环不逃逸、
- *    非 busy 时 Escape 关闭、关闭后焦点还原到触发元素。
+ *    非 busy 时 Escape 关闭、关闭后焦点还原到触发元素；
+ * 5. V5-WIN-02 r10（M3-ENG-09/M3-SPEC-09/M3-ENG-10）：目标电脑状态/许可/选机变化时旧确认同步失效——
+ *    禁用「确认接管」并在弹窗内展示大白话原因，取消仍可用；状态浮层触发的入口关闭后焦点回到侧栏状态触发按钮。
  */
 import { FolderGit2, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
@@ -16,6 +18,15 @@ export interface LegacyProjectClaimDialogProps {
   absPath: string;
   busy?: boolean;
   error?: string | null;
+  /** V5-WIN-02 r10：目标快照/执行许可/选机已变化，旧确认失效时禁用「确认接管」（取消仍可用）。 */
+  confirmDisabled?: boolean;
+  /** V5-WIN-02 r10：旧确认失效时在弹窗内展示的大白话原因。 */
+  targetNotice?: string | null;
+  /**
+   * V5-WIN-02 r10：关闭后的焦点回退目标（原触发元素已随弹窗关闭被卸载时使用）。
+   * 状态浮层入口传回侧栏电脑状态触发按钮；不传时沿用内置兜底。
+   */
+  returnFocusFallback?: () => HTMLElement | null;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -38,11 +49,16 @@ export function LegacyProjectClaimDialog({
   absPath,
   busy = false,
   error = null,
+  confirmDisabled = false,
+  targetNotice = null,
+  returnFocusFallback,
   onConfirm,
   onCancel,
 }: LegacyProjectClaimDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  // 打开瞬间记住回退目标：关闭时上层可能已清空接管请求，不能依赖关闭后的 props。
+  const returnFocusFallbackRef = useRef<(() => HTMLElement | null) | null>(null);
   const wasOpenRef = useRef(false);
 
   // 在弹窗提交前（旧触发元素仍存活时）捕获触发焦点；若开关同一批提交导致旧弹窗卸载，仍保留引用用于判断回退。
@@ -55,6 +71,7 @@ export function LegacyProjectClaimDialog({
     ) {
       returnFocusRef.current = active;
     }
+    returnFocusFallbackRef.current = returnFocusFallback ?? null;
   }
 
   useEffect(() => {
@@ -63,8 +80,12 @@ export function LegacyProjectClaimDialog({
       wasOpenRef.current = false;
       const captured = returnFocusRef.current;
       returnFocusRef.current = null;
+      const preferredFallback = returnFocusFallbackRef.current;
+      returnFocusFallbackRef.current = null;
+      // 状态浮层触发的入口优先回到侧栏状态触发按钮；其余沿用原触发元素或内置兜底。
       const target =
-        captured && captured.isConnected ? captured : claimDialogFocusFallback();
+        preferredFallback?.() ??
+        (captured && captured.isConnected ? captured : claimDialogFocusFallback());
       target?.focus();
       return;
     }
@@ -83,11 +104,14 @@ export function LegacyProjectClaimDialog({
       }
     }
     const dialog = dialogRef.current;
-    // 打开或 busy 变化（按钮被禁用导致焦点掉落）时确保焦点在弹窗内。
-    if (dialog && !dialog.contains(document.activeElement)) {
+    const active = document.activeElement as HTMLElement | null;
+    // 被禁用后焦点掉落在按钮上的情况（busy 或确认失效）同样拉回弹窗容器，绝不落到背景。
+    const activeDisabled = active instanceof HTMLButtonElement && active.disabled;
+    // 打开、busy 或确认失效变化时确保焦点仍在弹窗内。
+    if (dialog && (!active || !dialog.contains(active) || activeDisabled)) {
       dialog.focus();
     }
-  }, [open, busy]);
+  }, [open, busy, confirmDisabled]);
 
   useEffect(() => {
     if (!open) return;
@@ -97,6 +121,10 @@ export function LegacyProjectClaimDialog({
           event.preventDefault();
           event.stopPropagation();
           onCancel();
+        } else {
+          // 提交在途：Escape 绝不关闭弹窗，也不让背景监听接管焦点。
+          event.preventDefault();
+          event.stopPropagation();
         }
         return;
       }
@@ -120,7 +148,8 @@ export function LegacyProjectClaimDialog({
       const first = focusable[0]!;
       const last = focusable[focusable.length - 1]!;
       const active = document.activeElement as HTMLElement | null;
-      if (!active || !dialog.contains(active) || active === dialog) {
+      // 焦点不在弹窗内、停在容器上或停在已禁用按钮上时，Tab 从首个（Shift+Tab 从末个）重新开始。
+      if (!active || !dialog.contains(active) || active === dialog || !focusable.includes(active)) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
         return;
@@ -213,6 +242,21 @@ export function LegacyProjectClaimDialog({
           选择「取消」不会做任何改动。
         </p>
 
+        {targetNotice && !busy && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-2xl border px-3 py-2 text-[11px] leading-relaxed"
+            style={{
+              backgroundColor: 'var(--warn-bg)',
+              color: 'var(--warn-text)',
+              borderColor: 'var(--warn-border)',
+            }}
+          >
+            {targetNotice}
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -242,7 +286,8 @@ export function LegacyProjectClaimDialog({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || confirmDisabled}
+            title={confirmDisabled && !busy ? targetNotice ?? undefined : undefined}
             onClick={onConfirm}
             className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-40"
             style={{

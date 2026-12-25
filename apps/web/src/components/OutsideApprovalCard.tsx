@@ -19,6 +19,8 @@ import { CODE_ACTION_LABELS } from './codePermissionMeta';
 export interface OutsideApprovalCardProps {
   approval: CodeApprovalDto;
   workerOnline: boolean;
+  /** 不可审批时展示的大白话原因（如历史会话所属电脑未就绪）；缺省沿用离线文案。 */
+  blockedHint?: string | null;
   onDecide: (
     approvalId: string,
     decision: OutsideApprovalDecision
@@ -64,6 +66,7 @@ const STATUS_LABEL: Record<
 export function OutsideApprovalCard({
   approval,
   workerOnline,
+  blockedHint = null,
   onDecide,
 }: OutsideApprovalCardProps) {
   const [submitting, setSubmitting] = useState(false);
@@ -254,7 +257,7 @@ export function OutsideApprovalCard({
           <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
             {workerOnline
               ? '本次同意只放行这一次；总是允许仅对当前工作区 + 完全相同操作生效，可随时撤销；不允许只拒绝这次操作，本地文件保持零改动。'
-              : '电脑离线，暂无法处理工作区外操作。'}
+              : blockedHint ?? '电脑离线，暂无法处理工作区外操作。'}
           </div>
         </div>
       )}

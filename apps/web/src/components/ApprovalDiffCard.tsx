@@ -53,12 +53,15 @@ const STATUS_BADGE: Record<
 export interface ApprovalDiffCardProps {
   approval: CodeApprovalDto;
   workerOnline: boolean;
+  /** 不可审批时展示的大白话原因（如历史会话所属电脑未就绪）；缺省沿用离线文案。 */
+  blockedHint?: string | null;
   onDecide: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
 }
 
 export function ApprovalDiffCard({
   approval,
   workerOnline,
+  blockedHint = null,
   onDecide,
 }: ApprovalDiffCardProps) {
   const [submitting, setSubmitting] = useState(false);
@@ -179,7 +182,7 @@ export function ApprovalDiffCard({
           <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
             {workerOnline
               ? '绝不超时自动放行，等待你确认后再改动本地文件'
-              : '电脑离线，暂无法批准或执行'}
+              : blockedHint ?? '电脑离线，暂无法批准或执行'}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             <button

@@ -2284,7 +2284,7 @@ it.each([500, 403, 404] as const)('writes nothing when target session messages r
 
 it('keeps the draft and unread reminder when target session messages fail', async () => {
   const first = ordinaryAttentionEvent('failed', { id: 'msg-draft-open', title: '先打开的失败动态' });
-  const app = setup(recentAttentionSnapshot([first]), '/chat', undefined, undefined, false, undefined, true);
+  const app = setup(recentAttentionSnapshot([first]), '/chat', undefined, undefined, false, undefined, true, { codeProjects: [{ id: 'project', name: '原项目' }] });
   const dialog = await openInbox();
   await waitForInitialCodeMessages(app);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^先打开的失败动态/ }));
