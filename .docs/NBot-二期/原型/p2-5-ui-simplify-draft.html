@@ -1,0 +1,894 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>NBot 二期简化界面、简约视觉与本地助手管理 · 参考草图（D-50 / D-51）</title>
+  <style>
+    * { box-sizing: border-box; }
+    body, h1, h2, h3, h4, p, ul, figure { margin: 0; padding: 0; }
+    body {
+      background: var(--background, light-dark(#f7f8fa, #181a1e));
+      color: var(--foreground, light-dark(#202632, #eceef2));
+      font: 14px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif);
+    }
+    button, input, select { font: inherit; color: inherit; }
+    button, summary { border: 0; padding: 0; background: transparent; }
+    button, label, summary, select { cursor: pointer; -webkit-tap-highlight-color: transparent; user-select: none; }
+    summary { list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    svg { width: 1em; height: 1em; flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .svg-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+    .sr-ctrl {
+      position: absolute; margin: 0; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap;
+    }
+    :where(button, summary, select, a):focus-visible, label:has(input:focus-visible) {
+      outline: 2px solid var(--ring, #0071e3); outline-offset: 2px;
+    }
+
+    /* Draft notice banner */
+    .draft-banner {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+      padding: 8px 12px; margin-bottom: 10px; border-radius: var(--radius, 12px);
+      background: var(--secondary, light-dark(#fff6e5, #352916));
+      border: 1px solid var(--border, light-dark(#f3d299, #6e5021));
+      color: var(--foreground, light-dark(#5c3b08, #f7d9a3));
+      font-size: 12.5px; line-height: 1.45;
+    }
+    .draft-tag {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; font-weight: 650; font-size: 11.5px;
+      background: light-dark(#f59e0b, #d97706); color: #fff; white-space: nowrap;
+    }
+
+    /* External preview controls */
+    .tools {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-bottom: 10px;
+      font-size: 12.5px; font-weight: 550; line-height: 1.25;
+    }
+    .pill-group {
+      display: flex; align-items: center; flex-wrap: wrap; border-radius: 12px; padding: 3px; gap: 2px;
+      background: var(--secondary, light-dark(#e9edf2, #282b32));
+      color: var(--secondary-foreground, inherit);
+    }
+    .tools label {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      min-height: 32px; padding-inline: 10px; border-radius: 9px; white-space: nowrap;
+      transition: background .15s, color .15s;
+    }
+    .tools label:hover { background: var(--accent, light-dark(#f3f6fa, #343942)); color: var(--accent-foreground, inherit); }
+    .tools label:has(:checked) {
+      background: var(--card, light-dark(#fff, #444a53));
+      color: var(--card-foreground, inherit);
+      box-shadow: 0 1px 4px rgb(20 35 58 / .12), inset 0 0 0 1px rgb(120 130 150 / .1);
+    }
+
+    /* Stage & responsive scaling */
+    .stage { position: relative; container-type: inline-size; overflow: auto; scrollbar-width: thin; }
+    .preview:has(#v-dchat:checked, #v-dsplit:checked, #v-dcode:checked, #v-newbot:checked, #v-agents:checked):not(:has(#fit-orig:checked)) .stage {
+      aspect-ratio: 1440 / 860; max-height: 860px; overflow: clip;
+    }
+    .preview:not(:has(#fit-orig:checked)) .desk-frame {
+      position: absolute; top: 0; left: max(0px, 50% - 720px);
+      transform-origin: top left;
+      transform: scale(min(1, tan(atan2(100cqw, 1440px))));
+    }
+    .preview:not(:has(#v-dchat:checked)) .view-dchat,
+    .preview:not(:has(#v-dsplit:checked)) .view-dsplit,
+    .preview:not(:has(#v-dcode:checked)) .view-dcode,
+    .preview:not(:has(#v-newbot:checked)) .view-newbot,
+    .preview:not(:has(#v-agents:checked)) .view-agents,
+    .preview:not(:has(#v-mchat:checked)) .view-mchat,
+    .preview:not(:has(#v-mcode:checked)) .view-mcode,
+    .preview:not(:has(#v-kit:checked)) .view-kit,
+    .preview:has(#v-mchat:checked, #v-mcode:checked, #v-kit:checked) .desk-only { display: none !important; }
+
+    /* Mockup frosted glass surface */
+    .surface {
+      color-scheme: light dark;
+      position: relative; isolation: isolate; overflow: hidden; margin-inline: auto;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      color: var(--nb-text); border-radius: var(--radius, 18px);
+      --nb-bg: linear-gradient(142deg, light-dark(#eef4fd, #0b1324) 0%, light-dark(#f6f8fd, #10182b) 52%, light-dark(#fdf2ef, #1b1332) 100%);
+      --nb-glass: light-dark(rgba(255,255,255,.58), rgba(24,35,60,.52));
+      --nb-glass-strong: light-dark(rgba(255,255,255,.78), rgba(31,45,76,.72));
+      --nb-glass-border: light-dark(rgba(255,255,255,.76), rgba(164,200,255,.17));
+      --nb-surface: light-dark(#ffffff, #141d30);
+      --nb-surface-soft: light-dark(#f6f9fd, #19243b);
+      --nb-text: light-dark(#1a1f2b, #f3f6ff);
+      --nb-sub: light-dark(#526176, #b7c6de);
+      --nb-muted: light-dark(#6b7b92, #8ea2c2);
+      --nb-line: light-dark(rgb(73 95 126 / .12), rgb(190 214 255 / .12));
+      --nb-hover: light-dark(rgb(111 151 202 / .10), rgb(168 202 255 / .10));
+      --nb-sel: light-dark(rgba(0,113,227,.09), rgba(56,148,255,.20));
+      --nb-sel-edge: light-dark(rgba(0,113,227,.26), rgba(110,185,255,.42));
+      --nb-primary: linear-gradient(135deg, #2e87f7 0%, #006be0 62%, #2952e8 100%);
+      --nb-link: light-dark(#005ebd, #8ec5ff);
+      --nb-green: light-dark(#15803d, #4ade80);
+      --nb-green-bg: light-dark(#e6f8ec, #143624);
+      --nb-amber: light-dark(#a14a06, #fbbf24);
+      --nb-amber-bg: light-dark(#fff0db, #422b12);
+      --nb-purple: light-dark(#6d28d9, #c4b5fd);
+      --nb-purple-bg: light-dark(#f3edff, #2c1e4a);
+      --nb-shadow: 0 10px 32px light-dark(rgba(55,78,136,.09), rgba(0,0,0,.42));
+      --nb-float: 0 4px 14px light-dark(rgba(50,78,116,.07), rgba(0,0,0,.26));
+      --nb-shine: inset 0 1px 0 light-dark(rgba(255,255,255,.80), rgba(214,232,255,.13));
+      background:
+        radial-gradient(ellipse 68% 72% at -6% -4%, light-dark(rgb(148 198 255 / .26), rgb(52 132 246 / .30)), transparent 72%),
+        radial-gradient(ellipse 56% 52% at 104% 102%, light-dark(rgb(255 190 176 / .18), rgb(148 92 248 / .26)), transparent 72%),
+        var(--nb-bg);
+      border: 1px solid var(--nb-line);
+    }
+    .preview:has(#t-light:checked) .surface { color-scheme: light; }
+    .preview:has(#t-dark:checked) .surface { color-scheme: dark; }
+
+    /* ==================== MINIMALIST FROSTED GLASS BADGE SYSTEM (D-50) ==================== */
+    .m-av {
+      display: inline-grid; place-items: center; flex: none;
+      width: var(--s, 30px); height: var(--s, 30px);
+      border-radius: calc(var(--s, 30px) * 0.30);
+      background: var(--av-bg, var(--nb-hover));
+      border: 1px solid var(--av-bd, var(--nb-line));
+      color: var(--av-fg, var(--nb-text));
+      box-shadow: inset 0 1px 0 light-dark(rgba(255,255,255,.78), rgba(255,255,255,.12)), 0 2px 6px light-dark(rgba(25,45,85,.06), rgba(0,0,0,.22));
+      transition: background .18s, border-color .18s, color .18s;
+    }
+    .m-av svg { width: 58%; height: 58%; stroke-width: 1.75; }
+    .m-av.brand {
+      --av-bg: linear-gradient(145deg, light-dark(#1e293b, #e8f0ff) 0%, light-dark(#0f172a, #cbd9f7) 100%);
+      --av-bd: light-dark(rgba(15,23,42,.25), rgba(255,255,255,.45));
+      --av-fg: light-dark(#ffffff, #0f172a);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.25), 0 3px 10px light-dark(rgba(15,23,42,.18), rgba(0,0,0,.35));
+    }
+    .m-av.brand svg { width: 64%; height: 64%; }
+    .m-av.brand .accent-dot { fill: light-dark(#38bdf8, #0071e3); stroke: none; }
+
+    .m-av.family { --av-bg: light-dark(rgba(16,163,127,.12), rgba(45,212,191,.16)); --av-bd: light-dark(rgba(16,163,127,.24), rgba(45,212,191,.28)); --av-fg: light-dark(#0f766e, #5eead4); }
+    .m-av.chief  { --av-bg: light-dark(rgba(37,99,235,.11), rgba(96,165,250,.17)); --av-bd: light-dark(rgba(37,99,235,.22), rgba(96,165,250,.30)); --av-fg: light-dark(#1d4ed8, #93c5fd); }
+    .m-av.group  { --av-bg: light-dark(rgba(14,165,233,.11), rgba(56,189,248,.16)); --av-bd: light-dark(rgba(14,165,233,.22), rgba(56,189,248,.28)); --av-fg: light-dark(#0369a1, #7dd3fc); }
+    .m-av.image  { --av-bg: light-dark(rgba(124,58,237,.11), rgba(167,139,250,.17)); --av-bd: light-dark(rgba(124,58,237,.22), rgba(167,139,250,.30)); --av-fg: light-dark(#6d28d9, #c4b5fd); }
+    .m-av.video  { --av-bg: light-dark(rgba(225,29,72,.10), rgba(251,113,133,.16)); --av-bd: light-dark(rgba(225,29,72,.20), rgba(251,113,133,.28)); --av-fg: light-dark(#be123c, #fda4af); }
+    .m-av.lead   { --av-bg: light-dark(rgba(51,65,85,.11), rgba(148,163,184,.18)); --av-bd: light-dark(rgba(51,65,85,.22), rgba(148,163,184,.30)); --av-fg: light-dark(#334155, #e2e8f0); }
+    .m-av.writer { --av-bg: light-dark(rgba(79,70,229,.10), rgba(129,140,248,.17)); --av-bd: light-dark(rgba(79,70,229,.21), rgba(129,140,248,.28)); --av-fg: light-dark(#4338ca, #a5b4fc); }
+    .m-av.guide  { --av-bg: light-dark(rgba(8,145,178,.11), rgba(34,211,238,.16)); --av-bd: light-dark(rgba(8,145,178,.22), rgba(34,211,238,.28)); --av-fg: light-dark(#0e7490, #67e8f9); }
+    .m-av.dev    { --av-bg: light-dark(rgba(22,163,74,.11), rgba(74,222,128,.16)); --av-bd: light-dark(rgba(22,163,74,.22), rgba(74,222,128,.28)); --av-fg: light-dark(#15803d, #86efac); }
+    .m-av.review { --av-bg: light-dark(rgba(217,119,6,.11), rgba(251,191,36,.16)); --av-bd: light-dark(rgba(217,119,6,.22), rgba(251,191,36,.28)); --av-fg: light-dark(#b45309, #fcd34d); }
+    .m-av.food   { --av-bg: light-dark(rgba(234,88,12,.11), rgba(251,146,60,.16)); --av-bd: light-dark(rgba(234,88,12,.22), rgba(251,146,60,.28)); --av-fg: light-dark(#c2410c, #fdba74); }
+    .m-av.leaf   { --av-bg: light-dark(rgba(101,163,13,.11), rgba(163,230,53,.16)); --av-bd: light-dark(rgba(101,163,13,.22), rgba(163,230,53,.28)); --av-fg: light-dark(#4d7c0f, #bef264); }
+
+    /* Glass utilities */
+    .glass {
+      background: var(--nb-glass); border: 1px solid var(--nb-glass-border);
+      box-shadow: var(--nb-shine), var(--nb-float);
+      -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
+    }
+    .glass-strong {
+      background: var(--nb-glass-strong); border: 1px solid var(--nb-glass-border);
+      box-shadow: var(--nb-shine), var(--nb-shadow);
+      -webkit-backdrop-filter: blur(22px) saturate(168%); backdrop-filter: blur(22px) saturate(168%);
+    }
+    .flex { display: flex; align-items: center; }
+    .gap-8 { gap: 8px; }
+    .gap-12 { gap: 12px; }
+    .push { margin-left: auto; }
+    .ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .icon-btn {
+      position: relative; display: inline-flex; align-items: center; justify-content: center;
+      width: 34px; height: 34px; border-radius: 999px; color: var(--nb-sub); font-size: 16px;
+      background: var(--nb-glass); border: 1px solid var(--nb-glass-border); box-shadow: var(--nb-shine);
+    }
+    .icon-btn:hover { background: var(--nb-glass-strong); border-color: var(--nb-sel-edge); color: var(--nb-text); }
+    .badge-dot {
+      position: absolute; top: -3px; right: -3px; min-width: 17px; height: 17px; padding-inline: 4px;
+      border-radius: 999px; background: #f97316; color: #fff; font-size: 10.5px; font-weight: 700;
+      display: grid; place-items: center;
+    }
+    .chip {
+      display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px 5px 7px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 550; color: var(--nb-text);
+      background: var(--nb-glass); border: 1px solid var(--nb-glass-border); box-shadow: var(--nb-shine);
+    }
+    .chip.text-only { padding-inline: 12px; }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; white-space: nowrap;
+    }
+    .status-pill.amber { background: var(--nb-amber-bg); color: var(--nb-amber); }
+    .status-pill.green { background: var(--nb-green-bg); color: var(--nb-green); }
+    .status-pill.purple { background: var(--nb-purple-bg); color: var(--nb-purple); }
+    .status-pill.muted { background: var(--nb-hover); color: var(--nb-sub); }
+    .btn-primary {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+      color: #fff; background: var(--nb-primary); box-shadow: 0 4px 12px rgb(0 113 227 / .20);
+    }
+    .btn-soft {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      color: var(--nb-text); background: var(--nb-hover); border: 1px solid var(--nb-line);
+    }
+    .btn-soft:hover { border-color: var(--nb-sel-edge); background: var(--nb-sel); color: var(--nb-link); }
+
+    /* ==================== KIT SHOWCASE ==================== */
+    .kit-wrap { padding: 24px; display: flex; flex-direction: column; gap: 20px; }
+    .kit-hero { display: grid; grid-template-columns: auto 1fr; gap: 18px; align-items: center; padding: 18px 20px; border-radius: 18px; }
+    .kit-logo-sizes { display: flex; align-items: flex-end; gap: 12px; }
+    .kit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+    .kit-card {
+      padding: 14px; border-radius: 16px; background: var(--nb-glass-strong);
+      border: 1px solid var(--nb-glass-border); box-shadow: var(--nb-shine), var(--nb-float);
+      display: flex; align-items: center; gap: 12px;
+    }
+    .kit-card b { display: block; font-size: 13.5px; }
+    .kit-card small { display: block; font-size: 11.5px; color: var(--nb-sub); }
+
+    /* ==================== DESKTOP SHELL (1440 x 860) ==================== */
+    .desk-frame { width: 1440px; height: 860px; display: flex; flex-direction: column; }
+    .desk-top {
+      height: 56px; flex: none; padding: 0 18px; gap: 14px;
+      background: var(--nb-glass); border-bottom: 1px solid var(--nb-line);
+    }
+    .brand-mark { gap: 9px; font-size: 16px; font-weight: 700; letter-spacing: -.4px; }
+    .nav3 {
+      display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 999px;
+      background: var(--nb-hover); border: 1px solid var(--nb-line);
+    }
+    .nav3 label, .nav3 .nav-btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 14px; border-radius: 999px;
+      font-size: 13px; font-weight: 600; color: var(--nb-sub);
+    }
+    .nav3 .active { background: var(--nb-surface); color: var(--nb-link); box-shadow: 0 2px 8px rgb(20 40 80 / .10); }
+    .context-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px;
+      font-size: 12.5px; color: var(--nb-sub); background: var(--nb-surface); border: 1px solid var(--nb-line);
+    }
+    .context-pill b { color: var(--nb-text); font-weight: 600; }
+    .dot-ok { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; flex: none; }
+    .avatar-me {
+      width: 32px; height: 32px; border-radius: 999px; display: grid; place-items: center;
+      font-size: 12.5px; font-weight: 700; color: var(--nb-link);
+      background: var(--nb-sel); border: 1px solid var(--nb-sel-edge);
+    }
+
+    .desk-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px 1fr; position: relative; }
+    .desk-rail {
+      display: flex; flex-direction: column; gap: 10px; min-height: 0; padding: 14px 12px;
+      background: var(--nb-glass); border-right: 1px solid var(--nb-line);
+    }
+    .rail-new { height: 38px; border-radius: 12px; width: 100%; justify-content: center; font-size: 13px; font-weight: 600; gap: 6px; }
+    .rail-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; scrollbar-width: thin; }
+    .rail-sec-title { display: flex; align-items: center; justify-content: space-between; padding: 0 8px; font-size: 11.5px; font-weight: 600; color: var(--nb-muted); }
+    .rail-item {
+      display: flex; align-items: center; gap: 10px; padding: 8px 9px; border-radius: 13px;
+      border: 1px solid transparent;
+    }
+    .rail-item:hover { background: var(--nb-hover); }
+    .rail-item.is-active { background: var(--nb-sel); border-color: var(--nb-sel-edge); }
+    .rail-meta { min-width: 0; flex: 1; display: grid; gap: 1px; }
+    .rail-meta b { font-size: 13px; font-weight: 600; line-height: 1.3; }
+    .rail-meta small { font-size: 11.5px; color: var(--nb-muted); line-height: 1.3; }
+    .rail-badge { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--nb-amber-bg); color: var(--nb-amber); }
+
+    .work-group { border-top: 1px solid var(--nb-line); padding-top: 8px; }
+    .work-group summary { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; color: var(--nb-sub); }
+    .work-group summary:hover { background: var(--nb-hover); }
+    .work-group summary .chev { transition: transform .15s; font-size: 13px; color: var(--nb-muted); }
+    .work-group[open] summary .chev { transform: rotate(90deg); }
+    .work-group-list { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
+
+    .rail-foot { border-top: 1px solid var(--nb-line); padding-top: 10px; display: flex; gap: 6px; }
+    .rail-foot-btn {
+      flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 34px; border-radius: 11px; font-size: 12px; font-weight: 550; color: var(--nb-sub);
+      background: var(--nb-hover); border: 1px solid transparent;
+    }
+    .rail-foot-btn:hover { background: var(--nb-sel); border-color: var(--nb-sel-edge); color: var(--nb-link); }
+
+    .desk-main { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 18px 28px 20px; overflow-y: auto; }
+    .view-dchat:not(:has(#dc-overview:checked)) .pane-overview,
+    .view-dchat:not(:has(#dc-family:checked)) .pane-family,
+    .view-dchat:not(:has(#dc-lead:checked)) .pane-lead { display: none; }
+
+    .overview-wrap { margin: auto; width: min(760px, 100%); display: flex; flex-direction: column; gap: 18px; }
+    .overview-hero { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+    .overview-hero h1 { font-size: 24px; font-weight: 700; letter-spacing: -.4px; }
+    .overview-hero p { font-size: 13.5px; color: var(--nb-sub); }
+    .composer-box { border-radius: 24px; padding: 14px 16px 12px; display: flex; flex-direction: column; gap: 10px; }
+    .composer-input-row { display: flex; align-items: center; gap: 10px; min-height: 34px; font-size: 14.5px; color: var(--nb-muted); }
+    .composer-foot { display: flex; align-items: center; gap: 8px; }
+    .composer-send { margin-left: auto; width: 34px; height: 34px; border-radius: 999px; background: var(--nb-primary); color: #fff; display: grid; place-items: center; }
+    .quick-bots { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; }
+
+    .active-strip {
+      border-radius: 16px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+      background: var(--nb-surface); border: 1px solid var(--nb-line); box-shadow: var(--nb-float);
+    }
+    .active-strip-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 650; color: var(--nb-sub); }
+    .active-task-row {
+      display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 12px;
+      background: var(--nb-surface-soft); border: 1px solid var(--nb-line);
+    }
+    .active-task-row .meta { min-width: 0; flex: 1; }
+    .active-task-row .meta b { display: block; font-size: 13px; }
+    .active-task-row .meta small { display: block; font-size: 12px; color: var(--nb-sub); }
+    .view-dchat:not(:has(#dc-has-active:checked)) .active-strip { display: none; }
+    .calm-tip { display: none; text-align: center; font-size: 12.5px; color: var(--nb-muted); padding: 10px; border-radius: 12px; border: 1px dashed var(--nb-line); }
+    .view-dchat:not(:has(#dc-has-active:checked)) .calm-tip { display: block; }
+
+    /* Conversation pane */
+    .conv-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .conv-head { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--nb-line); }
+    .conv-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 0; display: flex; flex-direction: column; gap: 16px; width: min(820px, 100%); margin-inline: auto; }
+    .msg { display: flex; flex-direction: column; gap: 6px; max-width: 84%; }
+    .msg.mine { align-self: flex-end; align-items: flex-end; }
+    .msg-who { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--nb-sub); }
+    .bubble { padding: 12px 16px; border-radius: 16px; font-size: 13.5px; line-height: 1.65; background: var(--nb-surface); border: 1px solid var(--nb-line); box-shadow: var(--nb-float); }
+    .msg.mine .bubble { background: light-dark(#0067d6, #1458a6); color: #fff; border-color: transparent; }
+    .work-card { margin-top: 8px; padding: 11px 13px; border-radius: 13px; background: var(--nb-surface-soft); border: 1px solid var(--nb-sel-edge); display: flex; flex-direction: column; gap: 8px; }
+    .work-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .queue-bar { width: min(820px, 100%); margin: 0 auto 8px; padding: 8px 12px; border-radius: 14px; background: var(--nb-surface); border: 1px solid var(--nb-sel-edge); display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+    .pulse { width: 8px; height: 8px; border-radius: 50%; background: #0071e3; box-shadow: 0 0 0 4px rgba(0,113,227,.18); flex: none; }
+    .conv-composer { width: min(820px, 100%); margin: 0 auto; }
+
+    /* Drawers */
+    .drawer-backdrop { display: none; position: absolute; inset: 0; z-index: 20; background: rgb(10 18 34 / .24); justify-content: flex-end; padding: 12px; }
+    .drawer-backdrop > label.close-bg { position: absolute; inset: 0; }
+    .drawer-panel {
+      position: relative; z-index: 2; width: 380px; max-width: 92%; height: 100%;
+      border-radius: 20px; padding: 18px; background: var(--nb-surface);
+      border: 1px solid var(--nb-line); box-shadow: var(--nb-shadow);
+      display: flex; flex-direction: column; gap: 14px; overflow-y: auto;
+    }
+    .drawer-head { display: flex; align-items: center; justify-content: space-between; }
+    .drawer-head h3 { font-size: 15.5px; font-weight: 700; }
+    .drawer-card { padding: 12px; border-radius: 14px; background: var(--nb-surface-soft); border: 1px solid var(--nb-line); display: flex; flex-direction: column; gap: 7px; font-size: 12.5px; }
+    .view-dchat:has(#d-notify:checked) .drawer-notify,
+    .view-dchat:has(#d-memory:checked) .drawer-memory,
+    .view-dchat:has(#d-settings:checked) .drawer-settings { display: flex; }
+
+    /* Split & Code */
+    .split-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 14px 16px; }
+    .split-pane { min-width: 0; min-height: 0; border-radius: 18px; padding: 14px 16px; display: flex; flex-direction: column; background: var(--nb-glass-strong); border: 1px solid var(--nb-glass-border); box-shadow: var(--nb-shadow); }
+    .split-pane-head { display: flex; align-items: center; gap: 9px; padding-bottom: 10px; border-bottom: 1px solid var(--nb-line); }
+    .split-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 0; display: flex; flex-direction: column; gap: 12px; }
+    .code-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px 1fr auto; position: relative; }
+    .code-inspector { width: 320px; padding: 14px; border-left: 1px solid var(--nb-line); background: var(--nb-glass); display: none; flex-direction: column; gap: 12px; overflow-y: auto; }
+    .view-dcode:has(#code-insp:checked) .code-inspector { display: flex; }
+    .tool-fold { border-radius: 12px; border: 1px solid var(--nb-line); background: var(--nb-surface-soft); overflow: hidden; }
+    .tool-fold summary { padding: 8px 12px; font-size: 12.5px; font-weight: 600; color: var(--nb-sub); display: flex; align-items: center; gap: 8px; }
+    .tool-fold .code-pre { padding: 10px 12px; border-top: 1px solid var(--nb-line); font-family: var(--font-mono, ui-monospace, Consolas, monospace); font-size: 12px; line-height: 1.55; white-space: pre-wrap; color: var(--nb-text); }
+    .diff-add { color: var(--nb-green); }
+    .diff-del { color: light-dark(#c81e1e, #fca5a5); }
+
+    /* ==================== NEW BOT 5-AVATAR RECOMMENDATION (D-50) ==================== */
+    .center-sheet {
+      margin: auto; width: min(760px, 100%); border-radius: 22px; padding: 24px 26px;
+      background: var(--nb-surface); border: 1px solid var(--nb-line); box-shadow: var(--nb-shadow);
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .field-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 12px; font-weight: 600; color: var(--nb-sub); }
+    .field-box {
+      padding: 9px 12px; border-radius: 12px; font-size: 13.5px;
+      background: var(--nb-surface-soft); border: 1px solid var(--nb-line);
+    }
+    .rec5-row { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+    .rec5-card {
+      display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 8px;
+      border-radius: 15px; background: var(--nb-surface-soft); border: 1.5px solid var(--nb-line);
+      font-size: 12px; color: var(--nb-sub);
+    }
+    .rec5-card:has(:checked) { background: var(--nb-sel); border-color: var(--nb-sel-edge); color: var(--nb-link); font-weight: 650; }
+    .fold-panel {
+      border-radius: 14px; border: 1px solid var(--nb-line); background: var(--nb-surface-soft); padding: 10px 14px;
+    }
+    .fold-panel summary { font-size: 12.5px; font-weight: 600; color: var(--nb-text); display: flex; align-items: center; gap: 8px; }
+
+    /* ==================== SETTINGS: LOCAL CODING AGENTS (D-51) ==================== */
+    .agents-wrap {
+      width: min(1040px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 14px;
+    }
+    .agent-group {
+      border-radius: 18px; padding: 14px 16px; background: var(--nb-surface);
+      border: 1px solid var(--nb-line); box-shadow: var(--nb-float);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .agent-row {
+      display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 13px;
+      background: var(--nb-surface-soft); border: 1px solid var(--nb-line);
+    }
+    .agent-row .meta { min-width: 0; flex: 1; }
+    .agent-row .meta b { font-size: 13.5px; }
+    .agent-row .meta small { display: block; font-size: 12px; color: var(--nb-sub); }
+    .view-agents:has(#host-home:checked) .office-only { display: none; }
+    .view-agents:not(:has(#host-home:checked)) .home-only { display: none; }
+
+    /* ==================== MOBILE FRAMES ==================== */
+    .phone-frame { width: 390px; height: 820px; display: flex; flex-direction: column; zoom: min(1, tan(atan2(100cqw, 390px))); }
+    .m-top { height: 58px; flex: none; padding: 12px 16px 8px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--nb-line); background: var(--nb-glass); }
+    .m-top h2 { font-size: 19px; font-weight: 700; letter-spacing: -.4px; }
+    .m-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 14px 16px; display: flex; flex-direction: column; gap: 12px; scrollbar-width: none; }
+    .m-tabbar { flex: none; margin: 0 14px 14px; padding: 5px; border-radius: 24px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+    .m-tab { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 48px; border-radius: 19px; font-size: 11.5px; font-weight: 600; color: var(--nb-sub); }
+    .m-tab.active { background: var(--nb-sel); color: var(--nb-link); }
+    .m-tab svg { font-size: 19px; }
+    .mc-home-view, .mc-thread-view { display: flex; flex-direction: column; height: 100%; }
+    .view-mchat:not(:has(#mc-home:checked)) .mc-home-view,
+    .view-mchat:not(:has(#mc-thread:checked)) .mc-thread-view { display: none; }
+    .view-mchat:has(#mc-bell:checked) .mc-bell-sheet { display: flex; }
+    .m-sheet { display: none; position: absolute; inset: 0; z-index: 15; background: rgb(10 18 34 / .32); flex-direction: column; justify-content: flex-end; }
+    .m-sheet > label.close-bg { flex: 1; }
+    .m-sheet-body { background: var(--nb-surface); border-radius: 24px 24px 0 0; padding: 18px 16px 24px; display: flex; flex-direction: column; gap: 12px; max-height: 75%; overflow-y: auto; box-shadow: 0 -10px 30px rgb(0 0 0 / .22); }
+  </style>
+</head>
+<body>
+
+<svg class="svg-defs" aria-hidden="true">
+  <defs>
+    <symbol id="ic-brand" viewBox="0 0 24 24"><path d="M6.2 18.2V5.8L17.8 18.2V10.5" stroke-width="2.2"/><circle class="accent-dot" cx="17.8" cy="6.2" r="2.1"/></symbol>
+    <symbol id="ic-family" viewBox="0 0 24 24"><path d="M4.5 11.2 12 4.8l7.5 6.4"/><path d="M6.8 10.2v8.2a1.4 1.4 0 0 0 1.4 1.4h7.6a1.4 1.4 0 0 0 1.4-1.4v-8.2"/><path d="M10.2 19.8v-4.2a1.8 1.8 0 0 1 3.6 0v4.2"/></symbol>
+    <symbol id="ic-chief" viewBox="0 0 24 24"><path d="M12 3.8 14.3 9.7 20.2 12 14.3 14.3 12 20.2 9.7 14.3 3.8 12 9.7 9.7Z"/></symbol>
+    <symbol id="ic-group" viewBox="0 0 24 24"><circle cx="9.2" cy="9.5" r="3.1"/><path d="M4.2 18.6a5 5 0 0 1 10 0"/><circle cx="16.2" cy="10.4" r="2.4"/><path d="M15.4 18.6h4.4a3.6 3.6 0 0 0-3.6-3.6c-.7 0-1.3.2-1.8.5"/></symbol>
+    <symbol id="ic-image" viewBox="0 0 24 24"><rect x="4" y="4.8" width="16" height="14.4" rx="3.2"/><circle cx="9.2" cy="9.6" r="1.4"/><path d="m5.6 17.2 4.6-4.4a1.4 1.4 0 0 1 2 0l2.1 2 1.6-1.5a1.4 1.4 0 0 1 2 0l1.9 2"/></symbol>
+    <symbol id="ic-video" viewBox="0 0 24 24"><rect x="4" y="5.2" width="16" height="13.6" rx="3.4"/><path d="m10.4 9.5 4.6 2.5-4.6 2.5Z"/></symbol>
+    <symbol id="ic-lead" viewBox="0 0 24 24"><circle cx="12" cy="6.2" r="2.3"/><circle cx="6.8" cy="17.4" r="2.1"/><circle cx="17.2" cy="17.4" r="2.1"/><path d="M12 8.5v3.2m0 0-4.2 3.8m4.2-3.8 4.2 3.8"/></symbol>
+    <symbol id="ic-writer" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="16" rx="3"/><path d="M8.8 9.2h6.4M8.8 13h3.2"/><path d="m13.2 15.6 1.5 1.5 3-3.2"/></symbol>
+    <symbol id="ic-guide" viewBox="0 0 24 24"><path d="m12 4.4 7.6 4.2-7.6 4.2-7.6-4.2Z"/><path d="m4.4 12.6 7.6 4.2 7.6-4.2"/><path d="m4.4 16.4 7.6 4.2 7.6-4.2"/></symbol>
+    <symbol id="ic-dev" viewBox="0 0 24 24"><path d="m8.2 8.4-3.8 3.6 3.8 3.6"/><path d="m15.8 8.4 3.8 3.6-3.8 3.6"/><path d="m13.2 6.8-2.4 10.4"/></symbol>
+    <symbol id="ic-review" viewBox="0 0 24 24"><path d="M12 4.2 18.8 7v4.9c0 4.2-2.9 7.2-6.8 8.3-3.9-1.1-6.8-4.1-6.8-8.3V7Z"/><path d="m9.2 12.2 2 2 3.8-4"/></symbol>
+    <symbol id="ic-food" viewBox="0 0 24 24"><path d="M4.5 13h15a7.5 7.5 0 0 1-15 0Z"/><path d="M9 9.5c0-1.3.9-1.8.9-3M14.5 9.5c0-1.3.9-1.8.9-3"/></symbol>
+    <symbol id="ic-leaf" viewBox="0 0 24 24"><path d="M19 5c-6.5 0-12 3.6-12 10.5 0 1.4.4 2.5 1.2 3.3 1.4.3 2.8.2 4.1-.2 5-1.5 7-6.2 6.7-13.6Z"/><path d="M7 18.5c2.2-3.2 5.2-5.8 8.5-7.5"/></symbol>
+  </defs>
+</svg>
+
+<div class="preview">
+  <div class="draft-banner">
+    <span class="draft-tag">讨论草图 · 非正式需求或设计（D-50 / D-51 参考）</span>
+    <span>本文件已存至仓库 <code>.docs/NBot-二期/原型/p2-5-ui-simplify-draft.html</code>，供阶段 2 方案设计员（<code>wf-design</code>）细化正式视觉规范与完整原型时对照，不替代正式设计，也不覆盖既有 <code>p2-4</code> 原型。</span>
+  </div>
+
+  <div class="tools">
+    <div class="pill-group" role="radiogroup" aria-label="预览视图">
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-dchat" checked>桌面 Chat</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-dsplit">桌面并排</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-dcode">桌面 Code</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-newbot">建 Bot · 5 头像推荐</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-agents">设置 · 本地编程助手</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-mchat">手机 Chat</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-mcode">手机 Code</label>
+      <label><input class="sr-ctrl" type="radio" name="view" id="v-kit">Logo &amp; 头像一览</label>
+    </div>
+    <div class="pill-group" role="radiogroup" aria-label="浅深主题">
+      <label><input class="sr-ctrl" type="radio" name="theme" id="t-sys" checked>跟随系统</label>
+      <label><input class="sr-ctrl" type="radio" name="theme" id="t-light">浅色</label>
+      <label><input class="sr-ctrl" type="radio" name="theme" id="t-dark">深色</label>
+    </div>
+    <div class="pill-group desk-only" role="radiogroup" aria-label="缩放">
+      <label><input class="sr-ctrl" type="radio" name="fit" id="fit-auto" checked>适应宽度</label>
+      <label><input class="sr-ctrl" type="radio" name="fit" id="fit-orig">1:1</label>
+    </div>
+  </div>
+
+  <div class="stage">
+    <!-- ==================== 0. FULL LOGO & AVATAR KIT ==================== -->
+    <div class="surface view-kit">
+      <div class="kit-wrap">
+        <div class="glass-strong kit-hero">
+          <div class="kit-logo-sizes">
+            <span class="m-av brand" style="--s:56px"><svg><use href="#ic-brand"/></svg></span>
+            <span class="m-av brand" style="--s:38px"><svg><use href="#ic-brand"/></svg></span>
+            <span class="m-av brand" style="--s:26px"><svg><use href="#ic-brand"/></svg></span>
+          </div>
+          <div>
+            <h2 style="font-size:18px;margin-bottom:4px">NBot 简约几何标志（D-50 方向参考）</h2>
+            <p style="font-size:13px;color:var(--nb-sub)">去卡通与高饱和渐变，以「N 字母折线 + 右上角微光节点」在桌面图标、顶栏和浅深主题下保持清晰可辨。</p>
+          </div>
+        </div>
+        <div>
+          <h3 style="font-size:13px;color:var(--nb-sub);margin-bottom:10px">内置 Bot 柔光玻璃徽章头像参考（已确认方案 A）</h3>
+          <div class="kit-grid">
+            <div class="kit-card"><span class="m-av family" style="--s:40px"><svg><use href="#ic-family"/></svg></span><div><b>家庭管家</b><small>柔和屋檐与门拱</small></div></div>
+            <div class="kit-card"><span class="m-av chief" style="--s:40px"><svg><use href="#ic-chief"/></svg></span><div><b>大总管</b><small>四向星枢</small></div></div>
+            <div class="kit-card"><span class="m-av group" style="--s:40px"><svg><use href="#ic-group"/></svg></span><div><b>家庭群聊</b><small>双人简影</small></div></div>
+            <div class="kit-card"><span class="m-av image" style="--s:40px"><svg><use href="#ic-image"/></svg></span><div><b>生图 Bot</b><small>极简画框与地平线</small></div></div>
+            <div class="kit-card"><span class="m-av video" style="--s:40px"><svg><use href="#ic-video"/></svg></span><div><b>视频 Bot</b><small>圆角画幅与播放棱</small></div></div>
+            <div class="kit-card"><span class="m-av lead" style="--s:40px"><svg><use href="#ic-lead"/></svg></span><div><b>研发主管</b><small>主控派发节点</small></div></div>
+            <div class="kit-card"><span class="m-av writer" style="--s:40px"><svg><use href="#ic-writer"/></svg></span><div><b>需求澄清员</b><small>核对清单文档</small></div></div>
+            <div class="kit-card"><span class="m-av guide" style="--s:40px"><svg><use href="#ic-guide"/></svg></span><div><b>方案设计员</b><small>多层架构叠片</small></div></div>
+            <div class="kit-card"><span class="m-av dev" style="--s:40px"><svg><use href="#ic-dev"/></svg></span><div><b>开发工程师</b><small>极简代码尖括号</small></div></div>
+            <div class="kit-card"><span class="m-av review" style="--s:40px"><svg><use href="#ic-review"/></svg></span><div><b>代码审查员</b><small>极简盾牌与勾选</small></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 1. DESKTOP CHAT ==================== -->
+    <div class="surface desk-frame view-dchat">
+      <input class="sr-ctrl" type="radio" name="dchat-pane" id="dc-overview" checked>
+      <input class="sr-ctrl" type="radio" name="dchat-pane" id="dc-family">
+      <input class="sr-ctrl" type="radio" name="dchat-pane" id="dc-lead">
+      <input class="sr-ctrl" type="checkbox" id="dc-has-active" checked>
+      <input class="sr-ctrl" type="checkbox" id="d-notify">
+      <input class="sr-ctrl" type="checkbox" id="d-memory">
+      <input class="sr-ctrl" type="checkbox" id="d-settings">
+
+      <header class="desk-top flex">
+        <div class="brand-mark flex"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><span>NBot</span></div>
+        <nav class="nav3"><span class="nav-btn active">Chat</span><label class="nav-btn" for="v-dcode">Code</label><label class="nav-btn" for="v-agents">设置</label></nav>
+        <label class="chip text-only push" for="v-dsplit">双会话并排</label>
+        <label class="chip text-only" for="v-newbot">+ 新建 Bot</label>
+        <label class="chip text-only" for="dc-has-active"><span class="dot-ok"></span>模拟：有待办</label>
+        <label class="icon-btn" for="d-notify" title="需要你与提醒">
+          <svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          <span class="badge-dot">2</span>
+        </label>
+        <div class="avatar-me">主</div>
+      </header>
+
+      <div class="desk-body">
+        <aside class="desk-rail">
+          <label class="btn-primary rail-new" for="dc-overview"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新对话 / 总览</label>
+          <div class="rail-scroll">
+            <div>
+              <div class="rail-sec-title"><span>置顶</span></div>
+              <label class="rail-item" for="dc-family"><span class="m-av family" style="--s:30px"><svg><use href="#ic-family"/></svg></span><div class="rail-meta"><b class="ell">家庭管家</b><small class="ell">周末场馆与天气已查好</small></div></label>
+            </div>
+            <div>
+              <div class="rail-sec-title"><span>最近会话</span></div>
+              <label class="rail-item" for="dc-family"><span class="m-av group" style="--s:30px"><svg><use href="#ic-group"/></svg></span><div class="rail-meta"><b class="ell">周末露营清单（家庭群）</b><small class="ell">妈妈：记得带折叠椅</small></div></label>
+              <label class="rail-item" for="dc-family"><span class="m-av image" style="--s:30px"><svg><use href="#ic-image"/></svg></span><div class="rail-meta"><b class="ell">生图 Bot</b><small class="ell">已优化 2 版提示词</small></div></label>
+              <label class="rail-item" for="dc-family"><span class="m-av video" style="--s:30px"><svg><use href="#ic-video"/></svg></span><div class="rail-meta"><b class="ell">视频 Bot</b><small class="ell">等确认镜头节奏</small></div></label>
+            </div>
+            <details class="work-group">
+              <summary><svg class="chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg><span>工作助手（已开启 2 个）</span><span class="rail-badge push">1 待审</span></summary>
+              <div class="work-group-list">
+                <label class="rail-item" for="dc-lead"><span class="m-av lead" style="--s:30px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b class="ell">研发主管 · NBot</b><small class="ell">1 项待审批 · 直达主聊天</small></div><span class="rail-badge">待审</span></label>
+                <label class="rail-item" for="dc-lead"><span class="m-av writer" style="--s:30px"><svg><use href="#ic-writer"/></svg></span><div class="rail-meta"><b class="ell">需求澄清员 · NBot</b><small class="ell">D-50 / D-51 已定稿</small></div></label>
+              </div>
+            </details>
+          </div>
+          <div class="rail-foot">
+            <label class="rail-foot-btn" for="d-memory">记忆状态</label>
+            <label class="rail-foot-btn" for="d-settings">设置</label>
+          </div>
+        </aside>
+
+        <main class="desk-main">
+          <div class="overview-wrap pane-overview">
+            <div class="overview-hero">
+              <span class="m-av brand" style="--s:44px"><svg><use href="#ic-brand"/></svg></span>
+              <h1>今天想聊点什么，或交代什么事？</h1>
+              <p>写完直接发送；无需先选电脑、项目、工作流或模型，需要时再切换。</p>
+            </div>
+            <div class="glass-strong composer-box">
+              <div class="composer-input-row">输入问题、粘贴链接、发语音，或用 @ 指定助手…</div>
+              <div class="composer-foot">
+                <span class="btn-soft">附件 / 图片</span><span class="btn-soft">语音</span><span class="btn-soft">@ 选择助手</span>
+                <label class="composer-send" for="dc-family"><svg viewBox="0 0 24 24"><path d="m5 12 7-7 7 7M12 19V5"/></svg></label>
+              </div>
+            </div>
+            <div class="quick-bots">
+              <label class="chip" for="dc-family"><span class="m-av family" style="--s:22px"><svg><use href="#ic-family"/></svg></span>家庭管家</label>
+              <label class="chip" for="dc-family"><span class="m-av chief" style="--s:22px"><svg><use href="#ic-chief"/></svg></span>大总管</label>
+              <label class="chip" for="dc-family"><span class="m-av image" style="--s:22px"><svg><use href="#ic-image"/></svg></span>生图 Bot</label>
+              <label class="chip" for="dc-family"><span class="m-av video" style="--s:22px"><svg><use href="#ic-video"/></svg></span>视频 Bot</label>
+              <label class="chip" for="dc-lead"><span class="m-av lead" style="--s:22px"><svg><use href="#ic-lead"/></svg></span>研发主管（工作）</label>
+            </div>
+            <div class="active-strip">
+              <div class="active-strip-head"><span>需要你 / 活动任务（有事才出现）</span><span style="color:var(--nb-muted);font-weight:450">全部处理完自动隐藏</span></div>
+              <div class="active-task-row">
+                <span class="m-av lead" style="--s:30px"><svg><use href="#ic-lead"/></svg></span>
+                <div class="meta"><b>NBot · 研发主管 · 审批读取构建缓存目录</b><small>等待主人批准 · 2 分钟前</small></div>
+                <span class="status-pill amber">待审批</span>
+                <label class="btn-primary" for="dc-lead">直接处理</label>
+                <label class="btn-soft" for="v-dcode">去 Code</label>
+              </div>
+            </div>
+            <div class="calm-tip">当前没有待审批、待回答或后台运行中的任务，首页自动保持清爽。</div>
+          </div>
+
+          <div class="conv-pane pane-family">
+            <div class="conv-head">
+              <span class="m-av family" style="--s:32px"><svg><use href="#ic-family"/></svg></span>
+              <div class="rail-meta"><b>家庭管家</b><small>云端可用 · 仅读取家庭共享与本人记忆</small></div>
+              <label class="btn-soft push" for="v-dsplit">并排打开工作会话</label>
+              <label class="btn-soft" for="dc-overview">返回总览</label>
+            </div>
+            <div class="conv-scroll">
+              <div class="msg mine"><div class="bubble">帮我读一下科技馆周末预约通知，顺便看周六天气，排个轻松点的半天行程。</div></div>
+              <div class="msg"><div class="msg-who"><span class="m-av family" style="--s:22px"><svg><use href="#ic-family"/></svg></span><span>家庭管家 · 正在回复中…</span></div><div class="bubble">已查到周六多云 16°C～22°C；科技馆儿童区 09:30 开馆，正在按家庭习惯整理时间表…</div></div>
+            </div>
+            <div class="queue-bar"><span class="pulse"></span><span class="ell"><b>排队中（1）</b>：对了，顺便查一下馆内有没有母婴室和轮椅租借</span><span class="btn-soft push">立即插话</span><span class="btn-soft">停止本轮</span></div>
+            <div class="glass-strong composer-box conv-composer"><div class="composer-input-row">回复进行中仍可继续输入，发送后自动排队…</div><div class="composer-foot"><span class="btn-soft">附件</span><span class="btn-soft">语音</span><span class="composer-send"><svg viewBox="0 0 24 24"><path d="m5 12 7-7 7 7M12 19V5"/></svg></span></div></div>
+          </div>
+
+          <div class="conv-pane pane-lead">
+            <div class="conv-head">
+              <span class="m-av lead" style="--s:32px"><svg><use href="#ic-lead"/></svg></span>
+              <div class="rail-meta"><b>研发主管 · NBot（与 Code 共用主聊天）</b><small>仅主人可见 · 与家庭完全隔离</small></div>
+              <label class="btn-soft push" for="v-dcode">去 Code 看详情</label>
+              <label class="btn-soft" for="dc-overview">返回总览</label>
+            </div>
+            <div class="conv-scroll">
+              <div class="msg mine"><div class="bubble">帮我把二期 Chat 侧栏改成默认折叠工作助手，跑完类型检查汇报。</div></div>
+              <div class="msg">
+                <div class="msg-who"><span class="m-av lead" style="--s:22px"><svg><use href="#ic-lead"/></svg></span><span>研发主管</span></div>
+                <div class="bubble">有一项工作区外缓存读取待确认：
+                  <div class="work-card">
+                    <div class="flex gap-8"><b>审批：允许本次读取构建缓存目录</b><span class="status-pill amber push">待审批</span></div>
+                    <div class="work-card-actions"><span class="btn-primary">本次批准</span><span class="btn-soft">拒绝</span><label class="btn-soft" for="v-dcode">在 Code 查看完整命令与 Diff</label></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <div class="drawer-backdrop drawer-notify"><label class="close-bg" for="d-notify"></label><div class="drawer-panel"><div class="drawer-head"><h3>需要你（2）</h3><label class="icon-btn" for="d-notify">✕</label></div><div class="drawer-card"><div class="flex gap-8"><span class="m-av lead" style="--s:24px"><svg><use href="#ic-lead"/></svg></span><b>研发主管 · 待审批</b><span class="status-pill amber push">审批</span></div><p>允许读取构建缓存目录，两端同步生效。</p></div></div></div>
+        <div class="drawer-backdrop drawer-memory"><label class="close-bg" for="d-memory"></label><div class="drawer-panel"><div class="drawer-head"><h3>长期记忆状态（Hindsight）</h3><label class="icon-btn" for="d-memory">✕</label></div><div class="drawer-card"><div class="flex gap-8"><b>最近整理：今天 03:00</b><span class="status-pill green push">正常</span></div><p>本次新增 2 条家庭偏好、合并 1 条重复记录；30 天内可撤销或恢复。</p><div class="flex gap-8"><span class="btn-soft">查看变更与原话</span><span class="btn-soft">撤销本次整理</span></div></div></div></div>
+        <div class="drawer-backdrop drawer-settings"><label class="close-bg" for="d-settings"></label><div class="drawer-panel"><div class="drawer-head"><h3>设置</h3><label class="icon-btn" for="d-settings">✕</label></div><label class="drawer-card" for="v-agents"><b>本地编程助手（D-51） →</b><p>按电脑查看已安装/未安装、重扫、停用、自定义路径与自定义 ACP/CLI 助手</p></label><div class="drawer-card"><b>模型与中转服务</b><p>自定义 URL / API Key、聊天/生图/视频/语音模型</p></div><div class="drawer-card"><b>Chat 工作助手开关（D-49）</b><p>逐个控制哪些 Code Bot 在 Chat 显示及提醒规则</p></div></div></div>
+      </div>
+    </div>
+
+    <!-- ==================== 2. DESKTOP SPLIT ==================== -->
+    <div class="surface desk-frame view-dsplit">
+      <header class="desk-top flex">
+        <div class="brand-mark flex"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><span>NBot</span></div>
+        <nav class="nav3"><label class="nav-btn active" for="v-dchat">Chat</label><label class="nav-btn" for="v-dcode">Code</label><label class="nav-btn" for="v-agents">设置</label></nav>
+        <div class="context-pill"><span class="dot-ok"></span><span>桌面并排：<b>最多 2 个独立会话</b>（独立上下文，不自动合并记忆）</span></div>
+        <label class="chip text-only push" for="v-dchat">退出并排</label>
+        <div class="avatar-me">主</div>
+      </header>
+      <div class="split-grid">
+        <section class="split-pane">
+          <div class="split-pane-head"><span class="m-av family" style="--s:28px"><svg><use href="#ic-family"/></svg></span><div class="rail-meta"><b>家庭管家</b><small>家庭分区 · 独立历史</small></div><span class="status-pill green">云端在线</span></div>
+          <div class="split-scroll"><div class="msg mine"><div class="bubble">周六科技馆行程加上东门地库入口。</div></div><div class="msg"><div class="bubble">已更新，周五晚 20:00 手机提醒带预约码与水壶。</div></div></div>
+        </section>
+        <section class="split-pane">
+          <div class="split-pane-head"><span class="m-av lead" style="--s:28px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b>研发主管 · NBot</b><small>工作分区 · 与 Code 同步</small></div><label class="btn-soft" for="v-dcode">进 Code</label></div>
+          <div class="split-scroll"><div class="msg mine"><div class="bubble">先出简化导航与本地助手扫描的验收清单。</div></div><div class="msg"><div class="bubble">已派发处理，待审批 1 项可在下方直接批准。</div></div></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ==================== 3. DESKTOP CODE ==================== -->
+    <div class="surface desk-frame view-dcode">
+      <input class="sr-ctrl" type="checkbox" id="code-insp" checked>
+      <header class="desk-top flex">
+        <div class="brand-mark flex"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><span>NBot</span></div>
+        <nav class="nav3"><label class="nav-btn" for="v-dchat">Chat</label><span class="nav-btn active">Code</span><label class="nav-btn" for="v-agents">设置</label></nav>
+        <div class="context-pill"><span class="dot-ok"></span><span>办公室电脑</span> / <b>NBot</b> / <span>feat/ui-simplify</span></div>
+        <label class="chip text-only push" for="code-insp">右侧详情（审批 / 工作树 / 改动）</label>
+        <div class="avatar-me">主</div>
+      </header>
+      <div class="code-body">
+        <aside class="desk-rail">
+          <div class="rail-sec-title"><span>项目团队（仅列已安装且启用助手）</span></div>
+          <div class="rail-scroll">
+            <div class="rail-item is-active"><span class="m-av lead" style="--s:30px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b>研发主管</b><small>Codex · 同步到 Chat</small></div><span class="rail-badge">1</span></div>
+            <div class="rail-item"><span class="m-av dev" style="--s:30px"><svg><use href="#ic-dev"/></svg></span><div class="rail-meta"><b>开发工程师</b><small>Claude Code · 运行中</small></div></div>
+            <div class="rail-item"><span class="m-av review" style="--s:30px"><svg><use href="#ic-review"/></svg></span><div class="rail-meta"><b>代码审查员</b><small>Codex · 只读锁定</small></div></div>
+          </div>
+          <div class="rail-foot"><label class="rail-foot-btn" for="v-agents">管理本地助手</label></div>
+        </aside>
+        <main class="desk-main">
+          <div class="conv-head"><span class="m-av lead" style="--s:32px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b>研发主管 · NBot 主聊天</b><small>工作树：C:\liuyx\workSpace\NBot（指定与实际一致 ✓）</small></div><span class="status-pill green push">执行中</span></div>
+          <div class="conv-scroll">
+            <div class="msg"><div class="bubble">已完成顶栏三入口收敛与工作助手默认折叠。<details class="tool-fold" open style="margin-top:10px"><summary>改动预览 · apps/web/src/components/Sidebar.tsx（+14 / -29）</summary><div class="code-pre"><span class="diff-del">- &lt;WorkBotsSection defaultOpen={true} showAll={true} /&gt;</span>
+<span class="diff-add">+ &lt;WorkBotsSection defaultOpen={false} onlyChatEnabled={true} /&gt;</span></div></details></div></div>
+          </div>
+        </main>
+        <aside class="code-inspector">
+          <div class="drawer-head"><h4 style="font-size:14px">当前任务详情</h4><label class="icon-btn" for="code-insp" style="width:28px;height:28px;font-size:13px">✕</label></div>
+          <div class="drawer-card"><div class="flex gap-8"><b>待审批（1）</b><span class="status-pill amber push">同步 Chat</span></div><p>读取构建缓存目录用于增量检查。</p><div class="flex gap-8"><span class="btn-primary">批准</span><span class="btn-soft">拒绝</span></div></div>
+          <div class="drawer-card"><b>工作树详情</b><p>电脑：办公室电脑<br>分支：<code>feat/ui-simplify</code><br>状态：已确认一致 ✓</p></div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- ==================== 4. NEW BOT: 5 AVATAR RECOMMENDATION (D-50 方案 2) ==================== -->
+    <div class="surface desk-frame view-newbot">
+      <header class="desk-top flex">
+        <div class="brand-mark flex"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><span>NBot</span></div>
+        <nav class="nav3"><label class="nav-btn active" for="v-dchat">Chat</label><label class="nav-btn" for="v-dcode">Code</label><label class="nav-btn" for="v-agents">设置</label></nav>
+        <span class="context-pill">D-50 方案 2 演示：<b>建 Bot 本地秒推 5 个头像 + 手动生图入口</b></span>
+        <div class="avatar-me push">主</div>
+      </header>
+      <main class="desk-main">
+        <div class="center-sheet">
+          <div class="flex gap-12">
+            <div>
+              <h2 style="font-size:18px">新建 Bot</h2>
+              <p style="font-size:12.5px;color:var(--nb-sub)">输入名称或用途后，本地即时匹配 5 个同风格简约图标（零费用、离线可用、不外发备注）。</p>
+            </div>
+            <span class="status-pill green push">本地秒推 · 外部调用 0 次</span>
+          </div>
+
+          <div class="field-grid">
+            <div class="field"><label>Bot 名称</label><div class="field-box">家庭菜谱助手</div></div>
+            <div class="field"><label>用途 / 备注（用于推荐头像）</label><div class="field-box">记录家人忌口、少油少辣偏好和每周买菜清单</div></div>
+          </div>
+
+          <div class="field">
+            <div class="flex gap-8">
+              <label>为你推荐的 5 个简约头像（未手动点选时默认使用第 1 个）</label>
+              <span class="status-pill muted push">匹配词：菜谱 / 家庭 / 清单</span>
+            </div>
+            <div class="rec5-row">
+              <label class="rec5-card"><input class="sr-ctrl" type="radio" name="rec5" checked><span class="m-av food" style="--s:42px"><svg><use href="#ic-food"/></svg></span><span>暖碗膳食 · 默认</span></label>
+              <label class="rec5-card"><input class="sr-ctrl" type="radio" name="rec5"><span class="m-av leaf" style="--s:42px"><svg><use href="#ic-leaf"/></svg></span><span>健康轻食</span></label>
+              <label class="rec5-card"><input class="sr-ctrl" type="radio" name="rec5"><span class="m-av family" style="--s:42px"><svg><use href="#ic-family"/></svg></span><span>家庭日常</span></label>
+              <label class="rec5-card"><input class="sr-ctrl" type="radio" name="rec5"><span class="m-av writer" style="--s:42px"><svg><use href="#ic-writer"/></svg></span><span>买菜清单</span></label>
+              <label class="rec5-card"><input class="sr-ctrl" type="radio" name="rec5"><span class="m-av chief" style="--s:42px"><svg><use href="#ic-chief"/></svg></span><span>通用助手</span></label>
+            </div>
+          </div>
+
+          <div class="flex gap-8" style="flex-wrap:wrap">
+            <span class="btn-soft">展开全部内置简约图标</span>
+            <span class="btn-soft">上传自定义图片</span>
+            <span class="status-pill purple push">以下手动入口平时不自动调用</span>
+          </div>
+
+          <details class="fold-panel" open>
+            <summary><span class="m-av image" style="--s:24px"><svg><use href="#ic-image"/></svg></span><span>让生图 Bot 生成头像（手动触发 · 先核对脱敏描述并确认后才单次生成）</span></summary>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--nb-sub)">
+              <div class="field-box" style="font-size:12.5px">拟提交脱敏描述（可修改，不含私密记忆与密钥）：简约扁平风家庭菜谱助手图标，柔和暖橙玻璃质感，干净留白，无文字</div>
+              <div class="flex gap-8" style="flex-wrap:wrap">
+                <span>模型：已配生图模型（未配置时提示去设置，不阻断建 Bot）</span>
+                <span class="btn-soft push">取消</span>
+                <span class="btn-primary">确认生成 1 张头像</span>
+              </div>
+            </div>
+          </details>
+
+          <div class="flex gap-8">
+            <span style="font-size:12px;color:var(--nb-muted)">提示：等待生图期间若已手选其他图标并保存，迟到图片绝不静默覆盖。</span>
+            <span class="btn-primary push">保存 Bot</span>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- ==================== 5. SETTINGS: LOCAL CODING AGENTS (D-51 方案 A) ==================== -->
+    <div class="surface desk-frame view-agents">
+      <input class="sr-ctrl" type="radio" name="agent-host" id="host-office" checked>
+      <input class="sr-ctrl" type="radio" name="agent-host" id="host-home">
+
+      <header class="desk-top flex">
+        <div class="brand-mark flex"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><span>NBot</span></div>
+        <nav class="nav3"><label class="nav-btn" for="v-dchat">Chat</label><label class="nav-btn" for="v-dcode">Code</label><span class="nav-btn active">设置</span></nav>
+        <div class="pill-group" style="margin-left:8px">
+          <label for="host-office" style="min-height:28px;padding-inline:10px;border-radius:8px;font-size:12px"><span class="dot-ok"></span>办公室电脑</label>
+          <label for="host-home" style="min-height:28px;padding-inline:10px;border-radius:8px;font-size:12px"><span class="dot-ok"></span>家中笔记本</label>
+        </div>
+        <span class="btn-soft push">重新扫描本机（轻量 · 零付费）</span>
+        <div class="avatar-me">主</div>
+      </header>
+
+      <main class="desk-main">
+        <div class="agents-wrap">
+          <div class="flex gap-12">
+            <div>
+              <h2 style="font-size:18px">本地编程助手管理（D-51 · 按电脑独立扫描与引入）</h2>
+              <p style="font-size:12.5px;color:var(--nb-sub)">仅主人可见。日常新建会话与岗位配置只展示本台电脑「已安装且已启用」的助手；模型目录在选用时按需加载。</p>
+            </div>
+            <span class="status-pill green push">最近核对：刚刚</span>
+          </div>
+
+          <!-- Group 1: Installed & Ready -->
+          <section class="agent-group">
+            <div class="flex gap-8"><b>已安装 · 就绪</b><span class="status-pill green office-only">3 个可用</span><span class="status-pill green home-only">1 个可用</span></div>
+            <div class="agent-row">
+              <span class="m-av dev" style="--s:32px"><svg><use href="#ic-dev"/></svg></span>
+              <div class="meta"><b>Codex</b> <span class="status-pill green">深度适配</span><small>版本 v0.39.0 · 自动检测就绪 · 模型按需读取</small></div>
+              <span class="btn-soft">查看模型与能力</span><span class="btn-soft">停用</span>
+            </div>
+            <div class="agent-row office-only">
+              <span class="m-av lead" style="--s:32px"><svg><use href="#ic-lead"/></svg></span>
+              <div class="meta"><b>Claude Code</b> <span class="status-pill green">深度适配</span><small>版本 v2.1.4 · 自动检测就绪 · 原生会话接续已验证</small></div>
+              <span class="btn-soft">查看模型与能力</span><span class="btn-soft">停用</span>
+            </div>
+            <div class="agent-row office-only">
+              <span class="m-av chief" style="--s:32px"><svg><use href="#ic-chief"/></svg></span>
+              <div class="meta"><b>Gemini CLI</b> <span class="status-pill muted">扩展目录 · 基础可用</span><small>版本 v0.18.2 · 自动检测就绪 · 原生分叉受限</small></div>
+              <span class="btn-soft">自定义路径</span><span class="btn-soft">停用</span>
+            </div>
+          </section>
+
+          <!-- Group 2: Installed but needs login -->
+          <section class="agent-group office-only">
+            <div class="flex gap-8"><b>已安装 · 需登录 / 缺配置</b><span class="status-pill amber">1 个待完成</span></div>
+            <div class="agent-row">
+              <span class="m-av guide" style="--s:32px"><svg><use href="#ic-guide"/></svg></span>
+              <div class="meta"><b>Cursor CLI</b><small>已检测到本地程序，但本机账号未登录 · 请在办公室电脑登录后点「重新扫描」</small></div>
+              <span class="btn-soft">查看指引</span><span class="btn-soft">复检</span>
+            </div>
+          </section>
+
+          <!-- Group 3: Uninstalled (collapsed by default) -->
+          <details class="agent-group">
+            <summary class="flex gap-8"><b>未安装（默认折叠，不打扰日常选择器）</b><span class="status-pill muted">OpenCode / Kimi CLI / Qwen Code / Pi 等</span><span class="push" style="font-size:12px;color:var(--nb-link)">展开查看安装方式或手动指路</span></summary>
+            <div class="agent-row" style="margin-top:6px">
+              <span class="m-av writer" style="--s:32px"><svg><use href="#ic-writer"/></svg></span>
+              <div class="meta"><b>OpenCode</b><small>未在系统 PATH 检测到 · 装好后点「重新扫描」无需重启即可启用，或手动填写本机路径</small></div>
+              <span class="btn-soft">安装方式</span><span class="btn-soft">手动指定路径</span>
+            </div>
+          </details>
+
+          <!-- Group 4: Disabled + Custom ACP/CLI -->
+          <div class="field-grid">
+            <section class="agent-group">
+              <div class="flex gap-8"><b>已停用（不出现在选择器，也不再后台扫描）</b></div>
+              <div class="agent-row">
+                <span class="m-av review" style="--s:30px"><svg><use href="#ic-review"/></svg></span>
+                <div class="meta"><b>WorkBuddy</b><small>已停用 · 历史任务保留只读，新任务不会静默换助手</small></div>
+                <span class="btn-soft">重新启用</span>
+              </div>
+            </section>
+            <section class="agent-group">
+              <div class="flex gap-8"><b>自定义本地 ACP / CLI 助手</b><span class="btn-primary push" style="padding:5px 11px;font-size:12px">+ 添加自定义助手</span></div>
+              <div class="agent-row">
+                <span class="m-av dev" style="--s:30px"><svg><use href="#ic-dev"/></svg></span>
+                <div class="meta"><b>本地自研 ACP 助手</b> <span class="status-pill purple">自定义 · ACP</span><small>路径：C:\tools\my-agent.exe --acp · 遵守工作区与权限拦截</small></div>
+                <span class="btn-soft">编辑</span>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- ==================== 6. MOBILE CHAT ==================== -->
+    <div class="surface phone-frame view-mchat">
+      <input class="sr-ctrl" type="radio" name="mchat-sub" id="mc-home" checked>
+      <input class="sr-ctrl" type="radio" name="mchat-sub" id="mc-thread">
+      <input class="sr-ctrl" type="checkbox" id="mc-bell">
+      <div class="mc-home-view">
+        <header class="m-top">
+          <span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><h2>Chat</h2>
+          <label class="icon-btn push" for="mc-bell"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="badge-dot">2</span></label>
+          <div class="avatar-me">主</div>
+        </header>
+        <div class="m-scroll">
+          <div class="glass-strong composer-box" style="padding:12px 13px;border-radius:20px"><div class="composer-input-row" style="font-size:13.5px">直接说或写，马上开始对话…</div><div class="composer-foot"><span class="btn-soft">语音</span><span class="btn-soft">拍照</span><label class="composer-send" for="mc-thread"><svg viewBox="0 0 24 24"><path d="m5 12 7-7 7 7M12 19V5"/></svg></label></div></div>
+          <div class="active-strip" style="padding:10px 12px"><div class="active-strip-head"><span>需要你（有事才出现）</span><label style="color:var(--nb-link)" for="mc-bell">全部</label></div><div class="active-task-row" style="padding:8px"><span class="m-av lead" style="--s:28px"><svg><use href="#ic-lead"/></svg></span><div class="meta"><b class="ell">研发主管 · 待审批</b><small class="ell">读取构建缓存目录</small></div><label class="btn-primary" style="padding:5px 10px;font-size:12px" for="mc-bell">处理</label></div></div>
+          <div><div class="rail-sec-title" style="margin-bottom:4px"><span>最近会话</span></div><label class="rail-item glass" style="margin-bottom:6px" for="mc-thread"><span class="m-av family" style="--s:32px"><svg><use href="#ic-family"/></svg></span><div class="rail-meta"><b>家庭管家</b><small>周六科技馆行程已整理好</small></div></label><label class="rail-item" for="mc-thread"><span class="m-av image" style="--s:32px"><svg><use href="#ic-image"/></svg></span><div class="rail-meta"><b>生图 Bot</b><small>2 版提示词待确认</small></div></label></div>
+          <details class="work-group"><summary><svg class="chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg><span>工作助手（已开启 2 个）</span><span class="rail-badge push">1 待审</span></summary><div class="work-group-list"><label class="rail-item" for="mc-thread"><span class="m-av lead" style="--s:32px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b>研发主管 · NBot</b><small>直达工作主聊天</small></div></label></div></details>
+        </div>
+        <nav class="glass-strong m-tabbar">
+          <span class="m-tab active"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Chat</span>
+          <label class="m-tab" for="v-mcode"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>Code</label>
+          <label class="m-tab" for="mc-bell"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>设置</label>
+        </nav>
+      </div>
+      <div class="mc-thread-view">
+        <header class="m-top"><label class="icon-btn" for="mc-home">←</label><span class="m-av family" style="--s:28px"><svg><use href="#ic-family"/></svg></span><div class="rail-meta"><b>家庭管家</b><small>回复中可继续排队发送</small></div></header>
+        <div class="m-scroll"><div class="msg mine"><div class="bubble">周六科技馆行程帮我排一下。</div></div><div class="msg"><div class="bubble">已查好天气 16~22°C 多云，建议 09:15 到东门地库…</div></div></div>
+        <div style="padding:0 12px 14px;display:flex;flex-direction:column;gap:8px"><div class="queue-bar" style="margin:0;font-size:12px"><span class="pulse"></span><span class="ell">排队中：查一下母婴室位置</span><span class="btn-soft push" style="padding:4px 8px">插话</span></div><div class="glass-strong composer-box" style="padding:10px 12px;border-radius:22px"><div class="flex gap-8"><span style="flex:1;color:var(--nb-muted);font-size:13px">继续输入，自动排队…</span><span class="composer-send" style="width:30px;height:30px">↑</span></div></div></div>
+      </div>
+      <div class="m-sheet mc-bell-sheet"><label class="close-bg" for="mc-bell"></label><div class="m-sheet-body"><div class="drawer-head"><h3>需要你（2）</h3><label class="icon-btn" for="mc-bell">✕</label></div><div class="drawer-card"><div class="flex gap-8"><span class="m-av lead" style="--s:24px"><svg><use href="#ic-lead"/></svg></span><b>研发主管 · 待审批</b><span class="status-pill amber push">审批</span></div><p>允许读取构建缓存目录，两端同步生效。</p></div></div></div>
+    </div>
+
+    <!-- ==================== 7. MOBILE CODE ==================== -->
+    <div class="surface phone-frame view-mcode">
+      <header class="m-top"><span class="m-av brand" style="--s:28px"><svg><use href="#ic-brand"/></svg></span><h2>Code</h2><span class="context-pill push" style="padding:4px 10px;font-size:12px"><span class="dot-ok"></span>办公室电脑 · NBot</span></header>
+      <div class="m-scroll">
+        <div class="drawer-card" style="background:var(--nb-surface)"><div class="flex gap-8"><b>工作树：feat/ui-simplify</b><span class="status-pill green push">一致 ✓</span></div><small style="color:var(--nb-sub)">已安装可用助手：Codex、Claude Code、Gemini CLI</small></div>
+        <div class="rail-sec-title"><span>活跃岗位与主聊天</span></div>
+        <div class="rail-item glass"><span class="m-av lead" style="--s:32px"><svg><use href="#ic-lead"/></svg></span><div class="rail-meta"><b>研发主管</b><small>1 项审批待确认 · 已同步 Chat</small></div><span class="rail-badge">待审</span></div>
+        <div class="rail-item glass"><span class="m-av dev" style="--s:32px"><svg><use href="#ic-dev"/></svg></span><div class="rail-meta"><b>开发工程师</b><small>Claude Code · 改动 3 文件</small></div></div>
+      </div>
+      <nav class="glass-strong m-tabbar">
+        <label class="m-tab" for="v-mchat"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Chat</label>
+        <span class="m-tab active"><svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>Code</span>
+        <label class="m-tab" for="v-mchat"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>设置</label>
+      </nav>
+    </div>
+  </div>
+</div>
+</body>
+</html>
